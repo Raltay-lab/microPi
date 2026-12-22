@@ -194,6 +194,22 @@ func isCaptchaOrRateLimitPage(raw []byte) bool {
 	return false
 }
 
+// µPi: ErrCaptchaOrRateLimit signals that arXiv (or an upstream proxy) returned a
+// CAPTCHA, anti-bot challenge, or HTTP 429 rate-limit response rather than paper content.
+var ErrCaptchaOrRateLimit = errors.New("rejected captcha or rate-limit page")
+
+func readCaptchaSnippet(prefix []byte, r io.Reader) bool {
+	const limit = 32*1024 + 1
+	if len(prefix) >= limit {
+		return isCaptchaOrRateLimitPage(prefix[:limit])
+	}
+	rest, _ := io.ReadAll(io.LimitReader(r, int64(limit-len(prefix))))
+	buf := make([]byte, 0, len(prefix)+len(rest))
+	buf = append(buf, prefix...)
+	buf = append(buf, rest...)
+	return isCaptchaOrRateLimitPage(buf)
+}
+
 func writeTempAndRename(targetDir, outPath string, writeFn func(*os.File) (int64, error)) (int64, error) {
 	f, err := os.CreateTemp(targetDir, filepath.Base(outPath)+".*.tmp")
 	if err != nil {
@@ -337,6 +353,17 @@ func FetchPaper(ctx context.Context, client *http.Client, baseURL, dataDir, rawI
 		fb.Fallback = true
 		return fb, nil
 	}
+	// µPi: classify HTTP 429 and 403/503 anti-bot challenge bodies with ErrCaptchaOrRateLimit
+	// so callers (such as builtin:feynman paper_read) halt immediately instead of falling through.
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return FetchedPaper{}, fmt.Errorf("download %s: HTTP %d: %w", dlURL, resp.StatusCode, ErrCaptchaOrRateLimit)
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusServiceUnavailable {
+		if readCaptchaSnippet(nil, resp.Body) {
+			return FetchedPaper{}, fmt.Errorf("download %s: HTTP %d: %w", dlURL, resp.StatusCode, ErrCaptchaOrRateLimit)
+		}
+		return FetchedPaper{}, fmt.Errorf("download %s: HTTP %d", dlURL, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return FetchedPaper{}, fmt.Errorf("download %s: HTTP %d", dlURL, resp.StatusCode)
 	}
@@ -345,6 +372,9 @@ func FetchPaper(ctx context.Context, client *http.Client, baseURL, dataDir, rawI
 	switch fmtNorm {
 	case "pdf":
 		if isHTMLContentType(ct) {
+			if readCaptchaSnippet(nil, resp.Body) {
+				return FetchedPaper{}, fmt.Errorf("download %s: %w", dlURL, ErrCaptchaOrRateLimit)
+			}
 			return FetchedPaper{}, fmt.Errorf("download %s: unexpected HTML response (content-type %q)", dlURL, ct)
 		}
 		var header [5]byte
@@ -353,6 +383,9 @@ func FetchPaper(ctx context.Context, client *http.Client, baseURL, dataDir, rawI
 			return FetchedPaper{}, fmt.Errorf("read %s: %w", dlURL, hErr)
 		}
 		if hn < 5 || string(header[:5]) != "%PDF-" {
+			if readCaptchaSnippet(header[:hn], resp.Body) {
+				return FetchedPaper{}, fmt.Errorf("download %s: %w", dlURL, ErrCaptchaOrRateLimit)
+			}
 			return FetchedPaper{}, fmt.Errorf("download %s: response is not a valid PDF (missing %%PDF- header)", dlURL)
 		}
 		n, err := writeTempAndRename(targetDir, outPath, func(f *os.File) (int64, error) {
@@ -382,6 +415,9 @@ func FetchPaper(ctx context.Context, client *http.Client, baseURL, dataDir, rawI
 
 	case "source":
 		if isHTMLContentType(ct) {
+			if readCaptchaSnippet(nil, resp.Body) {
+				return FetchedPaper{}, fmt.Errorf("download %s: %w", dlURL, ErrCaptchaOrRateLimit)
+			}
 			return FetchedPaper{}, fmt.Errorf("download %s: unexpected HTML response (content-type %q)", dlURL, ct)
 		}
 		head := make([]byte, 512)
@@ -393,6 +429,9 @@ func FetchPaper(ctx context.Context, client *http.Client, baseURL, dataDir, rawI
 			return FetchedPaper{}, errors.New("downloaded file was empty")
 		}
 		if isLikelyHTMLBytes(head[:hn]) {
+			if readCaptchaSnippet(head[:hn], resp.Body) {
+				return FetchedPaper{}, fmt.Errorf("download %s: %w", dlURL, ErrCaptchaOrRateLimit)
+			}
 			return FetchedPaper{}, fmt.Errorf("download %s: unexpected HTML body for source archive", dlURL)
 		}
 		n, err := writeTempAndRename(targetDir, outPath, func(f *os.File) (int64, error) {
@@ -440,7 +479,7 @@ func FetchPaper(ctx context.Context, client *http.Client, baseURL, dataDir, rawI
 			return fb, nil
 		}
 		if isCaptchaOrRateLimitPage(raw) {
-			return FetchedPaper{}, fmt.Errorf("download %s: rejected captcha or rate-limit page", dlURL)
+			return FetchedPaper{}, fmt.Errorf("download %s: %w", dlURL, ErrCaptchaOrRateLimit)
 		}
 		payload := raw
 		if fmtNorm == "text" {

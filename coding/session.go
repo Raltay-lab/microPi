@@ -3245,7 +3245,9 @@ func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.Ima
 			},
 		},
 	})
-	stream, err := streamFn(ctx, model, req, ai.StreamOptions{MaxTokens: 512})
+	// µPi: 1536-token budget handles dense multi-column tables/plots and models whose reasoning
+	// tokens share MaxTokens, without bloating main context.
+	stream, err := streamFn(ctx, model, req, ai.StreamOptions{MaxTokens: 1536})
 	if err != nil {
 		return "", err
 	}
@@ -3268,7 +3270,12 @@ func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.Ima
 	if len(parts) == 0 {
 		return "", errors.New("vision sidecall returned no text")
 	}
-	return strings.Join(parts, "\n"), nil
+	out := strings.Join(parts, "\n")
+	// µPi: surface StopReasonLength truncation instead of silently returning a cut-off answer.
+	if msg.StopReason == ai.StopReasonLength {
+		out += "\n[Note: vision inspection output truncated at max token limit; ask a narrower question about a specific region, table, or subplot if details were cut off.]"
+	}
+	return out, nil
 }
 
 // AgentSessionEventListener is a Session event listener (agent-session.ts:240 `(event: AgentSessionEvent) => void`).

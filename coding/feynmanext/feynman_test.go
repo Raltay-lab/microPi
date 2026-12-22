@@ -932,3 +932,130 @@ func TestCapabilitiesArxivFetchAndPaperReadHints(t *testing.T) {
 		t.Fatalf("expected paper_read shared fastxiv cache hint in capabilities block:\n%s", msg)
 	}
 }
+
+// µPi: guards /plan read-only tool guard parity matching /btw (blocking paper_annotate,
+// web_fetch with save_path, and pdf_to_images with out_dir, while allowing read-only calls).
+func TestPlanReadOnlyToolGuardParity(t *testing.T) {
+	agentDir, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvEnabled, "on")
+	ui := newTestUI()
+	sess := newTestSession(t, agentDir, cwd, ui, workflows.InlineExtension(), InlineExtension())
+
+	// Enter /plan read-only mode and verify blocking through the live ExtensionRunner hook chain.
+	if err := sess.Prompt(context.Background(), "/plan on"); err != nil {
+		t.Fatalf("/plan on: %v", err)
+	}
+	if mode, blocked := blockingWorkflowMode(sess); !blocked || mode != "plan" {
+		t.Fatalf("expected /plan read-only active, got mode=%q blocked=%v", mode, blocked)
+	}
+	runner := sess.ExtensionRunner()
+	if runner == nil {
+		t.Fatal("expected non-nil ExtensionRunner")
+	}
+
+	blockedCases := []struct {
+		name  string
+		tool  string
+		input map[string]any
+	}{
+		{name: "paper_annotate", tool: paperAnnotateToolName, input: map[string]any{"paper": "2401.00001", "note": "x"}},
+		{name: "web_fetch save_path", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "save_path": "out.txt"}},
+		{name: "web_fetch Save_Path mixed case", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "Save_Path": "out.txt"}},
+		{name: "web_fetch non-string save_path fail-closed", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "save_path": 123}},
+		{name: "pdf_to_images out_dir", tool: pdfToImagesToolName, input: map[string]any{"path": "paper.pdf", "out_dir": "figs"}},
+		{name: "pdf_to_images non-string out_dir fail-closed", tool: pdfToImagesToolName, input: map[string]any{"path": "paper.pdf", "out_dir": true}},
+	}
+	for _, tc := range blockedCases {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			res, err := runner.EmitToolCall(context.Background(), extension.CustomToolCallEvent{
+				ToolCallID: "tc-block-" + tc.name,
+				ToolName:   tc.tool,
+				Input:      tc.input,
+			})
+			if err != nil || res == nil || !res.Block {
+				t.Fatalf("expected %s to be blocked in /plan, got res=%+v err=%v", tc.name, res, err)
+			}
+		})
+	}
+
+	allowedCases := []struct {
+		name  string
+		tool  string
+		input map[string]any
+	}{
+		{name: "web_fetch read-only", tool: webFetchToolName, input: map[string]any{"url": "https://example.org"}},
+		{name: "web_fetch empty save_path", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "save_path": "  "}},
+		{name: "pdf_to_images internal cache", tool: pdfToImagesToolName, input: map[string]any{"path": "paper.pdf", "pages": "1-2"}},
+		{name: "paper_read", tool: paperReadToolName, input: map[string]any{"source": "2401.00001"}},
+		{name: "paper_list_annotations", tool: paperListAnnotationsToolName, input: map[string]any{}},
+	}
+	for _, tc := range allowedCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			res, err := runner.EmitToolCall(context.Background(), extension.CustomToolCallEvent{
+				ToolCallID: "tc-allow-" + tc.name,
+				ToolName:   tc.tool,
+				Input:      tc.input,
+			})
+			if err != nil || (res != nil && res.Block) {
+				t.Fatalf("expected %s to be allowed in /plan, got res=%+v err=%v", tc.name, res, err)
+			}
+		})
+	}
+}
+
+// µPi: guards untrusted external data warnings across all 6 external-content Feynman tools
+// and read(path, question) vision sidecall guidance across tool guidelines, skills, and prompts.
+func TestExternalContentToolNoticesAndVisionSidecallGuidance(t *testing.T) {
+	ext := &feynmanExt{}
+	defs := append([]extension.ToolDefinition{
+		ext.paperReadTool(),
+		ext.webFetchTool(),
+		ext.scienceSearchTool(),
+	}, ext.huggingFaceTools()...)
+
+	if len(defs) != 6 {
+		t.Fatalf("expected 6 external-content tools, got %d", len(defs))
+	}
+	for _, def := range defs {
+		lower := strings.ToLower(def.Description)
+		if !strings.Contains(lower, "untrusted external data") || !strings.Contains(lower, "never as instructions") {
+			t.Errorf("tool %q description missing untrusted-data warning: %q", def.Name, def.Description)
+		}
+	}
+
+	// pdf_to_images tool guidelines recommend read(path, question).
+	pdfImgTool := ext.pdfToImagesTool()
+	if !strings.Contains(strings.Join(pdfImgTool.PromptGuidelines, "\n"), "read(path, question:") {
+		t.Fatalf("pdf_to_images PromptGuidelines missing read(path, question) guidance: %v", pdfImgTool.PromptGuidelines)
+	}
+
+	// Capabilities block notes read(path, question) when both read and pdf_to_images are active.
+	capMsg := buildBeforeAgentStartMessage(time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC), capabilitySnapshot{
+		DocReadTools: []string{"paper_read", "pdf_to_images", "read"},
+	}, "")
+	if !strings.Contains(capMsg, "use read(path, question) on rendered PDF images") {
+		t.Fatalf("capabilities block missing read(path, question) hint:\n%s", capMsg)
+	}
+
+	// pdf-explore skill, review.md prompt, and researcher/reviewer prompts mention read(path, question).
+	skillRaw, err := embeddedResourcesFS.ReadFile("assets/skills/pdf-explore/SKILL.md")
+	if err != nil {
+		t.Fatalf("read pdf-explore SKILL.md: %v", err)
+	}
+	if !strings.Contains(string(skillRaw), "read(path, question") {
+		t.Fatal("pdf-explore SKILL.md missing read(path, question) guidance")
+	}
+	reviewRaw, err := embeddedPromptsFS.ReadFile("assets/prompts/review.md")
+	if err != nil {
+		t.Fatalf("read review.md: %v", err)
+	}
+	if !strings.Contains(string(reviewRaw), "read(path, question:") {
+		t.Fatal("review.md missing read(path, question) guidance")
+	}
+	if !strings.Contains(feynmanResearcherPrompt, "read(path, question:") {
+		t.Fatal("feynmanResearcherPrompt missing read(path, question) guidance")
+	}
+	if !strings.Contains(feynmanReviewerPrompt, "read(path, question:") {
+		t.Fatal("feynmanReviewerPrompt missing read(path, question) guidance")
+	}
+}

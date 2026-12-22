@@ -41,13 +41,14 @@ func (e *feynmanExt) onAgentBeforeSettle(ctx context.Context, evt *extension.Age
 		e.workflowMu.Unlock()
 		return extension.AgentBeforeSettleEventResult{}, nil
 	}
-	run := cloneWorkflowRun(e.workflowRun)
+	runPtr := e.workflowRun
+	run := cloneWorkflowRun(runPtr)
 	statePath := e.workflowStatePath
 	e.workflowMu.Unlock()
 
 	deliverablePath, deliverableBody, hasDeliverable := inspectDeliverable(&run)
 	if hasDeliverable && hasBlockedMarker(deliverableBody) {
-		e.finishWorkflowRun(ctx, statePath, "blocked")
+		e.finishWorkflowRunIfMatch(ctx, runPtr, statePath, "blocked")
 		return extension.AgentBeforeSettleEventResult{}, nil
 	}
 
@@ -61,28 +62,30 @@ func (e *feynmanExt) onAgentBeforeSettle(ctx context.Context, evt *extension.Age
 			// Environment already confirmed; proceed to enforce deliverable gate.
 		case run.AwaitingEnv:
 			if run.Stage == "awaiting_env" && !assistantAskingForEnvironment(evt) {
-				e.confirmReplicateEnvironment(ctx)
+				if !e.confirmReplicateEnvironmentIfMatch(ctx, runPtr) {
+					return extension.AgentBeforeSettleEventResult{}, nil
+				}
 				run.AwaitingEnv = false
 				run.EnvConfirmed = true
 				run.Stage = "execute"
 			} else {
-				e.markWorkflowStage(ctx, "awaiting_env")
+				e.markWorkflowStageIfMatch(ctx, runPtr, "awaiting_env")
 				return extension.AgentBeforeSettleEventResult{}, nil
 			}
 		case assistantAskingForEnvironment(evt):
-			e.markWorkflowStage(ctx, "awaiting_env")
+			e.markWorkflowStageIfMatch(ctx, runPtr, "awaiting_env")
 			return extension.AgentBeforeSettleEventResult{}, nil
 		}
 	}
 
 	missing := collectMissingWorkflowRequirements(&run, deliverablePath, hasDeliverable)
 	if len(missing) == 0 {
-		e.finishWorkflowRun(ctx, statePath, "done")
+		e.finishWorkflowRunIfMatch(ctx, runPtr, statePath, "done")
 		return extension.AgentBeforeSettleEventResult{}, nil
 	}
 
 	e.workflowMu.Lock()
-	if e.workflowRun == nil || !e.workflowRun.Active {
+	if e.workflowRun != runPtr || e.workflowRun == nil || !e.workflowRun.Active {
 		e.workflowMu.Unlock()
 		return extension.AgentBeforeSettleEventResult{}, nil
 	}
@@ -149,14 +152,15 @@ func (e *feynmanExt) reconcilePendingSubagents(ctx context.Context, sess *coding
 		e.workflowMu.Unlock()
 		return
 	}
-	needVerifier := !e.workflowRun.VerifierPassed && len(e.workflowRun.PendingVerifierIDs) > 0
-	needReviewer := !e.workflowRun.ReviewerPassed && len(e.workflowRun.PendingReviewerIDs) > 0
+	runPtr := e.workflowRun
+	needVerifier := !runPtr.VerifierPassed && len(runPtr.PendingVerifierIDs) > 0
+	needReviewer := !runPtr.ReviewerPassed && len(runPtr.PendingReviewerIDs) > 0
 	var vIDs, rIDs []string
 	if needVerifier {
-		vIDs = slices.Clone(e.workflowRun.PendingVerifierIDs)
+		vIDs = slices.Clone(runPtr.PendingVerifierIDs)
 	}
 	if needReviewer {
-		rIDs = slices.Clone(e.workflowRun.PendingReviewerIDs)
+		rIDs = slices.Clone(runPtr.PendingReviewerIDs)
 	}
 	e.workflowMu.Unlock()
 
@@ -177,7 +181,7 @@ func (e *feynmanExt) reconcilePendingSubagents(ctx context.Context, sess *coding
 	}
 
 	e.workflowMu.Lock()
-	if e.workflowRun == nil || !e.workflowRun.Active {
+	if e.workflowRun != runPtr || e.workflowRun == nil || !e.workflowRun.Active {
 		e.workflowMu.Unlock()
 		return
 	}
@@ -307,11 +311,11 @@ func mergePendingIDs(current, snapshot, remaining []string) []string {
 	return out
 }
 
-func (e *feynmanExt) confirmReplicateEnvironment(ctx context.Context) {
+func (e *feynmanExt) confirmReplicateEnvironmentIfMatch(ctx context.Context, runPtr *WorkflowRun) bool {
 	e.workflowMu.Lock()
-	if e.workflowRun == nil || !e.workflowRun.Active {
+	if e.workflowRun != runPtr || e.workflowRun == nil || !e.workflowRun.Active {
 		e.workflowMu.Unlock()
-		return
+		return false
 	}
 	e.workflowRun.AwaitingEnv = false
 	e.workflowRun.EnvConfirmed = true
@@ -322,11 +326,12 @@ func (e *feynmanExt) confirmReplicateEnvironment(ctx context.Context) {
 
 	_ = saveWorkflowState(statePath, &snapshot)
 	e.setStatusPill(ctx, formatWorkflowStatusPill(&snapshot))
+	return true
 }
 
-func (e *feynmanExt) finishWorkflowRun(ctx context.Context, statePath, finalStage string) {
+func (e *feynmanExt) finishWorkflowRunIfMatch(ctx context.Context, runPtr *WorkflowRun, statePath, finalStage string) {
 	e.workflowMu.Lock()
-	if e.workflowRun == nil {
+	if e.workflowRun != runPtr || e.workflowRun == nil || !e.workflowRun.Active {
 		e.workflowMu.Unlock()
 		return
 	}
@@ -342,9 +347,9 @@ func (e *feynmanExt) finishWorkflowRun(ctx context.Context, statePath, finalStag
 	e.setStatusPill(ctx, "")
 }
 
-func (e *feynmanExt) markWorkflowStage(ctx context.Context, stage string) {
+func (e *feynmanExt) markWorkflowStageIfMatch(ctx context.Context, runPtr *WorkflowRun, stage string) {
 	e.workflowMu.Lock()
-	if e.workflowRun == nil || !e.workflowRun.Active || e.workflowRun.Stage == stage {
+	if e.workflowRun != runPtr || e.workflowRun == nil || !e.workflowRun.Active || e.workflowRun.Stage == stage {
 		e.workflowMu.Unlock()
 		return
 	}

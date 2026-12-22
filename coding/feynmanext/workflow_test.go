@@ -1749,3 +1749,155 @@ func TestSettleGateRejectsMissingVerdictAndAllowsBlockedOverride(t *testing.T) {
 		t.Fatalf("expected stage=blocked Active=false, got %+v", ext.workflowRun)
 	}
 }
+
+// µPi: guards observeSubagentToolEnd tracking successfully completed/launched Feynman judges
+// inside partial-batch invoke_subagent errors (evt.IsError == true with Details["subagents"]).
+func TestPartialBatchSubagentObservation(t *testing.T) {
+	_, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvOutputDir, cwd)
+	ui := newStatusTestUI()
+	ctx := testCommandContext(cwd, ui, nil)
+	ext := &feynmanExt{
+		pi:    extensiontest.NewFake(),
+		nowFn: func() time.Time { return time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC) },
+	}
+
+	if err := ext.handleWorkflowCommand(ctx, workflowSpecs[0], "partial batch tracking"); err != nil {
+		t.Fatalf("start /deepresearch: %v", err)
+	}
+
+	// Partial async launch failure: verifier launched (running) while a 2nd subagent failed to start.
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		IsError:  true,
+		Result: extension.AgentToolResult{
+			Content: []ai.ToolResultMessageContent{
+				ai.TextContent{Text: "partially launched 1 subagent(s) [sub-v1] before error: max concurrency"},
+			},
+			Details: map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{ID: "sub-v1", TypeName: RoleFeynmanVerifier, Status: string(jobs.StatusRunning)},
+				},
+				"error": "max concurrency",
+			},
+		},
+	})
+	if !ext.workflowRun.UsedMultiAgent || !slices.Contains(ext.workflowRun.PendingVerifierIDs, "sub-v1") {
+		t.Fatalf("expected sub-v1 tracked from partial async launch, got %+v", ext.workflowRun)
+	}
+
+	// Partial wait=true completion failure: verifier completed with pass verdict while 2nd subagent failed.
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		IsError:  true,
+		Result: extension.AgentToolResult{
+			Content: []ai.ToolResultMessageContent{
+				ai.TextContent{Text: "partially completed 1 subagent(s) [sub-v2] before error: sibling failed"},
+			},
+			Details: map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{
+						ID:       "sub-v2",
+						TypeName: RoleFeynmanVerifier,
+						Status:   string(jobs.StatusIdle),
+						Output:   "[verdict: pass] Citations verified.",
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "Citations verified."},
+					},
+				},
+				"error": "sibling failed",
+			},
+		},
+	})
+	if !ext.workflowRun.VerifierPassed || ext.workflowRun.VerifierVerdict == nil || !ext.workflowRun.VerifierVerdict.Passed() {
+		t.Fatalf("expected VerifierPassed=true from partial completed batch, got %+v", ext.workflowRun)
+	}
+}
+
+// µPi: guards restoreWorkflowRun clearing stale PendingVerifierIDs/PendingReviewerIDs from a
+// prior process while preserving Active=true and persisting the reconciled state.json.
+func TestRestoreWorkflowRunClearsOrphanedPendingIDs(t *testing.T) {
+	agentDir, cwd := setupIsolatedFeynmanDirs(t)
+	ui := newTestUI()
+	sess := newTestSession(t, agentDir, cwd, ui)
+	paths := ResolveArtifactPaths(sess, LoadSettings())
+	if err := paths.EnsureScratchDirs(); err != nil {
+		t.Fatal(err)
+	}
+	stale := &WorkflowRun{
+		Kind:               workflowDeepResearch,
+		Slug:               "orphan-check",
+		Topic:              "orphan check",
+		Stage:              "draft",
+		ScratchDir:         paths.ScratchRoot,
+		OutputDir:          paths.OutputRoot,
+		DeliverablePath:    paths.OutputFile("orphan-check.md"),
+		ProvenancePath:     paths.OutputFile("orphan-check.provenance.md"),
+		UsedMultiAgent:     true,
+		PendingVerifierIDs: []string{"dead-sub-1"},
+		PendingReviewerIDs: []string{"dead-sub-2"},
+		Active:             true,
+		StartedAt:          time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC),
+	}
+	if err := saveWorkflowState(paths.StateFile, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	ext := &feynmanExt{}
+	ctx := extension.WithContext(context.Background(), extension.NewContext(cwd, ui, func() error { return nil }, extension.ContextActions{
+		HostSession: func() any { return sess },
+	}))
+	ext.restoreWorkflowRun(ctx, sess)
+
+	run := ext.activeWorkflowRun()
+	if run == nil || !run.Active {
+		t.Fatalf("expected restored run Active=true, got %+v", run)
+	}
+	if len(run.PendingVerifierIDs) != 0 || len(run.PendingReviewerIDs) != 0 {
+		t.Fatalf("expected stale pending IDs cleared on cold reload, got verifier=%v reviewer=%v", run.PendingVerifierIDs, run.PendingReviewerIDs)
+	}
+	reloaded, err := loadWorkflowState(paths.StateFile)
+	if err != nil {
+		t.Fatalf("loadWorkflowState: %v", err)
+	}
+	if len(reloaded.PendingVerifierIDs) != 0 || len(reloaded.PendingReviewerIDs) != 0 || !reloaded.Active {
+		t.Fatalf("expected reconciled state persisted on disk, got %+v", reloaded)
+	}
+}
+
+// µPi: guards stale-run pointer checks so replacing or cancelling e.workflowRun while
+// onAgentBeforeSettle/reconcilePendingSubagents is unlocked never clobbers the replacement run.
+func TestOnAgentBeforeSettleStaleRunPointerGuard(t *testing.T) {
+	_, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvOutputDir, cwd)
+	ui := newStatusTestUI()
+	ctx := testCommandContext(cwd, ui, nil)
+	ext := &feynmanExt{
+		pi:    extensiontest.NewFake(),
+		nowFn: func() time.Time { return time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC) },
+	}
+
+	if err := ext.handleWorkflowCommand(ctx, workflowSpecs[0], "original run"); err != nil {
+		t.Fatalf("start original run: %v", err)
+	}
+	origPtr := ext.workflowRun
+
+	// Simulate a replacement workflow starting before finishWorkflowRunIfMatch runs for origPtr.
+	if err := ext.handleWorkflowCommand(ctx, workflowSpecs[1], "replacement run"); err != nil {
+		t.Fatalf("start replacement run: %v", err)
+	}
+	newPtr := ext.workflowRun
+	if newPtr == origPtr {
+		t.Fatal("expected distinct WorkflowRun pointer for replacement run")
+	}
+
+	ext.finishWorkflowRunIfMatch(ctx, origPtr, ext.workflowStatePath, "done")
+	ext.markWorkflowStageIfMatch(ctx, origPtr, "awaiting_env")
+	if ok := ext.confirmReplicateEnvironmentIfMatch(ctx, origPtr); ok {
+		t.Fatal("expected confirmReplicateEnvironmentIfMatch to reject stale run pointer")
+	}
+
+	active := ext.activeWorkflowRun()
+	if active == nil || !active.Active || active.Topic != "replacement run" || active.Stage != "plan" {
+		t.Fatalf("replacement workflow was clobbered by stale run operations: %+v", active)
+	}
+}

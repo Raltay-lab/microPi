@@ -90,11 +90,14 @@ func fetchArxivHTMLViaFastxiv(
 
 	fetched, fetchErr := fetchFastxivPaperSerialized(reqCtx, client, baseURL, dataDir, arxivID, "html")
 	if fetchErr != nil {
+		if errors.Is(fetchErr, fastxivext.ErrCaptchaOrRateLimit) {
+			return htmlPaperResult{URL: checkURL, Source: "arxiv_html"}, nil, "fastxiv_captcha_or_rate_limit", fetchErr
+		}
 		return htmlPaperResult{}, nil, "", fetchErr
 	}
 	if fetched.Format == "pdf" {
 		fb := fetched
-		return htmlPaperResult{}, &fb, "", errors.New("HTTP 404 (fastxiv cached fallback pdf)")
+		return htmlPaperResult{}, &fb, "", errors.New("HTML unavailable (fastxiv fallback pdf)")
 	}
 	if fetched.Format != "html" {
 		return htmlPaperResult{}, nil, "", fmt.Errorf("unexpected fastxiv format %q", fetched.Format)

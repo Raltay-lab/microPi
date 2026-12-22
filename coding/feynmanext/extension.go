@@ -175,6 +175,7 @@ func Factory() extension.ExtensionFactory {
 		pi.OnSessionShutdown(ext.onSessionShutdown)
 		pi.OnBeforeAgentStart(ext.handleBeforeAgentStart)
 		pi.OnInput(handleInputGuard)
+		extension.OnReadOnlyTransparentToolCall(pi, handlePlanReadOnlyToolCall)
 		extension.OnReadOnlyTransparentToolCall(pi, ext.onStrictJudgeToolCall)
 		pi.OnToolExecutionEnd(ext.onToolExecutionEnd)
 		pi.OnAgentBeforeSettle(ext.onAgentBeforeSettle)

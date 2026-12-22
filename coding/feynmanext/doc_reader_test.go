@@ -1961,3 +1961,100 @@ func TestFetchFastxivPaperSerializedLocksPerPaperAcrossFormats(t *testing.T) {
 		t.Fatalf("expected exactly 1 PDF download across concurrent html(404->pdf) and pdf calls, got %d", hits)
 	}
 }
+
+// µPi: guards paper_read halting immediately with status="blocked_antibot" on HTTP 429/403
+// challenges across arXiv HTML (Step A), LaTeX e-print (Step B), and PDF (Step C).
+func TestPaperReadArxivAntiBotShortCircuitAcrossEndpoints(t *testing.T) {
+	setupIsolatedFeynmanDirs(t)
+
+	const cfChallenge = `<!doctype html><html><body><div id="cf-challenge">Verify you are human</div></body></html>`
+
+	var ar5ivHits, eprintHits, pdfHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/html/2407.05001":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("rate limit exceeded"))
+		case "/html/2407.05002":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(cfChallenge))
+		case "/html/2407.05003":
+			http.NotFound(w, r)
+		case "/e-print/2407.05003":
+			eprintHits.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(cfChallenge))
+		case "/pdf/2407.05003.pdf":
+			pdfHits.Add(1)
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4 should not be fetched"))
+		case "/e-print/2407.05004":
+			http.NotFound(w, r)
+		case "/pdf/2407.05004.pdf":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("too many requests"))
+		default:
+			if strings.HasPrefix(r.URL.Path, "/ar5iv/") {
+				ar5ivHits.Add(1)
+			}
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &docReaderConfig{
+		httpClient:     srv.Client(),
+		validateURL:    allowAllTestURLs,
+		arxivBaseURL:   srv.URL,
+		ar5ivHTMLBase:  srv.URL + "/ar5iv",
+		fastxivDataDir: t.TempDir(),
+	}
+	poppler := &popplerConfig{
+		lookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		run: func(_ context.Context, _ string, _ ...string) ([]byte, []byte, error) {
+			return []byte("should not run"), nil, nil
+		},
+	}
+
+	// Step A: HTTP 429 and 403 challenge halt immediately without probing ar5iv or e-print.
+	for _, id := range []string{"2407.05001", "2407.05002"} {
+		rawArgs, _ := json.Marshal(paperReadArgs{Source: id})
+		res, err := executePaperRead(context.Background(), rawArgs, cfg, poppler)
+		if err != nil {
+			t.Fatalf("executePaperRead(%s): %v", id, err)
+		}
+		got := decodePaperReadResult(t, res)
+		if got.Status != "blocked_antibot" || got.Format != "arxiv_html" {
+			t.Fatalf("id=%s: expected blocked_antibot/arxiv_html, got %+v", id, got)
+		}
+	}
+	if ar5ivHits.Load() != 0 {
+		t.Fatalf("expected 0 ar5iv probes after Step A anti-bot halt, got %d", ar5ivHits.Load())
+	}
+
+	// Step B: prefer_latex skips Step A; CAPTCHA on /e-print/ halts before Step C PDF fetch.
+	rawLatex, _ := json.Marshal(paperReadArgs{Source: "2407.05003", PreferLatex: true})
+	resLatex, err := executePaperRead(context.Background(), rawLatex, cfg, poppler)
+	if err != nil {
+		t.Fatalf("executePaperRead(latex): %v", err)
+	}
+	gotLatex := decodePaperReadResult(t, resLatex)
+	if gotLatex.Status != "blocked_antibot" || gotLatex.Format != "arxiv_latex" {
+		t.Fatalf("expected blocked_antibot/arxiv_latex, got %+v", gotLatex)
+	}
+	if eprintHits.Load() != 1 || pdfHits.Load() != 0 {
+		t.Fatalf("expected eprintHits=1 pdfHits=0, got %d / %d", eprintHits.Load(), pdfHits.Load())
+	}
+
+	// Step C: prefer_latex with 404 e-print falls through to PDF; HTTP 429 on PDF returns blocked_antibot.
+	rawPDF, _ := json.Marshal(paperReadArgs{Source: "2407.05004", PreferLatex: true})
+	resPDF, err := executePaperRead(context.Background(), rawPDF, cfg, poppler)
+	if err != nil {
+		t.Fatalf("executePaperRead(pdf): %v", err)
+	}
+	gotPDF := decodePaperReadResult(t, resPDF)
+	if gotPDF.Status != "blocked_antibot" || gotPDF.Format != "arxiv_pdf_poppler" {
+		t.Fatalf("expected blocked_antibot/arxiv_pdf_poppler, got %+v", gotPDF)
+	}
+}

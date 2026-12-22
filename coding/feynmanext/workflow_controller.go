@@ -498,17 +498,31 @@ func loadWorkflowState(statePath string) (*WorkflowRun, error) {
 
 // restoreWorkflowRun reloads an active WorkflowRun from <scratchDir>/state.json on OnSessionStart.
 // Missing or inactive state files are silently ignored without creating any directories.
+// Stale async subagent IDs from a prior process are cleared and persisted so the run resumes cleanly.
 func (e *feynmanExt) restoreWorkflowRun(ctx context.Context, sess *coding.Session) {
 	paths := ResolveArtifactPaths(sess, LoadSettings())
 	run, err := loadWorkflowState(paths.StateFile)
 	if err != nil || run == nil || !run.Active {
 		return
 	}
+	reconciled := false
+	if len(run.PendingVerifierIDs) > 0 {
+		run.PendingVerifierIDs = nil
+		reconciled = true
+	}
+	if len(run.PendingReviewerIDs) > 0 {
+		run.PendingReviewerIDs = nil
+		reconciled = true
+	}
 	e.workflowMu.Lock()
 	e.workflowRun = run
 	e.workflowStatePath = paths.StateFile
+	snapshot := cloneWorkflowRun(run)
 	pill := formatWorkflowStatusPill(run)
 	e.workflowMu.Unlock()
+	if reconciled {
+		_ = saveWorkflowState(paths.StateFile, &snapshot)
+	}
 	e.setStatusPill(ctx, pill)
 }
 
@@ -679,8 +693,11 @@ func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.T
 	}
 
 	resultText := strings.TrimSpace(extractResultText(evt.Result))
-	hasCompletedPrefix := strings.HasPrefix(resultText, "Completed subagent(s):")
-	hasLaunchedPrefix := strings.HasPrefix(resultText, "Launched subagent(s)")
+	isPartialCompleted := strings.HasPrefix(resultText, "partially completed ")
+	isPartialLaunched := strings.HasPrefix(resultText, "partially launched ")
+	allowEventItems := !evt.IsError || isPartialCompleted || isPartialLaunched
+	hasCompletedPrefix := strings.HasPrefix(resultText, "Completed subagent(s):") || isPartialCompleted
+	hasLaunchedPrefix := strings.HasPrefix(resultText, "Launched subagent(s)") || isPartialLaunched
 
 	e.workflowMu.Lock()
 	if e.workflowRun == nil || !e.workflowRun.Active {
@@ -698,8 +715,8 @@ func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.T
 			changed = true
 		}
 		waitedCompleted := hasCompletedPrefix || (!hasLaunchedPrefix && strings.TrimSpace(item.Output) != "")
-		succeeded := !evt.IsError && subagentSucceeded(item.Status, item.Error, waitedCompleted)
-		isAsyncLaunch := !evt.IsError && !succeeded &&
+		succeeded := allowEventItems && subagentSucceeded(item.Status, item.Error, waitedCompleted)
+		isAsyncLaunch := allowEventItems && !succeeded &&
 			strings.TrimSpace(item.Error) == "" &&
 			strings.EqualFold(strings.TrimSpace(item.Status), string(jobs.StatusRunning)) &&
 			strings.TrimSpace(item.ID) != ""

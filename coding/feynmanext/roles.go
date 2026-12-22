@@ -1,9 +1,11 @@
 package feynmanext
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"weak"
 
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
@@ -53,9 +55,54 @@ var feynmanWriterOfflineTools = []string{
 }
 
 // feynmanRegisteredManagers tracks *subagents.Manager instances that already have
-// Feynman's ExtraChildToolProvider registered. Keyed by *subagents.Manager (not *coding.Session)
-// because subagents.ReleaseSession creates a fresh Manager across Session.Reload().
-var feynmanRegisteredManagers sync.Map
+// Feynman's ExtraChildToolProvider registered. Keyed by weak.Pointer[subagents.Manager]
+// with runtime.AddCleanup so repeated registrations deduplicate across /reload while
+// disposed managers (including Session.Dispose fast exits) are GC-reclaimed without leaks.
+var (
+	feynmanRegisteredManagersMu sync.Mutex
+	feynmanRegisteredManagers   = make(map[weak.Pointer[subagents.Manager]]struct{})
+)
+
+func markFeynmanManagerRegistered(mgr *subagents.Manager) bool {
+	if mgr == nil {
+		return false
+	}
+	wp := weak.Make(mgr)
+	feynmanRegisteredManagersMu.Lock()
+	if _, exists := feynmanRegisteredManagers[wp]; exists {
+		feynmanRegisteredManagersMu.Unlock()
+		return false
+	}
+	feynmanRegisteredManagers[wp] = struct{}{}
+	feynmanRegisteredManagersMu.Unlock()
+	runtime.AddCleanup(mgr, func(key weak.Pointer[subagents.Manager]) {
+		feynmanRegisteredManagersMu.Lock()
+		delete(feynmanRegisteredManagers, key)
+		feynmanRegisteredManagersMu.Unlock()
+	}, wp)
+	return true
+}
+
+func isFeynmanManagerRegistered(mgr *subagents.Manager) bool {
+	if mgr == nil {
+		return false
+	}
+	wp := weak.Make(mgr)
+	feynmanRegisteredManagersMu.Lock()
+	_, ok := feynmanRegisteredManagers[wp]
+	feynmanRegisteredManagersMu.Unlock()
+	return ok
+}
+
+func unregisterFeynmanManager(mgr *subagents.Manager) {
+	if mgr == nil {
+		return
+	}
+	wp := weak.Make(mgr)
+	feynmanRegisteredManagersMu.Lock()
+	delete(feynmanRegisteredManagers, wp)
+	feynmanRegisteredManagersMu.Unlock()
+}
 
 // feynmanRoleSpecs returns the 4 specialized Feynman research subagent RoleSpecs.
 // Distinct feynman-* names avoid shadowing microPi's protected built-in research and verifier roles.
@@ -127,7 +174,7 @@ func (e *feynmanExt) registerFeynmanSubagents(sess *coding.Session) {
 	e.subagentMgr = mgr
 	e.subagentMgrMu.Unlock()
 
-	if _, loaded := feynmanRegisteredManagers.LoadOrStore(mgr, struct{}{}); !loaded {
+	if markFeynmanManagerRegistered(mgr) {
 		mgr.RegisterExtraChildToolProvider(makeFeynmanChildToolProvider(sess))
 	}
 }
@@ -137,9 +184,7 @@ func (e *feynmanExt) cleanupFeynmanSubagentRegistration() {
 	mgr := e.subagentMgr
 	e.subagentMgr = nil
 	e.subagentMgrMu.Unlock()
-	if mgr != nil {
-		feynmanRegisteredManagers.Delete(mgr)
-	}
+	unregisterFeynmanManager(mgr)
 }
 
 // makeFeynmanChildToolProvider forwards currently active root-session research tools to
@@ -198,7 +243,7 @@ var feynmanResearcherPrompt = strings.TrimSpace(`You are Feynman's evidence-gath
    - Biomedical papers: science_search with source="pubmed", then source="europepmc" for open-access full-text JATS sections.
    - Citation graphs: science_search with source="openalex" using openalex_citations: / openalex_references:.
    - Conceptual or semantic discovery: science_search with source="openalex" using a "semantic:" query prefix.
-   - Known paper IDs / DOIs: science_search with source="arxiv" or source="crossref", or active arxiv_paper / arxiv_fetch (which supports local html, text/.md, pdf, and source downloads); prefer paper_read for structured section, math, and table reading (disk-cached arXiv HTML -> ar5iv -> LaTeX e-print -> host pdftotext -> PDF MCP) and pdf_info / pdf_to_images when available.
+   - Known paper IDs / DOIs: science_search with source="arxiv" or source="crossref", or active arxiv_paper / arxiv_fetch (which supports local html, text/.md, pdf, and source downloads); prefer paper_read for structured section, math, and table reading (disk-cached arXiv HTML -> ar5iv -> LaTeX e-print -> host pdftotext -> PDF MCP) and pdf_info / pdf_to_images + read(path, question: "...") when inspecting rendered PDF figures or tables without inflating context with image tokens.
    - Web, docs, repos, grey literature: active web_search (or configured web-search MCP), then web_fetch (or configured MCP fetchers such as fastcrw on legitimate technical failures like JS/SPA empty shells or transient network errors).
 4. Fetch fallback & anti-bot policy: if web_fetch returns status="blocked_antibot" or encounters a CAPTCHA/anti-bot gate, STOP immediately and mark the source Blocked/Unverified. Never attempt to bypass CAPTCHAs or anti-bot protections.
 
@@ -310,7 +355,7 @@ Apply skeptical, fair, and constructive scrutiny to AI/ML research artifacts. Wh
 - Distinguish FATAL, MAJOR, and MINOR issues.
 - Preserve uncertainty: frame publication readiness as revision risk and evidence quality, never predict venue acceptance.
 - Keep looking after finding the first major issue.
-- Use active research tools (science_search, paper_read, web_fetch, hf_*, active arxiv_*, web_search, MCPs) to spot-check decisive citations and claims. On CAPTCHA/anti-bot gates, stop and mark Blocked/Unverified; never attempt bypass.
+- Use active research tools (science_search, paper_read, web_fetch, hf_*, pdf_to_images + read(path, question: "..."), active arxiv_*, web_search, MCPs) to spot-check decisive citations, figures, and claims without filling context with raw images. On CAPTCHA/anti-bot gates, stop and mark Blocked/Unverified; never attempt bypass.
 
 ## Required two-part output format
 ### Part 1: Structured Review

@@ -80,3 +80,55 @@ func handleInputGuard(ctx context.Context, evt extension.InputEvent) (extension.
 	notifyUI(ctx, blockingModeMessage(mode, "/skill:"+skill), "warning")
 	return extension.InputEventResultHandled{}, nil
 }
+
+// handlePlanReadOnlyToolCall blocks Feynman disk-writing tool invocations while /plan read-only
+// mode is active, matching /btw read-only guard parity: paper_annotate is always blocked, and
+// web_fetch(save_path) / pdf_to_images(out_dir) are blocked when a destination path is supplied
+// (failing closed on non-string values). Read-only calls and internal-cache pdf_to_images stay allowed.
+func handlePlanReadOnlyToolCall(ctx context.Context, rawEvt extension.ToolCallEvent) (extension.ToolCallEventResult, error) {
+	evt, ok := rawEvt.(extension.CustomToolCallEvent)
+	if !ok {
+		return extension.ToolCallEventResult{}, nil
+	}
+	mode, blocked := blockingWorkflowMode(coding.SessionFromContext(ctx))
+	if !blocked || mode != "plan" {
+		return extension.ToolCallEventResult{}, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(evt.ToolName)) {
+	case paperAnnotateToolName:
+		return extension.ToolCallEventResult{
+			Block:  true,
+			Reason: fmt.Sprintf("Tool %q is blocked while /plan read-only mode is active.", evt.ToolName),
+		}, nil
+	case webFetchToolName:
+		if hasNonEmptyOrInvalidInputKey(evt.Input, "save_path") {
+			return extension.ToolCallEventResult{
+				Block:  true,
+				Reason: "web_fetch with save_path is blocked while /plan read-only mode is active. Omit save_path to inspect the page read-only.",
+			}, nil
+		}
+	case pdfToImagesToolName:
+		if hasNonEmptyOrInvalidInputKey(evt.Input, "out_dir") {
+			return extension.ToolCallEventResult{
+				Block:  true,
+				Reason: "pdf_to_images with out_dir is blocked while /plan read-only mode is active. Omit out_dir to render into Feynman's internal cache.",
+			}, nil
+		}
+	}
+	return extension.ToolCallEventResult{}, nil
+}
+
+// hasNonEmptyOrInvalidInputKey reports whether input contains key (case-insensitively) with a
+// non-nil value that is either a non-empty string or a non-string (fail-closed).
+func hasNonEmptyOrInvalidInputKey(input map[string]any, key string) bool {
+	for k, v := range input {
+		if !strings.EqualFold(strings.TrimSpace(k), key) || v == nil {
+			continue
+		}
+		s, isStr := v.(string)
+		if !isStr || strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}

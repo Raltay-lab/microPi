@@ -13,7 +13,7 @@ Do not ask for confirmation. Briefly summarize the review plan to the user and c
 
 Follow `<feynman_capabilities>` for live tool availability in this session:
 - **Local files / drafts:** Inspect directly with `read` (and `project_search` / `grep` / `find` for linked codebases).
-- **arXiv IDs, URLs, DOCX, TeX, and PDFs:** Use `paper_read` (arXiv HTML → ar5iv → LaTeX source → Poppler `pdftotext` / DOCX XML), `pdf_info` (when Poppler `pdfinfo` is available), and `pdf_to_images` + vision `read` (when Poppler `pdftoppm` is available for inspecting figures, plots, and dense tables). Use `arxiv_paper`, `science_search`, `hf_*`, `web_fetch`, and connected MCP servers (`alphaxiv`, PDF MCPs, `fastcrw`) discovered via `tool_search` / `codemode` to verify related work, datasets, and linked code.
+- **arXiv IDs, URLs, DOCX, TeX, and PDFs:** Use `paper_read` (arXiv HTML → ar5iv → LaTeX source → Poppler `pdftotext` / DOCX XML), `pdf_info` (when Poppler `pdfinfo` is available), and `pdf_to_images` + `read(path, question: "...")` (when Poppler `pdftoppm` is available for inspecting figures, plots, and dense tables without filling main context with image tokens; omit `question` only for 1–2 pages needing raw visual detail). Use `arxiv_paper`, `science_search`, `hf_*`, `web_fetch`, and connected MCP servers (`alphaxiv`, PDF MCPs, `fastcrw`) discovered via `tool_search` / `codemode` to verify related work, datasets, and linked code.
 - **Honest anti-bot / CAPTCHA policy:** Never attempt to bypass CAPTCHA or anti-bot gates. If the artifact or a critical linked resource cannot be parsed or hits an anti-bot gate (`blocked_antibot`), record the exact failure, mark affected checks `Verification: BLOCKED`, and clearly distinguish blocked checks from genuine paper weaknesses.
 
 ## Required Artifacts
@@ -31,7 +31,7 @@ Follow `<feynman_capabilities>` for live tool availability in this session:
 2. Continue immediately in the same turn. Do not end after planning.
 3. Inspect the artifact thoroughly:
    - For local files, read or parse the file directly.
-   - For PDFs, use `pdf_info`, `paper_read`, and (for figures/tables) `pdf_to_images` + `read`, or any configured PDF MCP server. If PDF extraction is unavailable or fails, continue from available metadata/abstract/HTML/LaTeX fallbacks, record the failure explicitly, and produce a partial or `Verification: BLOCKED` review artifact.
+   - For PDFs, use `pdf_info`, `paper_read`, and (for figures/tables) `pdf_to_images` + `read(path, question: "...")`, or any configured PDF MCP server. If PDF extraction is unavailable or fails, continue from available metadata/abstract/HTML/LaTeX fallbacks, record the failure explicitly, and produce a partial or `Verification: BLOCKED` review artifact.
    - For arXiv IDs or URLs, fetch the paper/source directly (`paper_read`, `arxiv_paper`, `web_fetch`) and record the exact URL.
    - Inspect linked code, datasets (`hf_dataset_info`, `hf_repo_files`, `hf_repo_read_file`), supplemental material, or key citations when reachable and material to the critique.
 4. Write evidence notes to `{{SCRATCH_DIR}}/drafts/{{SLUG}}-review-evidence.md` before writing the final review. Include quoted or paraphrased claims, observed methods, reported metrics, baseline comparisons, reproducibility facts, and every inspected file path or URL.

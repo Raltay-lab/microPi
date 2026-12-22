@@ -2,6 +2,7 @@ package fastxivext
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -267,5 +268,93 @@ func TestSettingsPermissionsAndCloseGuards(t *testing.T) {
 	ctrl.close()
 	if bgCtx.Err() == nil {
 		t.Fatal("expected ctrl.close() to cancel background context")
+	}
+}
+
+// µPi: guards ErrCaptchaOrRateLimit across html, text, pdf, and source for HTTP 200 challenge
+// pages, HTTP 429 rate-limit responses, and HTTP 403/503 anti-bot challenges (without false
+// positives on plain 403/503 errors).
+func TestFetchPaperCaptchaAndRateLimitSentinel(t *testing.T) {
+	const captchaBody = `<!doctype html><html><body><div id="cf-challenge">Please verify you are human</div></body></html>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/html/2408.20001", "/pdf/2408.20001.pdf", "/e-print/2408.20001":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(captchaBody))
+		case "/pdf/2408.20002.pdf", "/e-print/2408.20002":
+			// Challenge HTML served with misleading binary content-type.
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte(captchaBody))
+		case "/html/2408.20003", "/pdf/2408.20003.pdf":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("slow down"))
+		case "/html/2408.20004":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(captchaBody))
+		case "/e-print/2408.20004":
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(captchaBody))
+		case "/html/2408.20005":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("plain forbidden"))
+		case "/pdf/2408.20005.pdf":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("maintenance window"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	papersDir := filepath.Join(dir, "papers")
+
+	wantSentinel := []struct {
+		id     string
+		format string
+	}{
+		{"2408.20001", "html"},
+		{"2408.20001", "text"},
+		{"2408.20001", "pdf"},
+		{"2408.20001", "source"},
+		{"2408.20002", "pdf"},
+		{"2408.20002", "source"},
+		{"2408.20003", "html"},
+		{"2408.20003", "pdf"},
+		{"2408.20004", "html"},
+		{"2408.20004", "source"},
+	}
+	for _, tc := range wantSentinel {
+		_, err := FetchPaper(context.Background(), srv.Client(), srv.URL, dir, tc.id, tc.format, "")
+		if !errors.Is(err, ErrCaptchaOrRateLimit) {
+			t.Errorf("FetchPaper(%s, %s) err = %v, want errors.Is(_, ErrCaptchaOrRateLimit)", tc.id, tc.format, err)
+		}
+	}
+
+	plainErrors := []struct {
+		id     string
+		format string
+	}{
+		{"2408.20005", "html"},
+		{"2408.20005", "pdf"},
+	}
+	for _, tc := range plainErrors {
+		_, err := FetchPaper(context.Background(), srv.Client(), srv.URL, dir, tc.id, tc.format, "")
+		if err == nil {
+			t.Errorf("FetchPaper(%s, %s) succeeded, want HTTP error", tc.id, tc.format)
+		} else if errors.Is(err, ErrCaptchaOrRateLimit) {
+			t.Errorf("FetchPaper(%s, %s) unexpectedly matched ErrCaptchaOrRateLimit: %v", tc.id, tc.format, err)
+		}
+	}
+
+	entries, err := os.ReadDir(papersDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected zero cached files after rejected downloads, got %d", len(entries))
 	}
 }

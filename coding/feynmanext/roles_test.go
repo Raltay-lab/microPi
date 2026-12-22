@@ -7,10 +7,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
@@ -232,7 +234,7 @@ func TestSubagentProviderOnceGuardAcrossReload(t *testing.T) {
 	if mgr1 == nil {
 		t.Fatal("expected mgr1")
 	}
-	if _, ok := feynmanRegisteredManagers.Load(mgr1); !ok {
+	if !isFeynmanManagerRegistered(mgr1) {
 		t.Fatal("expected mgr1 recorded in feynmanRegisteredManagers after startup")
 	}
 
@@ -240,7 +242,7 @@ func TestSubagentProviderOnceGuardAcrossReload(t *testing.T) {
 	ext := &feynmanExt{}
 	ext.registerFeynmanSubagents(sess)
 	ext.registerFeynmanSubagents(sess)
-	if _, ok := feynmanRegisteredManagers.Load(mgr1); !ok {
+	if !isFeynmanManagerRegistered(mgr1) {
 		t.Fatal("expected mgr1 to remain registered")
 	}
 
@@ -255,7 +257,7 @@ func TestSubagentProviderOnceGuardAcrossReload(t *testing.T) {
 	if mgr2 == mgr1 {
 		t.Fatal("expected Session.Reload to create a fresh *subagents.Manager")
 	}
-	if _, ok := feynmanRegisteredManagers.Load(mgr2); !ok {
+	if !isFeynmanManagerRegistered(mgr2) {
 		t.Fatal("expected fresh mgr2 registered in feynmanRegisteredManagers after reload")
 	}
 	for _, role := range []string{RoleFeynmanResearcher, RoleFeynmanWriter, RoleFeynmanVerifier, RoleFeynmanReviewer} {
@@ -674,5 +676,39 @@ func TestFeynmanJudgePromptsAndStrictWorkflowContracts(t *testing.T) {
 	}
 	if strings.Contains(string(reviewRaw), `"verdict": true`) {
 		t.Fatal("standalone review.md must not mandate judge mode verdict: true")
+	}
+}
+
+// µPi: guards weak.Pointer + runtime.AddCleanup manager tracking so a disposed subagents.Manager
+// is reclaimed from feynmanRegisteredManagers even if OnSessionShutdown never fires.
+func TestFeynmanRegisteredManagersReclaimedOnGC(t *testing.T) {
+	wp := func() weak.Pointer[subagents.Manager] {
+		mgr := &subagents.Manager{}
+		if !markFeynmanManagerRegistered(mgr) {
+			t.Fatal("expected first markFeynmanManagerRegistered to return true")
+		}
+		if markFeynmanManagerRegistered(mgr) {
+			t.Fatal("expected duplicate markFeynmanManagerRegistered to return false")
+		}
+		if !isFeynmanManagerRegistered(mgr) {
+			t.Fatal("expected mgr to be registered while strongly reachable")
+		}
+		return weak.Make(mgr)
+	}()
+
+	reclaimed := false
+	for range 20 {
+		runtime.GC()
+		feynmanRegisteredManagersMu.Lock()
+		_, stillPresent := feynmanRegisteredManagers[wp]
+		feynmanRegisteredManagersMu.Unlock()
+		if !stillPresent && wp.Value() == nil {
+			reclaimed = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !reclaimed {
+		t.Fatal("expected dropped *subagents.Manager entry to be reclaimed from feynmanRegisteredManagers after GC")
 	}
 }
