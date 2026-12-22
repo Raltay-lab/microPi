@@ -724,7 +724,7 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 	}
 	bodyRich := buildBeforeAgentStartMessage(fixedNow, capSnap, "plan")
 	for _, want := range []string{
-		"fastxiv (arxiv_search, arxiv_paper, arxiv_fetch); alphaxiv MCP; science_search (source=arxiv)",
+		"fastxiv (arxiv_search, arxiv_paper, arxiv_fetch) [arxiv_fetch supports html/text/pdf/source]; alphaxiv MCP; science_search (source=arxiv)",
 		"web_search: web_search",
 		"url_fetch: web_fetch; fastcrw MCP",
 		"document_reading: paper_read, pdf_info, read",
@@ -916,5 +916,19 @@ func TestEnableFailedReloadPassesNilAPIWhenSessionPresent(t *testing.T) {
 	notice := ui.lastNotice()
 	if !strings.Contains(notice, "Feynman: enabled") || !strings.Contains(notice, "Automatic reload unavailable") {
 		t.Fatalf("unexpected notice after failed reload:\n%s", notice)
+	}
+}
+
+func TestCapabilitiesArxivFetchAndPaperReadHints(t *testing.T) {
+	cap := capabilitySnapshot{
+		ArxivTools:   []string{"arxiv_search", "arxiv_paper", "arxiv_fetch"},
+		DocReadTools: []string{"paper_read", "read"},
+	}
+	msg := buildBeforeAgentStartMessage(time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC), cap, "")
+	if !strings.Contains(msg, "[arxiv_fetch supports html/text/pdf/source]") {
+		t.Fatalf("expected arxiv_fetch html/text/pdf/source hint in capabilities block:\n%s", msg)
+	}
+	if !strings.Contains(msg, "shares fastxiv HTML/LaTeX/PDF cache") {
+		t.Fatalf("expected paper_read shared fastxiv cache hint in capabilities block:\n%s", msg)
 	}
 }

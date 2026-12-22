@@ -51,6 +51,7 @@ type feynmanExt struct {
 	pdfInfoRegistered     bool
 	pdfToImagesRegistered bool
 	cancelWorkflow        func(ctx context.Context, sess *coding.Session) (string, bool)
+	verdictLookup         func(sess *coding.Session, id string) (*subagents.Verdict, bool)
 }
 
 func (e *feynmanExt) now() time.Time {
@@ -174,6 +175,7 @@ func Factory() extension.ExtensionFactory {
 		pi.OnSessionShutdown(ext.onSessionShutdown)
 		pi.OnBeforeAgentStart(ext.handleBeforeAgentStart)
 		pi.OnInput(handleInputGuard)
+		extension.OnReadOnlyTransparentToolCall(pi, ext.onStrictJudgeToolCall)
 		pi.OnToolExecutionEnd(ext.onToolExecutionEnd)
 		pi.OnAgentBeforeSettle(ext.onAgentBeforeSettle)
 		pi.OnResourcesDiscover(ext.onResourcesDiscover)

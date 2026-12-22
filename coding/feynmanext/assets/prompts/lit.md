@@ -46,7 +46,7 @@ Follow `<feynman_capabilities>` for live tool availability in this session:
 
 3. **Synthesize** — Write the draft to `{{SCRATCH_DIR}}/drafts/{{SLUG}}-draft.md`. Separate consensus, disagreements, and open questions. For publication-corpus reviews, also identify 3–5 research trajectories and the 3–5 papers that most changed the corpus direction; rank them by contrastive originality, methodology strength, and relationship to prior art rather than by author prestige alone. When useful, propose concrete next experiments or follow-up reading. Use Markdown tables for quantitative comparisons and Mermaid diagrams for taxonomies, method pipelines, or lab trajectory maps when the structure is source-supported and informs the reader's research decision. Keep the output to research evidence, source coverage, and next research decisions; do not create non-research operational artifacts from a literature review run.
 
-4. **Cite** — For multi-agent runs, spawn `feynman-verifier` (`fork: true`, `wait: true`) to add inline `[1]`/`[2]` citations, verify every source URL, cross-check paper identifiers against two scholarly indexes, and write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md`:
+4. **Cite** — For multi-agent runs, spawn `feynman-verifier` in structured judge mode (`fork: true`, `verdict: true`, `wait: true`) to add inline `[1]`/`[2]` citations, verify every source URL, cross-check paper identifiers against two scholarly indexes, and write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md`:
 
 ```json
 {
@@ -55,15 +55,16 @@ Follow `<feynman_capabilities>` for live tool availability in this session:
       "type_name": "feynman-verifier",
       "role": "Cite & verify literature",
       "fork": true,
-      "prompt": "Add inline citations to {{SCRATCH_DIR}}/drafts/{{SLUG}}-draft.md using {{SCRATCH_DIR}}/drafts/{{SLUG}}-research-*.md. Verify every URL and cross-check paper DOIs/arXiv IDs across two scholarly indexes. Mark anti-bot blocked sources Blocked/Unverified. Write the cited review to {{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md."
+      "verdict": true,
+      "prompt": "Add inline citations to {{SCRATCH_DIR}}/drafts/{{SLUG}}-draft.md using {{SCRATCH_DIR}}/drafts/{{SLUG}}-research-*.md. Verify every URL and cross-check paper DOIs/arXiv IDs across two scholarly indexes. Mark anti-bot blocked sources Blocked/Unverified. Write the cited review to {{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md, then record your structured pass/fail verdict."
     }
   ],
   "wait": true
 }
 ```
 
-   For narrow direct-search runs, verify URLs and identifiers yourself and write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md`.
+   If `feynman-verifier` records `verdict: "fail"`, resolve its findings and re-run with `verdict: true`. For narrow direct-search runs, verify URLs and identifiers yourself and write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md`.
 
-5. **Verify** — Only after `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists, for multi-agent runs spawn `feynman-reviewer` (`fork: true`, `wait: true`) as an evidence-integrity pass to check the cited draft for unsupported claims, logical gaps, zombie sections, and single-source critical findings, writing `{{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md`. For narrow direct-search runs, perform this verification pass yourself. Fix `FATAL` issues before delivering (writing `{{SCRATCH_DIR}}/drafts/{{SLUG}}-revised.md` if >3 substantive fixes are needed). Note `MAJOR` issues in `Open Questions`. If `FATAL` issues were found, run one more verification pass after the fixes.
+5. **Verify** — Only after `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists and `feynman-verifier` passed, for multi-agent runs spawn `feynman-reviewer` in structured judge mode (`fork: true`, `verdict: true`, `wait: true`) as an evidence-integrity pass to check the cited draft for unsupported claims, logical gaps, zombie sections, and single-source critical findings, writing `{{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md` (omitting any prose `## Verdict` heading) and recording a structured `pass`/`fail` verdict. For narrow direct-search runs, perform this verification pass yourself. If `feynman-reviewer` records `verdict: "fail"` (`FATAL`/`MAJOR` integrity blockers), fix them before delivering (writing `{{SCRATCH_DIR}}/drafts/{{SLUG}}-revised.md` if >3 substantive fixes are needed) and re-run `feynman-reviewer` with `verdict: true` until `pass` (also re-run `feynman-verifier` with `verdict: true` if post-review edits add new citations or factual claims). Accept `MINOR` notes.
 
 6. **Deliver** — Save the final literature review to `{{DELIVERABLE_PATH}}`. Write a provenance record alongside it at `{{PROVENANCE_PATH}}` listing: date (`{{DATE}}`), sources consulted vs. accepted vs. rejected/blocked, verification status (`PASS` / `PASS WITH NOTES` / `BLOCKED`), plan path (`{{SCRATCH_DIR}}/plans/{{SLUG}}.md`), and intermediate research files used; for publication-corpus reviews, include `{{OUTPUT_DIR}}/notes/{{SLUG}}-publications.md` and unresolved corpus gaps. Before you stop, verify on disk that both `{{DELIVERABLE_PATH}}` and `{{PROVENANCE_PATH}}` exist; do not stop at an intermediate cited draft alone.

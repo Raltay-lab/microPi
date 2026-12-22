@@ -325,7 +325,11 @@ func buildBeforeAgentStartMessage(now time.Time, cap capabilitySnapshot, blockin
 func formatArxivCapability(cap capabilitySnapshot) string {
 	var parts []string
 	if len(cap.ArxivTools) > 0 {
-		parts = append(parts, "fastxiv ("+strings.Join(cap.ArxivTools, ", ")+")")
+		label := "fastxiv (" + strings.Join(cap.ArxivTools, ", ") + ")"
+		if slices.Contains(cap.ArxivTools, "arxiv_fetch") {
+			label += " [arxiv_fetch supports html/text/pdf/source]"
+		}
+		parts = append(parts, label)
 	}
 	if cap.HasAlphaXivMCP {
 		parts = append(parts, "alphaxiv MCP")
@@ -375,7 +379,11 @@ func formatURLFetchCapability(cap capabilitySnapshot) string {
 func formatDocReadCapability(cap capabilitySnapshot) string {
 	var parts []string
 	if len(cap.DocReadTools) > 0 {
-		parts = append(parts, strings.Join(cap.DocReadTools, ", "))
+		label := strings.Join(cap.DocReadTools, ", ")
+		if slices.Contains(cap.DocReadTools, "paper_read") {
+			label += " (prefer paper_read for structured arXiv sections/math/tables; shares fastxiv HTML/LaTeX/PDF cache)"
+		}
+		parts = append(parts, label)
 	}
 	if cap.HasPDFMCP {
 		parts = append(parts, "PDF/document MCP")

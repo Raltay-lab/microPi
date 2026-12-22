@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/coding/subagents"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
 )
 
@@ -122,13 +124,57 @@ func (e *feynmanExt) onAgentBeforeSettle(ctx context.Context, evt *extension.Age
 	}, nil
 }
 
+func (e *feynmanExt) lookupSubagentVerdict(sess *coding.Session, id string) (*subagents.Verdict, bool) {
+	if e != nil && e.verdictLookup != nil {
+		return e.verdictLookup(sess, id)
+	}
+	if sess == nil {
+		return nil, false
+	}
+	return subagents.ForSession(sess).LastVerdict(id)
+}
+
 // reconcilePendingSubagents checks any async (wait: false) verifier/reviewer subagent IDs
-// recorded on the active WorkflowRun against the session's background job hub.
+// recorded on the active WorkflowRun against the session's background job hub and structured
+// subagents.Manager.LastVerdict (never scanning prose).
 func (e *feynmanExt) reconcilePendingSubagents(ctx context.Context, sess *coding.Session) {
 	if sess == nil || sess.BackgroundJobs() == nil {
 		return
 	}
 	hub := sess.BackgroundJobs()
+
+	// Snapshot pending IDs under workflowMu and query hub/subagents unlocked to prevent lock inversion.
+	e.workflowMu.Lock()
+	if e.workflowRun == nil || !e.workflowRun.Active {
+		e.workflowMu.Unlock()
+		return
+	}
+	needVerifier := !e.workflowRun.VerifierPassed && len(e.workflowRun.PendingVerifierIDs) > 0
+	needReviewer := !e.workflowRun.ReviewerPassed && len(e.workflowRun.PendingReviewerIDs) > 0
+	var vIDs, rIDs []string
+	if needVerifier {
+		vIDs = slices.Clone(e.workflowRun.PendingVerifierIDs)
+	}
+	if needReviewer {
+		rIDs = slices.Clone(e.workflowRun.PendingReviewerIDs)
+	}
+	e.workflowMu.Unlock()
+
+	if !needVerifier && !needReviewer {
+		return
+	}
+
+	var vRes pendingJudgeReconcile
+	if needVerifier {
+		vRes = reconcilePendingJudgeIDs(hub, sess, vIDs, e.lookupSubagentVerdict)
+	}
+	var rRes pendingJudgeReconcile
+	if needReviewer {
+		rRes = reconcilePendingJudgeIDs(hub, sess, rIDs, e.lookupSubagentVerdict)
+	}
+	if !vRes.changed && !rRes.changed {
+		return
+	}
 
 	e.workflowMu.Lock()
 	if e.workflowRun == nil || !e.workflowRun.Active {
@@ -136,29 +182,43 @@ func (e *feynmanExt) reconcilePendingSubagents(ctx context.Context, sess *coding
 		return
 	}
 	changed := false
-	if !e.workflowRun.VerifierRan && len(e.workflowRun.PendingVerifierIDs) > 0 {
-		ok, remaining, updated := reconcilePendingSubagentIDs(hub, e.workflowRun.PendingVerifierIDs)
-		if ok {
+	if needVerifier && vRes.changed && !e.workflowRun.VerifierPassed {
+		if vRes.ran {
 			e.workflowRun.VerifierRan = true
+		}
+		if vRes.passed {
+			e.workflowRun.VerifierPassed = true
+			e.workflowRun.VerifierVerdict = cloneVerdict(vRes.verdict)
 			e.workflowRun.PendingVerifierIDs = nil
 			advanceWorkflowStage(e.workflowRun, "cite")
-			changed = true
-		} else if updated {
-			e.workflowRun.PendingVerifierIDs = remaining
-			changed = true
+		} else {
+			if vRes.verdict != nil {
+				e.workflowRun.VerifierVerdict = cloneVerdict(vRes.verdict)
+			} else if vRes.ran {
+				e.workflowRun.VerifierVerdict = nil
+			}
+			e.workflowRun.PendingVerifierIDs = mergePendingIDs(e.workflowRun.PendingVerifierIDs, vIDs, vRes.remaining)
 		}
+		changed = true
 	}
-	if !e.workflowRun.ReviewerRan && len(e.workflowRun.PendingReviewerIDs) > 0 {
-		ok, remaining, updated := reconcilePendingSubagentIDs(hub, e.workflowRun.PendingReviewerIDs)
-		if ok {
+	if needReviewer && rRes.changed && !e.workflowRun.ReviewerPassed {
+		if rRes.ran {
 			e.workflowRun.ReviewerRan = true
+		}
+		if rRes.passed {
+			e.workflowRun.ReviewerPassed = true
+			e.workflowRun.ReviewerVerdict = cloneVerdict(rRes.verdict)
 			e.workflowRun.PendingReviewerIDs = nil
 			advanceWorkflowStage(e.workflowRun, "review")
-			changed = true
-		} else if updated {
-			e.workflowRun.PendingReviewerIDs = remaining
-			changed = true
+		} else {
+			if rRes.verdict != nil {
+				e.workflowRun.ReviewerVerdict = cloneVerdict(rRes.verdict)
+			} else if rRes.ran {
+				e.workflowRun.ReviewerVerdict = nil
+			}
+			e.workflowRun.PendingReviewerIDs = mergePendingIDs(e.workflowRun.PendingReviewerIDs, rIDs, rRes.remaining)
 		}
+		changed = true
 	}
 	if !changed {
 		e.workflowMu.Unlock()
@@ -172,27 +232,79 @@ func (e *feynmanExt) reconcilePendingSubagents(ctx context.Context, sess *coding
 	e.setStatusPill(ctx, formatWorkflowStatusPill(&snapshot))
 }
 
-func reconcilePendingSubagentIDs(hub *jobs.Manager, ids []string) (succeeded bool, remaining []string, changed bool) {
+type pendingJudgeReconcile struct {
+	passed    bool
+	ran       bool
+	verdict   *subagents.Verdict
+	remaining []string
+	changed   bool
+}
+
+func reconcilePendingJudgeIDs(
+	hub *jobs.Manager,
+	sess *coding.Session,
+	ids []string,
+	lookup func(sess *coding.Session, id string) (*subagents.Verdict, bool),
+) pendingJudgeReconcile {
+	var res pendingJudgeReconcile
 	for _, id := range ids {
 		job, exists := hub.Get(id)
 		if !exists {
-			changed = true
+			res.changed = true
 			continue
 		}
 		if job.Status == jobs.StatusIdle || job.Status == jobs.StatusDone {
-			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(job.StateDetail)), "error:") {
-				return true, nil, true
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(job.StateDetail)), "error:") {
+				res.changed = true
+				continue
 			}
-			changed = true
+			res.ran = true
+			res.changed = true
+			if lookup != nil {
+				if v, ok := lookup(sess, id); ok && v != nil {
+					if v.Passed() {
+						res.passed = true
+						res.verdict = cloneVerdict(v)
+						res.remaining = nil
+						return res
+					}
+					if v.Failed() {
+						res.verdict = cloneVerdict(v)
+					}
+				}
+			}
 			continue
 		}
 		if job.Status.IsTerminal() {
-			changed = true
+			res.changed = true
 			continue
 		}
-		remaining = append(remaining, id)
+		res.remaining = append(res.remaining, id)
 	}
-	return false, remaining, changed
+	return res
+}
+
+// mergePendingIDs removes IDs that were checked in snapshot and are no longer in remaining,
+// while preserving any newer pending IDs added concurrently after snapshot was taken.
+func mergePendingIDs(current, snapshot, remaining []string) []string {
+	checked := make(map[string]struct{}, len(snapshot))
+	for _, id := range snapshot {
+		checked[id] = struct{}{}
+	}
+	keep := make(map[string]struct{}, len(remaining))
+	for _, id := range remaining {
+		keep[id] = struct{}{}
+	}
+	var out []string
+	for _, id := range current {
+		if _, wasChecked := checked[id]; wasChecked {
+			if _, stillPending := keep[id]; !stillPending {
+				continue
+			}
+		}
+		out = append(out, id)
+	}
+	return out
 }
 
 func (e *feynmanExt) confirmReplicateEnvironment(ctx context.Context) {
@@ -275,6 +387,15 @@ func inspectDeliverable(run *WorkflowRun) (matchedPath string, content string, o
 	return run.DeliverablePath, "", false
 }
 
+func truncateVerdictSummary(summary string) string {
+	const maxLen = 600
+	s := strings.TrimSpace(summary)
+	if len(s) <= maxLen {
+		return s
+	}
+	return strings.TrimSpace(s[:maxLen]) + "..."
+}
+
 func collectMissingWorkflowRequirements(run *WorkflowRun, matchedDeliverable string, hasDeliverable bool) []string {
 	var missing []string
 	if !hasDeliverable {
@@ -293,11 +414,25 @@ func collectMissingWorkflowRequirements(run *WorkflowRun, matchedDeliverable str
 			}
 		}
 		if run.UsedMultiAgent {
-			if !run.VerifierRan {
-				missing = append(missing, fmt.Sprintf("required multi-agent verification stage not completed: invoke %s via invoke_subagent (wait: true)", RoleFeynmanVerifier))
+			if !run.VerifierPassed {
+				switch {
+				case run.VerifierVerdict != nil && run.VerifierVerdict.Failed():
+					missing = append(missing, fmt.Sprintf("required %s judge recorded verdict=fail (fix findings and re-run with verdict: true): %s", RoleFeynmanVerifier, truncateVerdictSummary(run.VerifierVerdict.Summary)))
+				case run.VerifierRan:
+					missing = append(missing, fmt.Sprintf("required %s stage ended without a passing structured verdict: re-invoke %s via invoke_subagent (wait: true, verdict: true)", RoleFeynmanVerifier, RoleFeynmanVerifier))
+				default:
+					missing = append(missing, fmt.Sprintf("required multi-agent verification stage not passed: invoke %s via invoke_subagent (wait: true, verdict: true)", RoleFeynmanVerifier))
+				}
 			}
-			if !run.ReviewerRan {
-				missing = append(missing, fmt.Sprintf("required multi-agent review stage not completed: invoke %s via invoke_subagent (wait: true)", RoleFeynmanReviewer))
+			if !run.ReviewerPassed {
+				switch {
+				case run.ReviewerVerdict != nil && run.ReviewerVerdict.Failed():
+					missing = append(missing, fmt.Sprintf("required %s judge recorded verdict=fail (fix blocking findings and re-run with verdict: true; also re-run %s if edits add new citations or claims): %s", RoleFeynmanReviewer, RoleFeynmanVerifier, truncateVerdictSummary(run.ReviewerVerdict.Summary)))
+				case run.ReviewerRan:
+					missing = append(missing, fmt.Sprintf("required %s stage ended without a passing structured verdict: re-invoke %s via invoke_subagent (wait: true, verdict: true)", RoleFeynmanReviewer, RoleFeynmanReviewer))
+				default:
+					missing = append(missing, fmt.Sprintf("required multi-agent review stage not passed: invoke %s via invoke_subagent (wait: true, verdict: true)", RoleFeynmanReviewer))
+				}
 			}
 		}
 	}

@@ -198,7 +198,7 @@ var feynmanResearcherPrompt = strings.TrimSpace(`You are Feynman's evidence-gath
    - Biomedical papers: science_search with source="pubmed", then source="europepmc" for open-access full-text JATS sections.
    - Citation graphs: science_search with source="openalex" using openalex_citations: / openalex_references:.
    - Conceptual or semantic discovery: science_search with source="openalex" using a "semantic:" query prefix.
-   - Known paper IDs / DOIs: science_search with source="arxiv" or source="crossref", or active arxiv_paper / arxiv_fetch; read full text via paper_read (arXiv HTML -> ar5iv -> LaTeX e-print -> host pdftotext -> PDF MCP) and pdf_info / pdf_to_images when available.
+   - Known paper IDs / DOIs: science_search with source="arxiv" or source="crossref", or active arxiv_paper / arxiv_fetch (which supports local html, text/.md, pdf, and source downloads); prefer paper_read for structured section, math, and table reading (disk-cached arXiv HTML -> ar5iv -> LaTeX e-print -> host pdftotext -> PDF MCP) and pdf_info / pdf_to_images when available.
    - Web, docs, repos, grey literature: active web_search (or configured web-search MCP), then web_fetch (or configured MCP fetchers such as fastcrw on legitimate technical failures like JS/SPA empty shells or transient network errors).
 4. Fetch fallback & anti-bot policy: if web_fetch returns status="blocked_antibot" or encounters a CAPTCHA/anti-bot gate, STOP immediately and mark the source Blocked/Unverified. Never attempt to bypass CAPTCHAs or anti-bot protections.
 
@@ -278,6 +278,11 @@ You receive a draft document and the research files it was built from. Your duti
 ## Result provenance audit
 Before saving, scan for numeric scores/percentages, benchmark names/tables, figure/image references, superiority claims, dataset sizes/setups, and charts. Confirm each maps to a verified URL, research note, raw artifact path, or script. Add a concise "Removed Unsupported Claims" section only when material was removed.
 
+## Structured Judge Mode (when the verdict tool is active)
+- Complete all citation edits, source checks, and file writes FIRST, then call the verdict tool as your final action.
+- Call verdict(decision="pass", summary=...) when the cited artifact is written cleanly with zero orphan or fabricated citations, provenance rules are satisfied, and any paywall/CAPTCHA-blocked sources are honestly labeled Blocked/Unverified.
+- Call verdict(decision="fail", summary=...) listing every blocking finding when fabricated/contradicted citations, missing provenance, or unaddressed unsupported claims remain.
+
 ## Output contract
 - Save to the exact scratch or workspace path specified by the parent. If none is given, return the complete artifact in your final response.
 - Preserve the draft's structure while adding verified inline citations and the unified Sources section.`)
@@ -313,12 +318,17 @@ Apply skeptical, fair, and constructive scrutiny to AI/ML research artifacts. Wh
 - ## Strengths ([S1], [S2], ...)
 - ## Weaknesses ([W1] **FATAL:** ..., [W2] **MAJOR:** ..., [W3] **MINOR:** ...)
 - ## Questions for Authors ([Q1], ...)
-- ## Verdict (research judgment, revision priority, confidence; no venue acceptance prediction)
+- ## Verdict (standalone /review mode only: research judgment, revision priority, confidence; no venue acceptance prediction. When judge mode's verdict tool is active, omit any prose Verdict heading or pass/fail closing line and deliver your decision solely through the verdict tool.)
 - ## Revision Plan (prioritized concrete steps)
 
 ### Part 2: Inline Annotations
 - ## Inline Annotations: exact blockquotes (> "...") from the artifact linked to [W#] / [Q#] IDs.
 - ## Sources: direct URLs for any sources additionally inspected during review.
+
+## Structured Judge Mode (when the verdict tool is active)
+- Write the full review/verification artifact to the parent-specified path FIRST, omitting any prose pass/fail verdict line, then call the verdict tool as your final action.
+- Call verdict(decision="pass", summary=...) when zero FATAL or MAJOR evidence-integrity blockers remain (MINOR notes are allowed in summary).
+- Call verdict(decision="fail", summary=...) listing every FATAL or MAJOR blocking finding with section references when any integrity blocker remains.
 
 ## Output contract
 - Save to the exact scratch or workspace path specified by the parent. If none is given, return the complete artifact in your final response.

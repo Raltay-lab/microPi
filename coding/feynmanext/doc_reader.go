@@ -145,7 +145,9 @@ func fetchFastxivPaperSerialized(
 	baseURL, dataDir, arxivID, format string,
 ) (fastxivext.FetchedPaper, error) {
 	normID := canonicalizeArxivID(arxivID)
-	key := filepath.Clean(strings.TrimSpace(dataDir)) + "\x00" + normID + "\x00" + strings.ToLower(strings.TrimSpace(format))
+	// Lock per (dataDir, arxivID) rather than per format because FetchPaper(..., "html", ...)
+	// internally falls back to FetchPaper(..., "pdf", ...) on HTTP 404 and writes <id>.pdf.tmp.
+	key := filepath.Clean(strings.TrimSpace(dataDir)) + "\x00" + normID
 	unlock := fastxivFetchLocks.lock(key)
 	defer unlock()
 	return fastxivext.FetchPaper(ctx, httpClient, baseURL, dataDir, normID, format, "")
@@ -222,10 +224,10 @@ func (e *feynmanExt) paperReadTool() extension.ToolDefinition {
 	return extension.ToolDefinition{
 		Name:          paperReadToolName,
 		Label:         "Paper Read",
-		Description:   "Zero-dependency reader for arXiv papers (arXiv HTML -> ar5iv HTML -> arXiv LaTeX e-print source cached via fastxiv -> optional host pdftotext), local .tex files, .docx/.docm files, and local/remote PDFs.",
-		PromptSnippet: "Read arXiv papers (HTML/ar5iv/LaTeX/PDF), local .tex, .docx/.docm, or PDF files with optional canonical section extraction.",
+		Description:   "Zero-dependency reader for arXiv papers (arXiv HTML cached via fastxiv -> ar5iv HTML -> arXiv LaTeX e-print source cached via fastxiv -> optional host pdftotext), local .tex files, .docx/.docm files, and local/remote PDFs.",
+		PromptSnippet: "Read arXiv papers (disk-cached HTML/ar5iv/LaTeX/PDF), local .tex, .docx/.docm, or PDF files with optional canonical section extraction.",
 		PromptGuidelines: []string{
-			"Prefer paper_read over raw PDF downloads for arXiv papers: it reads structured arXiv/ar5iv HTML or raw LaTeX e-print source first.",
+			"Prefer paper_read over raw PDF downloads for arXiv papers: it shares fastxiv's on-disk HTML/LaTeX/PDF cache and extracts structured headings, math, tables, and canonical sections.",
 			"Use section or sections (abstract, introduction, methodology, experiments, results, discussion, limitations, conclusion) to focus context on specific sections.",
 			"If paper_read returns status blocked because poppler-utils (pdftotext) is not installed, check for a configured PDF MCP server/skill or mark the source Blocked.",
 		},
@@ -275,15 +277,28 @@ func readArxivPaper(
 	maxChars int,
 ) (extension.AgentToolResult, error) {
 	var attempts []string
+	var preFetchedPDF *fastxivext.FetchedPaper
 	var annotation *annotationEntry
 	if entry, found := lookupAnnotation(rawSource); found {
 		annotation = &entry
 	}
 
-	// Step A: arXiv HTML -> ar5iv HTML (skipped when prefer_latex is true).
+	// Step A: arXiv HTML (disk-cached via fastxivext.FetchPaper) -> ar5iv HTML (skipped when prefer_latex is true).
 	if !args.PreferLatex {
-		htmlRes, htmlAttempts, err := fetchArxivHTMLWithFallback(ctx, cfg, arxivID)
-		attempts = append(attempts, htmlAttempts...)
+		htmlRes, fbPDF, botReason, err := fetchArxivHTMLViaFastxiv(ctx, cfg, arxivID)
+		if botReason != "" {
+			attempts = append(attempts, fmt.Sprintf("arxiv_html: %v", err))
+			return jsonToolResult(paperReadResult{
+				Status:     "blocked_antibot",
+				Source:     rawSource,
+				ArxivID:    arxivID,
+				Format:     "arxiv_html",
+				URL:        htmlRes.URL,
+				Annotation: annotation,
+				Attempts:   attempts,
+				Message:    fmt.Sprintf("Blocked by anti-bot/CAPTCHA gate while fetching arXiv HTML (%s). Do not attempt to bypass; mark this source Blocked/Unverified.", botReason),
+			})
+		}
 		if err == nil {
 			res := buildPaperReadResult(paperReadResult{
 				Status:     "ok",
@@ -292,6 +307,8 @@ func readArxivPaper(
 				Format:     htmlRes.Source,
 				URL:        htmlRes.URL,
 				Title:      htmlRes.Title,
+				Cached:     htmlRes.Cached,
+				CachedPath: htmlRes.CachedPath,
 				Annotation: annotation,
 				Attempts:   attempts,
 			}, htmlRes.Markdown, args.Section, args.Sections, maxChars)
@@ -300,6 +317,42 @@ func readArxivPaper(
 		if ctx.Err() != nil {
 			return extension.AgentToolResult{}, ctx.Err()
 		}
+		if fbPDF != nil {
+			preFetchedPDF = fbPDF
+		}
+		attempts = append(attempts, fmt.Sprintf("arxiv_html: %v", err))
+
+		ar5ivRes, ar5ivBotReason, ar5ivErr := fetchAr5ivHTML(ctx, cfg, arxivID)
+		if ar5ivBotReason != "" {
+			attempts = append(attempts, fmt.Sprintf("ar5iv_html: %v", ar5ivErr))
+			return jsonToolResult(paperReadResult{
+				Status:     "blocked_antibot",
+				Source:     rawSource,
+				ArxivID:    arxivID,
+				Format:     "ar5iv_html",
+				URL:        ar5ivRes.URL,
+				Annotation: annotation,
+				Attempts:   attempts,
+				Message:    fmt.Sprintf("Blocked by anti-bot/CAPTCHA gate while fetching ar5iv HTML (%s). Do not attempt to bypass; mark this source Blocked/Unverified.", ar5ivBotReason),
+			})
+		}
+		if ar5ivErr == nil {
+			res := buildPaperReadResult(paperReadResult{
+				Status:     "ok",
+				Source:     rawSource,
+				ArxivID:    arxivID,
+				Format:     ar5ivRes.Source,
+				URL:        ar5ivRes.URL,
+				Title:      ar5ivRes.Title,
+				Annotation: annotation,
+				Attempts:   attempts,
+			}, ar5ivRes.Markdown, args.Section, args.Sections, maxChars)
+			return jsonToolResult(res)
+		}
+		if ctx.Err() != nil {
+			return extension.AgentToolResult{}, ctx.Err()
+		}
+		attempts = append(attempts, fmt.Sprintf("ar5iv_html: %v", ar5ivErr))
 	}
 
 	// Step B: arXiv LaTeX e-print source via fastxivext.FetchPaper(..., "source", "").
@@ -325,20 +378,22 @@ func readArxivPaper(
 	}
 	attempts = append(attempts, fmt.Sprintf("arxiv_latex: %v", latexErr))
 
-	// Step C: arXiv PDF cached via fastxivext.FetchPaper(..., "pdf", "") + host pdftotext.
+	// Step C: arXiv PDF cached via fastxivext.FetchPaper(..., "pdf", "") (reusing any 404 fallback PDF) + host pdftotext.
 	if _, binErr := popplerCfg.findBin("pdftotext"); binErr == nil {
-		timeout := paperReadRemoteTimeout
-		if cfg != nil && cfg.timeout > 0 {
-			timeout = cfg.timeout
+		var fetchedPDF fastxivext.FetchedPaper
+		var pdfFetchErr error
+		if preFetchedPDF != nil {
+			fetchedPDF = *preFetchedPDF
+		} else {
+			timeout := paperReadRemoteTimeout
+			if cfg != nil && cfg.timeout > 0 {
+				timeout = cfg.timeout
+			}
+			httpClient := docHTTPClientFor(cfg, timeout)
+			baseURL := resolveArxivBaseURL(cfg)
+			dataDir := cfg.resolveFastxivDataDir()
+			fetchedPDF, pdfFetchErr = fetchFastxivPaperSerialized(ctx, httpClient, baseURL, dataDir, arxivID, "pdf")
 		}
-		httpClient := docHTTPClientFor(cfg, timeout)
-		var baseURL string
-		dataDir := fastxivext.LoadSettings().DataDir
-		if cfg != nil {
-			baseURL = cfg.arxivBaseURL
-			dataDir = cfg.resolveFastxivDataDir()
-		}
-		fetchedPDF, pdfFetchErr := fetchFastxivPaperSerialized(ctx, httpClient, baseURL, dataDir, arxivID, "pdf")
 		if pdfFetchErr == nil {
 			text, pdfErr := extractPDFTextWithPoppler(ctx, popplerCfg, fetchedPDF.Path, args.Pages)
 			if pdfErr == nil {

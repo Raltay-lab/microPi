@@ -117,7 +117,7 @@ If direct search (no researcher subagents) was chosen:
 - Write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` with inline `[1]`/`[2]` citations and a unified numbered `Sources` section.
 - Do not spawn `feynman-verifier` for simple direct-search runs.
 
-If researcher subagents were used, run `feynman-verifier` after the draft exists. This step is mandatory and MUST complete before `feynman-reviewer` runs. Do not run `feynman-verifier` and `feynman-reviewer` in the same parallel `invoke_subagent` call. Use `fork: true` for warm KV-cache prefix reuse:
+If researcher subagents were used, run `feynman-verifier` in structured judge mode (`verdict: true`) after the draft exists. This step is mandatory and MUST complete with a `pass` verdict before `feynman-reviewer` runs. Do not run `feynman-verifier` and `feynman-reviewer` in the same parallel `invoke_subagent` call:
 
 ```json
 {
@@ -126,14 +126,15 @@ If researcher subagents were used, run `feynman-verifier` after the draft exists
       "type_name": "feynman-verifier",
       "role": "Cite & verify sources",
       "fork": true,
-      "prompt": "Add inline citations to {{SCRATCH_DIR}}/drafts/{{SLUG}}-draft.md using the research files in {{SCRATCH_DIR}}/drafts/ as source material. Verify every URL and cross-check paper identifiers against two indexes. Never bypass CAPTCHA/anti-bot gates; mark blocked sources Blocked/Unverified. Write the complete cited brief to {{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md."
+      "verdict": true,
+      "prompt": "Add inline citations to {{SCRATCH_DIR}}/drafts/{{SLUG}}-draft.md using the research files in {{SCRATCH_DIR}}/drafts/ as source material. Verify every URL and cross-check paper identifiers against two indexes. Never bypass CAPTCHA/anti-bot gates; mark blocked sources Blocked/Unverified. Write the complete cited brief to {{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md, then record your structured pass/fail verdict."
     }
   ],
   "wait": true
 }
 ```
 
-Wait for `feynman-verifier` to complete before starting review. Verify on disk that `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists before proceeding.
+Wait for `feynman-verifier` to record `verdict: "pass"` and verify on disk that `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists before proceeding. If it records `verdict: "fail"`, address its findings and re-run `feynman-verifier` with `verdict: true`.
 
 ## Step 6: Review
 
@@ -143,7 +144,7 @@ If direct search (no researcher subagents) was chosen:
 - Fix `FATAL` issues before delivery.
 - Do not spawn `feynman-reviewer` for simple direct-search runs.
 
-If researcher subagents were used, only after `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists, run `feynman-reviewer` against it with `fork: true`:
+If researcher subagents were used, only after `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists, run `feynman-reviewer` against it in structured judge mode (`fork: true`, `verdict: true`):
 
 ```json
 {
@@ -152,14 +153,15 @@ If researcher subagents were used, only after `{{SCRATCH_DIR}}/drafts/{{SLUG}}-c
       "type_name": "feynman-reviewer",
       "role": "Verify cited brief",
       "fork": true,
-      "prompt": "Verify {{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md against its evidence in {{SCRATCH_DIR}}/drafts/. Flag unsupported claims, logical gaps, single-source critical claims, zombie sections, and overstated confidence (FATAL / MAJOR / MINOR). This is an evidence-integrity verification pass, not a venue peer review. Write your verification report to {{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md."
+      "verdict": true,
+      "prompt": "Verify {{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md against its evidence in {{SCRATCH_DIR}}/drafts/. Flag unsupported claims, logical gaps, single-source critical claims, zombie sections, and overstated confidence (FATAL / MAJOR / MINOR). This is an evidence-integrity verification pass, not a venue peer review. Write your verification report to {{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md (omitting any prose Verdict heading), then record your structured pass/fail verdict."
     }
   ],
   "wait": true
 }
 ```
 
-Inspect `{{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md` before proceeding. If `feynman-reviewer` flags `FATAL` issues, fix them before delivery and run one more review pass. Note `MAJOR` issues in `Open Questions`. Accept `MINOR` issues.
+Inspect `{{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md` and the structured verdict before proceeding. If `feynman-reviewer` records `verdict: "fail"` (any `FATAL` or `MAJOR` integrity blockers), fix the blocking findings and re-run `feynman-reviewer` with `verdict: true` until `pass` (also re-run `feynman-verifier` with `verdict: true` if your edits introduce new citations or factual claims). Note remaining non-blocking caveats in `Open Questions` and accept `MINOR` issues.
 
 When applying reviewer fixes, do not issue one giant `edit` call with many replacements. Use small localized edits only for 1–3 simple corrections. For section rewrites, table rewrites, or more than 3 substantive fixes, read the cited draft and write a corrected full file to `{{SCRATCH_DIR}}/drafts/{{SLUG}}-revised.md` instead.
 

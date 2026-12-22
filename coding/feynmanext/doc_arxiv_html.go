@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,11 +17,11 @@ import (
 
 	"golang.org/x/net/html"
 
+	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 )
 
 const (
-	defaultArxivHTMLBase = "https://arxiv.org/html"
 	defaultAr5ivHTMLBase = "https://ar5iv.labs.arxiv.org/html"
 	docHTMLMaxBytes      = 12 << 20 // 12 MiB safety cap for HTML paper pages
 	docHTMLTimeout       = 25 * time.Second
@@ -33,58 +34,113 @@ var (
 )
 
 type htmlPaperResult struct {
-	Title    string
-	Markdown string
-	URL      string
-	Source   string // "arxiv_html" or "ar5iv_html"
+	Title      string
+	Markdown   string
+	URL        string
+	Source     string // "arxiv_html" or "ar5iv_html"
+	Cached     bool
+	CachedPath string
 }
 
-func fetchArxivHTMLWithFallback(ctx context.Context, cfg *docReaderConfig, arxivID string) (htmlPaperResult, []string, error) {
-	var attempts []string
-
-	arxivBase := defaultArxivHTMLBase
-	if cfg != nil && strings.TrimSpace(cfg.arxivHTMLBase) != "" {
-		arxivBase = strings.TrimRight(strings.TrimSpace(cfg.arxivHTMLBase), "/")
-	}
-	ar5ivBase := defaultAr5ivHTMLBase
-	if cfg != nil && strings.TrimSpace(cfg.ar5ivHTMLBase) != "" {
-		ar5ivBase = strings.TrimRight(strings.TrimSpace(cfg.ar5ivHTMLBase), "/")
-	}
-
-	sources := []struct {
-		name string
-		url  string
-	}{
-		{name: "arxiv_html", url: arxivBase + "/" + arxivID},
-		{name: "ar5iv_html", url: ar5ivBase + "/" + arxivID},
-	}
-
-	var lastErr error
-	for _, src := range sources {
-		res, err := fetchSingleArxivHTML(ctx, cfg, src.name, src.url)
-		if err == nil {
-			return res, attempts, nil
+func resolveArxivBaseURL(cfg *docReaderConfig) string {
+	if cfg != nil {
+		if base := strings.TrimRight(strings.TrimSpace(cfg.arxivBaseURL), "/"); base != "" {
+			return base
 		}
-		if ctx.Err() != nil {
-			return htmlPaperResult{}, attempts, ctx.Err()
+		if htmlBase := strings.TrimRight(strings.TrimSpace(cfg.arxivHTMLBase), "/"); htmlBase != "" {
+			if trimmed, ok := strings.CutSuffix(htmlBase, "/html"); ok && trimmed != "" {
+				return trimmed
+			}
 		}
-		attempts = append(attempts, fmt.Sprintf("%s: %v", src.name, err))
-		lastErr = err
 	}
-	return htmlPaperResult{}, attempts, lastErr
+	return ""
 }
 
-func fetchSingleArxivHTML(ctx context.Context, cfg *docReaderConfig, sourceName, targetURL string) (htmlPaperResult, error) {
-	parsedURL, err := url.Parse(targetURL)
-	if err != nil {
-		return htmlPaperResult{}, fmt.Errorf("invalid URL %q: %w", targetURL, err)
+func fetchArxivHTMLViaFastxiv(
+	ctx context.Context,
+	cfg *docReaderConfig,
+	arxivID string,
+) (res htmlPaperResult, fallbackPDF *fastxivext.FetchedPaper, antiBotReason string, err error) {
+	baseURL := resolveArxivBaseURL(cfg)
+	checkURL := "https://arxiv.org/html/" + arxivID
+	if baseURL != "" {
+		checkURL = baseURL + "/html/" + arxivID
+	}
+	parsedURL, parseErr := url.Parse(checkURL)
+	if parseErr != nil {
+		return htmlPaperResult{}, nil, "", fmt.Errorf("invalid URL %q: %w", checkURL, parseErr)
 	}
 	validate := websearchext.IsPublicWebURL
 	if cfg != nil && cfg.validateURL != nil {
 		validate = cfg.validateURL
 	}
 	if !validate(parsedURL) {
-		return htmlPaperResult{}, fmt.Errorf("refused non-public URL %q", targetURL)
+		return htmlPaperResult{}, nil, "", fmt.Errorf("refused non-public URL %q", checkURL)
+	}
+
+	timeout := docHTMLTimeout
+	if cfg != nil && cfg.timeout > 0 {
+		timeout = cfg.timeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	client := docHTTPClientFor(cfg, timeout)
+	dataDir := cfg.resolveFastxivDataDir()
+
+	fetched, fetchErr := fetchFastxivPaperSerialized(reqCtx, client, baseURL, dataDir, arxivID, "html")
+	if fetchErr != nil {
+		return htmlPaperResult{}, nil, "", fetchErr
+	}
+	if fetched.Format == "pdf" {
+		fb := fetched
+		return htmlPaperResult{}, &fb, "", errors.New("HTTP 404 (fastxiv cached fallback pdf)")
+	}
+	if fetched.Format != "html" {
+		return htmlPaperResult{}, nil, "", fmt.Errorf("unexpected fastxiv format %q", fetched.Format)
+	}
+
+	body, readErr := readFileBounded(fetched.Path, docHTMLMaxBytes+1)
+	if readErr != nil {
+		return htmlPaperResult{}, nil, "", fmt.Errorf("read cached HTML: %w", readErr)
+	}
+	parsed, botReason, parseHTMLErr := parseArxivHTMLBytes(body, "arxiv_html", fetched.URL)
+	if botReason != "" {
+		if !fetched.Cached {
+			_ = os.Remove(fetched.Path)
+		}
+		return htmlPaperResult{URL: fetched.URL, Source: "arxiv_html"}, nil, botReason, fmt.Errorf("anti-bot gate (%s)", botReason)
+	}
+	if parseHTMLErr != nil {
+		if !fetched.Cached {
+			_ = os.Remove(fetched.Path)
+		}
+		return htmlPaperResult{}, nil, "", parseHTMLErr
+	}
+	parsed.Cached = fetched.Cached
+	parsed.CachedPath = fetched.Path
+	return parsed, nil, "", nil
+}
+
+func fetchAr5ivHTML(ctx context.Context, cfg *docReaderConfig, arxivID string) (htmlPaperResult, string, error) {
+	ar5ivBase := defaultAr5ivHTMLBase
+	if cfg != nil && strings.TrimSpace(cfg.ar5ivHTMLBase) != "" {
+		ar5ivBase = strings.TrimRight(strings.TrimSpace(cfg.ar5ivHTMLBase), "/")
+	}
+	return fetchSingleArxivHTML(ctx, cfg, "ar5iv_html", ar5ivBase+"/"+arxivID)
+}
+
+func fetchSingleArxivHTML(ctx context.Context, cfg *docReaderConfig, sourceName, targetURL string) (htmlPaperResult, string, error) {
+	parsedURL, err := url.Parse(targetURL)
+	if err != nil {
+		return htmlPaperResult{}, "", fmt.Errorf("invalid URL %q: %w", targetURL, err)
+	}
+	validate := websearchext.IsPublicWebURL
+	if cfg != nil && cfg.validateURL != nil {
+		validate = cfg.validateURL
+	}
+	if !validate(parsedURL) {
+		return htmlPaperResult{}, "", fmt.Errorf("refused non-public URL %q", targetURL)
 	}
 
 	timeout := docHTMLTimeout
@@ -96,7 +152,7 @@ func fetchSingleArxivHTML(ctx context.Context, cfg *docReaderConfig, sourceName,
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
-		return htmlPaperResult{}, err
+		return htmlPaperResult{}, "", err
 	}
 	req.Header.Set("User-Agent", docReaderUserAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1")
@@ -105,12 +161,12 @@ func fetchSingleArxivHTML(ctx context.Context, cfg *docReaderConfig, sourceName,
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return htmlPaperResult{}, err
+		return htmlPaperResult{}, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return htmlPaperResult{}, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return htmlPaperResult{}, "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	rawCT := resp.Header.Get("Content-Type")
@@ -118,43 +174,53 @@ func fetchSingleArxivHTML(ctx context.Context, cfg *docReaderConfig, sourceName,
 		mediaType, _, _ := mime.ParseMediaType(rawCT)
 		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 		if mediaType != "" && mediaType != "text/html" && mediaType != "application/xhtml+xml" {
-			return htmlPaperResult{}, fmt.Errorf("unexpected content type %q", mediaType)
+			return htmlPaperResult{}, "", fmt.Errorf("unexpected content type %q", mediaType)
 		}
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, docHTMLMaxBytes+1))
 	if err != nil {
-		return htmlPaperResult{}, err
-	}
-	if len(body) > docHTMLMaxBytes {
-		body = body[:docHTMLMaxBytes]
-	}
-
-	// Reject arXiv/ar5iv "HTML not available" stub pages that occasionally return HTTP 200.
-	lower := strings.ToLower(string(body))
-	if strings.Contains(lower, "html is not available for the source") ||
-		strings.Contains(lower, "no html for this paper") {
-		return htmlPaperResult{}, errors.New("HTML conversion unavailable for this paper")
-	}
-
-	title, md, err := arxivHTMLToMarkdown(bytes.NewReader(body))
-	if err != nil {
-		return htmlPaperResult{}, err
-	}
-	if len(strings.TrimSpace(md)) < 40 {
-		return htmlPaperResult{}, errors.New("HTML contained insufficient article content")
+		return htmlPaperResult{}, "", err
 	}
 
 	finalURL := parsedURL.String()
 	if resp.Request != nil && resp.Request.URL != nil {
 		finalURL = resp.Request.URL.String()
 	}
+	return parseArxivHTMLBytes(body, sourceName, finalURL)
+}
+
+func parseArxivHTMLBytes(body []byte, sourceName, finalURL string) (htmlPaperResult, string, error) {
+	if len(body) > docHTMLMaxBytes {
+		body = body[:docHTMLMaxBytes]
+	}
+
+	rawText := string(body)
+	if reason, blocked := detectAntiBot(http.StatusOK, nil, rawText, ""); blocked {
+		return htmlPaperResult{URL: finalURL, Source: sourceName}, reason, fmt.Errorf("anti-bot gate (%s)", reason)
+	}
+
+	// Reject arXiv/ar5iv "HTML not available" stub pages that occasionally return HTTP 200.
+	lower := strings.ToLower(rawText)
+	if strings.Contains(lower, "html is not available for the source") ||
+		strings.Contains(lower, "no html for this paper") {
+		return htmlPaperResult{}, "", errors.New("HTML conversion unavailable for this paper")
+	}
+
+	title, md, err := arxivHTMLToMarkdown(bytes.NewReader(body))
+	if err != nil {
+		return htmlPaperResult{}, "", err
+	}
+	if len(strings.TrimSpace(md)) < 40 {
+		return htmlPaperResult{}, "", errors.New("HTML contained insufficient article content")
+	}
+
 	return htmlPaperResult{
 		Title:    title,
 		Markdown: md,
 		URL:      finalURL,
 		Source:   sourceName,
-	}, nil
+	}, "", nil
 }
 
 // arxivHTMLToMarkdown converts arXiv / ar5iv LaTeXML HTML into structured Markdown

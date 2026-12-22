@@ -565,18 +565,22 @@ func TestToolExecutionEndSubagentTracking(t *testing.T) {
 		}
 	}
 
-	// Succeeded verifier (typed slice).
+	// Succeeded verifier (typed slice with structured pass verdict).
 	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
 		ToolName: "invoke_subagent",
 		Result: map[string]any{
 			"details": map[string]any{
 				"subagents": []subagents.InvokeResult{
-					{TypeName: RoleFeynmanVerifier, Status: "done"},
+					{
+						TypeName: RoleFeynmanVerifier,
+						Status:   "done",
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "Citations verified."},
+					},
 				},
 			},
 		},
 	})
-	if run := ext.activeWorkflowRun(); !run.VerifierRan || run.Stage != "cite" {
+	if run := ext.activeWorkflowRun(); !run.VerifierRan || !run.VerifierPassed || run.Stage != "cite" {
 		t.Fatalf("after succeeded verifier: %+v", run)
 	}
 
@@ -591,8 +595,8 @@ func TestToolExecutionEndSubagentTracking(t *testing.T) {
 			},
 		},
 	})
-	if run := ext.activeWorkflowRun(); run.ReviewerRan {
-		t.Fatal("killed reviewer must not set ReviewerRan")
+	if run := ext.activeWorkflowRun(); run.ReviewerRan || run.ReviewerPassed {
+		t.Fatal("killed reviewer must not set ReviewerRan/ReviewerPassed")
 	}
 
 	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
@@ -600,12 +604,16 @@ func TestToolExecutionEndSubagentTracking(t *testing.T) {
 		Result: map[string]any{
 			"details": map[string]any{
 				"subagents": []any{
-					map[string]any{"typeName": RoleFeynmanReviewer, "status": "completed"},
+					map[string]any{
+						"typeName": RoleFeynmanReviewer,
+						"status":   "completed",
+						"verdict":  map[string]any{"decision": "pass", "summary": "No FATAL/MAJOR blockers."},
+					},
 				},
 			},
 		},
 	})
-	if run := ext.activeWorkflowRun(); !run.ReviewerRan || run.Stage != "review" {
+	if run := ext.activeWorkflowRun(); !run.ReviewerRan || !run.ReviewerPassed || run.Stage != "review" {
 		t.Fatalf("after succeeded JSON-generic reviewer: %+v", run)
 	}
 }
@@ -715,12 +723,14 @@ func TestAgentBeforeSettleGates(t *testing.T) {
 			t.Fatalf("nudge #2 missing provenance/verifier:\n%s", body2)
 		}
 
-		// Write provenance and mark verifier + reviewer succeeded -> settles cleanly!
+		// Write provenance and mark verifier + reviewer passed -> settles cleanly!
 		if err := os.WriteFile(prov, []byte("# Provenance\n- https://arxiv.org/abs/2405.12345\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		ext.workflowRun.VerifierRan = true
 		ext.workflowRun.ReviewerRan = true
+		ext.workflowRun.VerifierPassed = true
+		ext.workflowRun.ReviewerPassed = true
 
 		resDone, err := ext.onAgentBeforeSettle(ctx, completedEvt())
 		if err != nil || resDone.Continue != nil {
@@ -1165,36 +1175,48 @@ func TestSubagentSucceededStatusCasesAndMalformedDetailsAntiSpoofing(t *testing.
 		}
 	}
 
-	// 2. Real microPi Status="idle" with empty Error marks VerifierRan=true.
+	// 2. Real microPi Status="idle" with empty Error and pass verdict marks VerifierRan=true and VerifierPassed=true.
 	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
 		ToolName: "invoke_subagent",
 		Result: extension.AgentToolResult{
 			Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Completed subagent(s):\n[]"}},
 			Details: map[string]any{
 				"subagents": []subagents.InvokeResult{
-					{ID: "sub-v1", TypeName: RoleFeynmanVerifier, Status: string(jobs.StatusIdle), Output: "Verified."},
+					{
+						ID:       "sub-v1",
+						TypeName: RoleFeynmanVerifier,
+						Status:   string(jobs.StatusIdle),
+						Output:   "[verdict: pass] Verified.",
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "Verified."},
+					},
 				},
 			},
 		},
 	})
-	if run := ext.activeWorkflowRun(); !run.VerifierRan || run.ReviewerRan {
-		t.Fatalf("expected VerifierRan=true ReviewerRan=false after Status=idle, got %+v", run)
+	if run := ext.activeWorkflowRun(); !run.VerifierRan || !run.VerifierPassed || run.ReviewerRan || run.ReviewerPassed {
+		t.Fatalf("expected VerifierRan=true VerifierPassed=true ReviewerRan=false after Status=idle+pass, got %+v", run)
 	}
 
-	// 3. Transient Status="running" with "Completed subagent(s):" marks ReviewerRan=true.
+	// 3. Transient Status="running" with "Completed subagent(s):" and pass verdict marks ReviewerRan=true and ReviewerPassed=true.
 	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
 		ToolName: "invoke_subagent",
 		Result: extension.AgentToolResult{
 			Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Completed subagent(s):\n[]"}},
 			Details: map[string]any{
 				"subagents": []subagents.InvokeResult{
-					{ID: "sub-r1", TypeName: RoleFeynmanReviewer, Status: string(jobs.StatusRunning), Output: "Reviewed."},
+					{
+						ID:       "sub-r1",
+						TypeName: RoleFeynmanReviewer,
+						Status:   string(jobs.StatusRunning),
+						Output:   "[verdict: pass] Reviewed.",
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "Reviewed."},
+					},
 				},
 			},
 		},
 	})
-	if run := ext.activeWorkflowRun(); !run.ReviewerRan || run.Stage != "review" {
-		t.Fatalf("expected ReviewerRan=true Stage=review after Completed subagent(s) transient running, got %+v", run)
+	if run := ext.activeWorkflowRun(); !run.ReviewerRan || !run.ReviewerPassed || run.Stage != "review" {
+		t.Fatalf("expected ReviewerRan=true ReviewerPassed=true Stage=review after Completed subagent(s) transient running, got %+v", run)
 	}
 }
 
@@ -1205,8 +1227,15 @@ func TestAsyncSubagentJobHubReconciliationOnSettle(t *testing.T) {
 	sess := newTestSession(t, agentDir, cwd, ui, InlineExtension())
 	ctx := testCommandContext(cwd, ui, sess)
 
+	verdicts := map[string]*subagents.Verdict{}
 	fake := extensiontest.NewFake()
-	ext := &feynmanExt{pi: fake}
+	ext := &feynmanExt{
+		pi: fake,
+		verdictLookup: func(_ *coding.Session, id string) (*subagents.Verdict, bool) {
+			v, ok := verdicts[id]
+			return v, ok && v != nil
+		},
+	}
 	ext.registerWorkflowCommands()
 	if err := findCommandHandler(t, fake, workflowDeepResearch)(ctx, "async job hub reconciliation"); err != nil {
 		t.Fatalf("/deepresearch start: %v", err)
@@ -1228,10 +1257,16 @@ func TestAsyncSubagentJobHubReconciliationOnSettle(t *testing.T) {
 		t.Fatal("expected non-nil BackgroundJobs hub on session")
 	}
 
-	// Register live async jobs for verifier (clean idle), reviewer-err (idle with error:), and reviewer-ok (done).
+	// Register live async jobs for verifier (clean idle + pass), reviewer-err (idle with error:),
+	// reviewer-fail (idle + fail verdict), and reviewer-ok (done + pass verdict).
 	vHandle := hub.Add(jobs.JobSpec{Kind: jobs.KindSubagent, ParentID: jobs.RootAgentID, Role: "Verifier", AgentType: RoleFeynmanVerifier}, time.Now())
 	rErrHandle := hub.Add(jobs.JobSpec{Kind: jobs.KindSubagent, ParentID: jobs.RootAgentID, Role: "ReviewerErr", AgentType: RoleFeynmanReviewer}, time.Now())
+	rFailHandle := hub.Add(jobs.JobSpec{Kind: jobs.KindSubagent, ParentID: jobs.RootAgentID, Role: "ReviewerFail", AgentType: RoleFeynmanReviewer}, time.Now())
 	rOKHandle := hub.Add(jobs.JobSpec{Kind: jobs.KindSubagent, ParentID: jobs.RootAgentID, Role: "ReviewerOK", AgentType: RoleFeynmanReviewer}, time.Now())
+
+	verdicts[vHandle.Job.ID] = &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "Citations verified."}
+	verdicts[rFailHandle.Job.ID] = &subagents.Verdict{Decision: subagents.VerdictFail, Summary: "FATAL: unsupported table metric."}
+	verdicts[rOKHandle.Job.ID] = &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "All blockers resolved."}
 
 	// Simulate invoke_subagent(..., wait: false) recording pending IDs while both are running.
 	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
@@ -1256,7 +1291,7 @@ func TestAsyncSubagentJobHubReconciliationOnSettle(t *testing.T) {
 		t.Fatalf("expected nudge while async verifier/reviewer still running, got res=%+v err=%v", resRunning, err)
 	}
 
-	// Mark verifier clean StatusIdle, and first reviewer StatusIdle with error StateDetail.
+	// Mark verifier clean StatusIdle (with pass verdict), and first reviewer StatusIdle with error StateDetail.
 	vHandle.Update(func(j *jobs.Job) {
 		j.Status = jobs.StatusIdle
 		j.StateDetail = ""
@@ -1266,16 +1301,44 @@ func TestAsyncSubagentJobHubReconciliationOnSettle(t *testing.T) {
 		j.StateDetail = "error: provider timeout"
 	})
 
-	// Verifier reconciles to true, but errored reviewer must NOT reconcile to true -> still nudges.
+	// Verifier reconciles to passed, but errored reviewer must NOT reconcile to passed -> still nudges.
 	resErrRev, err := ext.onAgentBeforeSettle(ctx, completedEvt)
 	if err != nil || resErrRev.Continue == nil || !*resErrRev.Continue {
 		t.Fatalf("errored async reviewer must not satisfy settle gate, got res=%+v err=%v", resErrRev, err)
 	}
-	if gotRun := ext.activeWorkflowRun(); !gotRun.VerifierRan || gotRun.ReviewerRan {
-		t.Fatalf("expected VerifierRan=true ReviewerRan=false after error reviewer, got %+v", gotRun)
+	if gotRun := ext.activeWorkflowRun(); !gotRun.VerifierPassed || gotRun.ReviewerPassed {
+		t.Fatalf("expected VerifierPassed=true ReviewerPassed=false after error reviewer, got %+v", gotRun)
 	}
 
-	// Launch replacement async reviewer and finish it cleanly with StatusDone.
+	// Launch async reviewer that finishes cleanly with verdict=fail -> must nudge and surface summary.
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: extension.AgentToolResult{
+			Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Launched subagent(s) on the hub:\n[]"}},
+			Details: map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{ID: rFailHandle.Job.ID, TypeName: RoleFeynmanReviewer, Status: string(jobs.StatusRunning)},
+				},
+			},
+		},
+	})
+	rFailHandle.Update(func(j *jobs.Job) {
+		j.Status = jobs.StatusIdle
+		j.StateDetail = ""
+	})
+	resFailRev, err := ext.onAgentBeforeSettle(ctx, completedEvt)
+	if err != nil || resFailRev.Continue == nil || !*resFailRev.Continue {
+		t.Fatalf("failed async reviewer verdict must nudge, got res=%+v err=%v", resFailRev, err)
+	}
+	failNudge, _ := (*resFailRev.Entries)[0].Content.(string)
+	if !strings.Contains(failNudge, "FATAL: unsupported table metric.") {
+		t.Fatalf("expected async fail verdict summary in nudge, got:\n%s", failNudge)
+	}
+	if gotRun := ext.activeWorkflowRun(); !gotRun.VerifierPassed || gotRun.ReviewerPassed {
+		t.Fatalf("expected VerifierPassed preserved and ReviewerPassed=false after async fail, got %+v", gotRun)
+	}
+
+	// Launch replacement async reviewer and finish it cleanly with StatusDone + pass verdict.
 	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
 		ToolName: "invoke_subagent",
 		Result: extension.AgentToolResult{
@@ -1294,9 +1357,9 @@ func TestAsyncSubagentJobHubReconciliationOnSettle(t *testing.T) {
 
 	resDone, err := ext.onAgentBeforeSettle(ctx, completedEvt)
 	if err != nil || resDone.Continue != nil {
-		t.Fatalf("expected clean settle once async reviewer finished with StatusDone, got res=%+v err=%v", resDone, err)
+		t.Fatalf("expected clean settle once async reviewer finished with pass verdict, got res=%+v err=%v", resDone, err)
 	}
-	if ext.workflowRun.Active || !ext.workflowRun.VerifierRan || !ext.workflowRun.ReviewerRan || ext.workflowRun.Stage != "done" {
+	if ext.workflowRun.Active || !ext.workflowRun.VerifierPassed || !ext.workflowRun.ReviewerPassed || ext.workflowRun.Stage != "done" {
 		t.Fatalf("unexpected final run after async reconciliation: %+v", ext.workflowRun)
 	}
 }
@@ -1306,18 +1369,37 @@ type stubSubagentProvider struct{}
 func (p *stubSubagentProvider) ID() string   { return "feynman-stub" }
 func (p *stubSubagentProvider) Close() error { return nil }
 
-func (p *stubSubagentProvider) Stream(_ context.Context, _ ai.TranscriptContext, _ ai.StreamOptions) (*ai.AssistantMessageEventStream, error) {
+func (p *stubSubagentProvider) Stream(_ context.Context, transcript ai.TranscriptContext, _ ai.StreamOptions) (*ai.AssistantMessageEventStream, error) {
+	isJudge := strings.Contains(ai.GetCurrentSystemPrompt(transcript.Messages()), "Judge mode:")
+	stream := ai.NewAssistantMessageEventStream()
+	if isJudge {
+		tc := ai.ToolCall{
+			ID:        "verdict-call-1",
+			Name:      "verdict",
+			Arguments: map[string]any{"decision": "pass", "summary": "Verification passed cleanly."},
+		}
+		msg := &ai.AssistantMessage{
+			Provider:   p.ID(),
+			Model:      "feynman-stub-1",
+			StopReason: ai.StopReasonToolUse,
+			Content:    []ai.AssistantContentBlock{tc},
+		}
+		_ = stream.Push(ai.StartEvent{Partial: msg})
+		_ = stream.Push(ai.ToolCallStartEvent{ContentIndex: 0})
+		_ = stream.Push(ai.ToolCallEndEvent{ContentIndex: 0, ToolCall: tc})
+		_ = stream.Push(ai.DoneEvent{Reason: ai.StopReasonToolUse, Message: msg})
+		return stream, nil
+	}
 	msg := &ai.AssistantMessage{
 		Provider:   p.ID(),
 		Model:      "feynman-stub-1",
 		StopReason: ai.StopReasonStop,
-		Content:    []ai.AssistantContentBlock{ai.TextContent{Text: "Verification passed cleanly."}},
+		Content:    []ai.AssistantContentBlock{ai.TextContent{Text: "Research notes collected."}},
 	}
-	stream := ai.NewAssistantMessageEventStream()
 	_ = stream.Push(ai.StartEvent{Partial: msg})
 	_ = stream.Push(ai.TextStartEvent{ContentIndex: 0})
-	_ = stream.Push(ai.TextDeltaEvent{ContentIndex: 0, Delta: "Verification passed cleanly."})
-	_ = stream.Push(ai.TextEndEvent{ContentIndex: 0, Content: "Verification passed cleanly."})
+	_ = stream.Push(ai.TextDeltaEvent{ContentIndex: 0, Delta: "Research notes collected."})
+	_ = stream.Push(ai.TextEndEvent{ContentIndex: 0, Content: "Research notes collected."})
 	_ = stream.Push(ai.DoneEvent{Reason: ai.StopReasonStop, Message: msg})
 	return stream, nil
 }
@@ -1392,15 +1474,17 @@ func TestRealInvokeSubagentWaitTrueSatisfiesMultiAgentSettleGate(t *testing.T) {
 	}
 
 	for _, role := range []string{RoleFeynmanResearcher, RoleFeynmanVerifier, RoleFeynmanReviewer} {
+		spec := map[string]any{
+			"type_name": role,
+			"role":      role,
+			"prompt":    "Run check and report.",
+		}
+		if role == RoleFeynmanVerifier || role == RoleFeynmanReviewer {
+			spec["verdict"] = true
+		}
 		args, _ := json.Marshal(map[string]any{
-			"wait": true,
-			"subagents": []map[string]any{
-				{
-					"type_name": role,
-					"role":      role,
-					"prompt":    "Run check and report.",
-				},
-			},
+			"wait":      true,
+			"subagents": []map[string]any{spec},
 		})
 		toolRes, execErr := invokeTool.Execute(ctx, "call-"+role, args, nil)
 		if execErr != nil {
@@ -1417,8 +1501,11 @@ func TestRealInvokeSubagentWaitTrueSatisfiesMultiAgentSettleGate(t *testing.T) {
 	}
 
 	run := ext.activeWorkflowRun()
-	if run == nil || !run.UsedMultiAgent || !run.VerifierRan || !run.ReviewerRan {
-		t.Fatalf("expected UsedMultiAgent=true VerifierRan=true ReviewerRan=true from real invoke_subagent, got %+v", run)
+	if run == nil || !run.UsedMultiAgent || !run.VerifierPassed || !run.ReviewerPassed {
+		t.Fatalf("expected UsedMultiAgent=true VerifierPassed=true ReviewerPassed=true from real invoke_subagent, got %+v", run)
+	}
+	if run.VerifierVerdict == nil || !run.VerifierVerdict.Passed() || run.ReviewerVerdict == nil || !run.ReviewerVerdict.Passed() {
+		t.Fatalf("expected structured pass verdicts recorded, got verifier=%+v reviewer=%+v", run.VerifierVerdict, run.ReviewerVerdict)
 	}
 
 	// Write deliverable + provenance and verify OnAgentBeforeSettle settles cleanly (Continue == nil).
@@ -1440,5 +1527,225 @@ func TestRealInvokeSubagentWaitTrueSatisfiesMultiAgentSettleGate(t *testing.T) {
 	}
 	if ext.workflowRun.Active || ext.workflowRun.Stage != "done" {
 		t.Fatalf("expected Active=false Stage=done, got %+v", ext.workflowRun)
+	}
+}
+
+func TestStrictJudgeToolCallGuard(t *testing.T) {
+	_, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvOutputDir, cwd)
+	ui := newStatusTestUI()
+	ctx := testCommandContext(cwd, ui, nil)
+	fake := extensiontest.NewFake()
+	ext := &feynmanExt{pi: fake}
+	ext.registerWorkflowCommands()
+
+	makeEvt := func(subs []any) extension.CustomToolCallEvent {
+		return extension.CustomToolCallEvent{
+			ToolName: "invoke_subagent",
+			Input:    map[string]any{"subagents": subs},
+		}
+	}
+
+	// Outside strict workflows (standalone /review), verifier/reviewer without verdict: true are allowed.
+	if err := findCommandHandler(t, fake, workflowReview)(ctx, "outputs/draft.md"); err != nil {
+		t.Fatalf("/review start: %v", err)
+	}
+	res, err := ext.onStrictJudgeToolCall(ctx, makeEvt([]any{
+		map[string]any{"type_name": RoleFeynmanReviewer, "role": "Standalone reviewer", "prompt": "review"},
+	}))
+	if err != nil || res.Block {
+		t.Fatalf("standalone /review must not block non-verdict reviewer, got %+v err=%v", res, err)
+	}
+
+	// In strict workflows (/deepresearch, /lit, /recipe), verifier/reviewer MUST pass verdict: true.
+	for _, kind := range []string{workflowDeepResearch, workflowLit, workflowRecipe} {
+		if err := findCommandHandler(t, fake, kind)(ctx, "judge guard topic"); err != nil {
+			t.Fatalf("/%s start: %v", kind, err)
+		}
+		for _, role := range []string{RoleFeynmanVerifier, RoleFeynmanReviewer} {
+			// Omitted verdict -> blocked.
+			r1, err := ext.onStrictJudgeToolCall(ctx, makeEvt([]any{
+				map[string]any{"type_name": role, "role": role, "prompt": "check"},
+			}))
+			if err != nil || !r1.Block || !strings.Contains(r1.Reason, "verdict: true") {
+				t.Fatalf("/%s %s without verdict should block, got %+v err=%v", kind, role, r1, err)
+			}
+			// Explicit verdict: false -> blocked.
+			r2, err := ext.onStrictJudgeToolCall(ctx, makeEvt([]any{
+				map[string]any{"type_name": role, "role": role, "prompt": "check", "verdict": false},
+			}))
+			if err != nil || !r2.Block {
+				t.Fatalf("/%s %s with verdict:false should block, got %+v err=%v", kind, role, r2, err)
+			}
+			// Explicit verdict: true -> allowed.
+			r3, err := ext.onStrictJudgeToolCall(ctx, makeEvt([]any{
+				map[string]any{"type_name": role, "role": role, "prompt": "check", "verdict": true},
+			}))
+			if err != nil || r3.Block {
+				t.Fatalf("/%s %s with verdict:true should pass, got %+v err=%v", kind, role, r3, err)
+			}
+		}
+		// Researcher and writer do not require verdict: true.
+		r4, err := ext.onStrictJudgeToolCall(ctx, makeEvt([]any{
+			map[string]any{"type_name": RoleFeynmanResearcher, "role": "Gather", "prompt": "search"},
+			map[string]any{"type_name": RoleFeynmanWriter, "role": "Draft", "prompt": "write"},
+		}))
+		if err != nil || r4.Block {
+			t.Fatalf("/%s researcher/writer must not be blocked, got %+v err=%v", kind, r4, err)
+		}
+	}
+}
+
+func TestSettleGateRequiresPassVerdictAndSurfacesFailSummary(t *testing.T) {
+	_, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvOutputDir, cwd)
+	ui := newStatusTestUI()
+	ctx := testCommandContext(cwd, ui, nil)
+	fake := extensiontest.NewFake()
+	ext := &feynmanExt{pi: fake}
+	ext.registerWorkflowCommands()
+
+	if err := findCommandHandler(t, fake, workflowDeepResearch)(ctx, "verdict fail retry"); err != nil {
+		t.Fatalf("/deepresearch start: %v", err)
+	}
+	run := ext.activeWorkflowRun()
+	if err := os.MkdirAll(filepath.Dir(run.DeliverablePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(run.DeliverablePath, []byte("# Draft\nFindings.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(run.ProvenancePath, []byte("# Provenance\n- https://example.org\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verifier passes, reviewer fails with concrete summary.
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: map[string]any{
+			"details": map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{
+						TypeName: RoleFeynmanVerifier,
+						Status:   string(jobs.StatusIdle),
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "All URLs verified."},
+					},
+				},
+			},
+		},
+	})
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: map[string]any{
+			"details": map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{
+						TypeName: RoleFeynmanReviewer,
+						Status:   string(jobs.StatusIdle),
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictFail, Summary: "FATAL: Section 2 overclaims 2x speedup without baseline."},
+					},
+				},
+			},
+		},
+	})
+
+	completedEvt := &extension.AgentBeforeSettleEvent{
+		BoundaryState: extension.BoundaryState{Outcome: extension.AgentActivityCompleted},
+	}
+	res1, err := ext.onAgentBeforeSettle(ctx, completedEvt)
+	if err != nil || res1.Continue == nil || !*res1.Continue {
+		t.Fatalf("expected settle nudge on reviewer verdict=fail, got res=%+v err=%v", res1, err)
+	}
+	nudge1, _ := (*res1.Entries)[0].Content.(string)
+	if !strings.Contains(nudge1, "FATAL: Section 2 overclaims 2x speedup without baseline.") {
+		t.Fatalf("expected fail summary surfaced in nudge:\n%s", nudge1)
+	}
+	if strings.Contains(nudge1, "feynman-verifier judge recorded") {
+		t.Fatalf("already-passed verifier must not be flagged as failed:\n%s", nudge1)
+	}
+
+	// Re-run only reviewer to pass -> settles cleanly without invalidating verifier.
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: map[string]any{
+			"details": map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{
+						TypeName: RoleFeynmanReviewer,
+						Status:   string(jobs.StatusIdle),
+						Verdict:  &subagents.Verdict{Decision: subagents.VerdictPass, Summary: "Baseline caveat added; zero FATAL/MAJOR blockers."},
+					},
+				},
+			},
+		},
+	})
+
+	res2, err := ext.onAgentBeforeSettle(ctx, completedEvt)
+	if err != nil || res2.Continue != nil {
+		t.Fatalf("expected clean settle once reviewer re-ran to pass, got res=%+v err=%v", res2, err)
+	}
+	if ext.workflowRun.Active || !ext.workflowRun.VerifierPassed || !ext.workflowRun.ReviewerPassed || ext.workflowRun.Stage != "done" {
+		t.Fatalf("unexpected final run: %+v", ext.workflowRun)
+	}
+}
+
+func TestSettleGateRejectsMissingVerdictAndAllowsBlockedOverride(t *testing.T) {
+	_, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvOutputDir, cwd)
+	ui := newStatusTestUI()
+	ctx := testCommandContext(cwd, ui, nil)
+	fake := extensiontest.NewFake()
+	ext := &feynmanExt{pi: fake}
+	ext.registerWorkflowCommands()
+
+	if err := findCommandHandler(t, fake, workflowLit)(ctx, "missing verdict test"); err != nil {
+		t.Fatalf("/lit start: %v", err)
+	}
+	run := ext.activeWorkflowRun()
+	if err := os.MkdirAll(filepath.Dir(run.DeliverablePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(run.DeliverablePath, []byte("# Lit Review\nContent.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(run.ProvenancePath, []byte("# Provenance\n- https://example.org\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both verifier and reviewer finish cleanly WITHOUT recording a Verdict.
+	_ = ext.onToolExecutionEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: map[string]any{
+			"details": map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{TypeName: RoleFeynmanVerifier, Status: string(jobs.StatusIdle), Output: "Looks good."},
+					{TypeName: RoleFeynmanReviewer, Status: string(jobs.StatusIdle), Output: "VERDICT: PASS"},
+				},
+			},
+		},
+	})
+
+	completedEvt := &extension.AgentBeforeSettleEvent{
+		BoundaryState: extension.BoundaryState{Outcome: extension.AgentActivityCompleted},
+	}
+	res1, err := ext.onAgentBeforeSettle(ctx, completedEvt)
+	if err != nil || res1.Continue == nil || !*res1.Continue {
+		t.Fatalf("prose-only / verdict-less judges must not satisfy strict settle gate, got res=%+v err=%v", res1, err)
+	}
+	nudge, _ := (*res1.Entries)[0].Content.(string)
+	if !strings.Contains(nudge, "without a passing structured verdict") || !strings.Contains(nudge, "verdict: true") {
+		t.Fatalf("expected missing structured verdict nudge, got:\n%s", nudge)
+	}
+
+	// Explicit Verification: BLOCKED in deliverable exits cleanly even after missing/failed verdicts.
+	if err := os.WriteFile(run.DeliverablePath, []byte("# Lit Review\nVerification: BLOCKED\nAll scholarly APIs unreachable.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resBlocked, err := ext.onAgentBeforeSettle(ctx, completedEvt)
+	if err != nil || resBlocked.Continue != nil {
+		t.Fatalf("expected Verification: BLOCKED to exit cleanly, got res=%+v err=%v", resBlocked, err)
+	}
+	if ext.workflowRun.Active || ext.workflowRun.Stage != "blocked" {
+		t.Fatalf("expected stage=blocked Active=false, got %+v", ext.workflowRun)
 	}
 }

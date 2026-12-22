@@ -120,25 +120,37 @@ var workflowSpecs = []workflowSpec{
 
 // WorkflowRun tracks the active Feynman workflow run and verification gate progress for a session.
 type WorkflowRun struct {
-	Kind               string    `json:"kind"`
-	Slug               string    `json:"slug"`
-	Topic              string    `json:"topic"`
-	Stage              string    `json:"stage"`
-	ScratchDir         string    `json:"scratchDir"`
-	OutputDir          string    `json:"outputDir"`
-	DeliverablePath    string    `json:"deliverablePath"`
-	ProvenancePath     string    `json:"provenancePath,omitempty"`
-	UsedMultiAgent     bool      `json:"usedMultiAgent"`
-	VerifierRan        bool      `json:"verifierRan"`
-	ReviewerRan        bool      `json:"reviewerRan"`
-	PendingVerifierIDs []string  `json:"pendingVerifierIds,omitempty"`
-	PendingReviewerIDs []string  `json:"pendingReviewerIds,omitempty"`
-	AwaitingEnv        bool      `json:"awaitingEnv,omitempty"`
-	EnvConfirmed       bool      `json:"envConfirmed,omitempty"`
-	NudgeCount         int       `json:"nudgeCount"`
-	MaxNudges          int       `json:"maxNudges"`
-	Active             bool      `json:"active"`
-	StartedAt          time.Time `json:"startedAt"`
+	Kind               string             `json:"kind"`
+	Slug               string             `json:"slug"`
+	Topic              string             `json:"topic"`
+	Stage              string             `json:"stage"`
+	ScratchDir         string             `json:"scratchDir"`
+	OutputDir          string             `json:"outputDir"`
+	DeliverablePath    string             `json:"deliverablePath"`
+	ProvenancePath     string             `json:"provenancePath,omitempty"`
+	UsedMultiAgent     bool               `json:"usedMultiAgent"`
+	VerifierRan        bool               `json:"verifierRan"`
+	ReviewerRan        bool               `json:"reviewerRan"`
+	VerifierPassed     bool               `json:"verifierPassed,omitempty"`
+	ReviewerPassed     bool               `json:"reviewerPassed,omitempty"`
+	VerifierVerdict    *subagents.Verdict `json:"verifierVerdict,omitempty"`
+	ReviewerVerdict    *subagents.Verdict `json:"reviewerVerdict,omitempty"`
+	PendingVerifierIDs []string           `json:"pendingVerifierIds,omitempty"`
+	PendingReviewerIDs []string           `json:"pendingReviewerIds,omitempty"`
+	AwaitingEnv        bool               `json:"awaitingEnv,omitempty"`
+	EnvConfirmed       bool               `json:"envConfirmed,omitempty"`
+	NudgeCount         int                `json:"nudgeCount"`
+	MaxNudges          int                `json:"maxNudges"`
+	Active             bool               `json:"active"`
+	StartedAt          time.Time          `json:"startedAt"`
+}
+
+func cloneVerdict(v *subagents.Verdict) *subagents.Verdict {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 func cloneWorkflowRun(run *WorkflowRun) WorkflowRun {
@@ -146,6 +158,8 @@ func cloneWorkflowRun(run *WorkflowRun) WorkflowRun {
 		return WorkflowRun{}
 	}
 	cp := *run
+	cp.VerifierVerdict = cloneVerdict(run.VerifierVerdict)
+	cp.ReviewerVerdict = cloneVerdict(run.ReviewerVerdict)
 	cp.PendingVerifierIDs = slices.Clone(run.PendingVerifierIDs)
 	cp.PendingReviewerIDs = slices.Clone(run.PendingReviewerIDs)
 	return cp
@@ -583,8 +597,61 @@ func formatWorkflowStatusPill(run *WorkflowRun) string {
 	return fmt.Sprintf("feynman: /%s [%s]", run.Kind, stage)
 }
 
+// onStrictJudgeToolCall blocks invoke_subagent calls targeting feynman-verifier or feynman-reviewer
+// without verdict: true while a strict Feynman workflow (/deepresearch, /lit, /recipe) is active.
+// Registered via OnReadOnlyTransparentToolCall so parallel read-only tool batching stays unaffected.
+func (e *feynmanExt) onStrictJudgeToolCall(_ context.Context, rawEvt extension.ToolCallEvent) (extension.ToolCallEventResult, error) {
+	evt, ok := rawEvt.(extension.CustomToolCallEvent)
+	if !ok || evt.ToolName != "invoke_subagent" {
+		return extension.ToolCallEventResult{}, nil
+	}
+
+	e.workflowMu.Lock()
+	var strictKind string
+	if e.workflowRun != nil && e.workflowRun.Active && workflowRequiresProvenance(e.workflowRun.Kind) {
+		strictKind = e.workflowRun.Kind
+	}
+	e.workflowMu.Unlock()
+	if strictKind == "" {
+		return extension.ToolCallEventResult{}, nil
+	}
+
+	rawSubs, exists := evt.Input["subagents"]
+	if !exists || rawSubs == nil {
+		return extension.ToolCallEventResult{}, nil
+	}
+	var specs []map[string]any
+	switch typed := rawSubs.(type) {
+	case []any:
+		for _, item := range typed {
+			if m, ok := item.(map[string]any); ok {
+				specs = append(specs, m)
+			}
+		}
+	case []map[string]any:
+		specs = typed
+	}
+	for _, spec := range specs {
+		typeName := stringField(spec, "type_name")
+		if typeName == "" {
+			typeName = stringField(spec, "typeName")
+		}
+		roleName := normalizeFeynmanRoleName(typeName, stringField(spec, "role"))
+		if roleName != RoleFeynmanVerifier && roleName != RoleFeynmanReviewer {
+			continue
+		}
+		if v, ok := spec["verdict"].(bool); !ok || !v {
+			return extension.ToolCallEventResult{
+				Block:  true,
+				Reason: fmt.Sprintf("Active Feynman /%s workflow requires structured judge mode: re-invoke %s via invoke_subagent with verdict: true.", strictKind, roleName),
+			}, nil
+		}
+	}
+	return extension.ToolCallEventResult{}, nil
+}
+
 // onToolExecutionEnd observes invoke_subagent and ask_question completions to update active workflow stages
-// and record multi-agent verification evidence (UsedMultiAgent, VerifierRan, ReviewerRan).
+// and record multi-agent verification evidence (UsedMultiAgent, VerifierPassed, ReviewerPassed, Verdicts).
 func (e *feynmanExt) onToolExecutionEnd(ctx context.Context, evt extension.ToolExecutionEndEvent) error {
 	switch evt.ToolName {
 	case "invoke_subagent":
@@ -602,6 +669,7 @@ type observedSubagent struct {
 	Status   string
 	Output   string
 	Error    string
+	Verdict  *subagents.Verdict
 }
 
 func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.ToolExecutionEndEvent) {
@@ -655,10 +723,20 @@ func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.T
 					e.workflowRun.PendingVerifierIDs = nil
 					changed = true
 				}
-				if advanceWorkflowStage(e.workflowRun, "cite") {
+				if item.Verdict != nil {
+					e.workflowRun.VerifierVerdict = cloneVerdict(item.Verdict)
+					if item.Verdict.Passed() {
+						e.workflowRun.VerifierPassed = true
+						advanceWorkflowStage(e.workflowRun, "cite")
+					} else if item.Verdict.Failed() {
+						e.workflowRun.VerifierPassed = false
+					}
+					changed = true
+				} else if !e.workflowRun.VerifierPassed && e.workflowRun.VerifierVerdict != nil {
+					e.workflowRun.VerifierVerdict = nil
 					changed = true
 				}
-			} else if isAsyncLaunch && !e.workflowRun.VerifierRan {
+			} else if isAsyncLaunch && !e.workflowRun.VerifierPassed {
 				id := strings.TrimSpace(item.ID)
 				if !slices.Contains(e.workflowRun.PendingVerifierIDs, id) {
 					e.workflowRun.PendingVerifierIDs = append(e.workflowRun.PendingVerifierIDs, id)
@@ -675,10 +753,20 @@ func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.T
 					e.workflowRun.PendingReviewerIDs = nil
 					changed = true
 				}
-				if advanceWorkflowStage(e.workflowRun, "review") {
+				if item.Verdict != nil {
+					e.workflowRun.ReviewerVerdict = cloneVerdict(item.Verdict)
+					if item.Verdict.Passed() {
+						e.workflowRun.ReviewerPassed = true
+						advanceWorkflowStage(e.workflowRun, "review")
+					} else if item.Verdict.Failed() {
+						e.workflowRun.ReviewerPassed = false
+					}
+					changed = true
+				} else if !e.workflowRun.ReviewerPassed && e.workflowRun.ReviewerVerdict != nil {
+					e.workflowRun.ReviewerVerdict = nil
 					changed = true
 				}
-			} else if isAsyncLaunch && !e.workflowRun.ReviewerRan {
+			} else if isAsyncLaunch && !e.workflowRun.ReviewerPassed {
 				id := strings.TrimSpace(item.ID)
 				if !slices.Contains(e.workflowRun.PendingReviewerIDs, id) {
 					e.workflowRun.PendingReviewerIDs = append(e.workflowRun.PendingReviewerIDs, id)
@@ -746,6 +834,7 @@ func extractObservedSubagents(result any) []observedSubagent {
 				Status:   item.Status,
 				Output:   item.Output,
 				Error:    item.Error,
+				Verdict:  cloneVerdict(item.Verdict),
 			})
 		}
 		return out
@@ -761,6 +850,7 @@ func extractObservedSubagents(result any) []observedSubagent {
 					Status:   m.Status,
 					Output:   m.Output,
 					Error:    m.Error,
+					Verdict:  cloneVerdict(m.Verdict),
 				})
 			case map[string]any:
 				typeName := stringField(m, "typeName")
@@ -790,10 +880,35 @@ func extractObservedSubagents(result any) []observedSubagent {
 					Status:   status,
 					Output:   stringField(m, "output"),
 					Error:    errText,
+					Verdict:  extractVerdictValue(m["verdict"]),
 				})
 			}
 		}
 		return out
+	default:
+		return nil
+	}
+}
+
+func extractVerdictValue(raw any) *subagents.Verdict {
+	if raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case *subagents.Verdict:
+		return cloneVerdict(v)
+	case subagents.Verdict:
+		cp := v
+		return &cp
+	case map[string]any:
+		decision := strings.ToLower(strings.TrimSpace(stringField(v, "decision")))
+		if decision != subagents.VerdictPass && decision != subagents.VerdictFail {
+			return nil
+		}
+		return &subagents.Verdict{
+			Decision: decision,
+			Summary:  strings.TrimSpace(stringField(v, "summary")),
+		}
 	default:
 		return nil
 	}

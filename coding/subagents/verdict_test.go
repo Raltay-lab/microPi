@@ -381,3 +381,54 @@ func TestVerdictToolForkedJudgeGetsInstructionsInUserPrompt(t *testing.T) {
 		t.Fatalf("forked judge: %+v (model calls %d), want a pass verdict", res, script.calls.Load())
 	}
 }
+
+// µPi: guards Manager.LastVerdict for structural async verdict lookup (nil/unknown/running/verdict-less/defensive copy/end-to-end).
+func TestManagerLastVerdict(t *testing.T) {
+	var nilMgr *Manager
+	if v, ok := nilMgr.LastVerdict("any"); ok || v != nil {
+		t.Fatalf("nilMgr.LastVerdict = (%+v, %v), want (nil, false)", v, ok)
+	}
+
+	m := &Manager{instances: map[string]*subagentInstance{
+		"running": {running: true, lastVerdict: &Verdict{Decision: VerdictPass, Summary: "stale"}},
+		"none":    {running: false, lastVerdict: nil},
+		"done":    {running: false, lastVerdict: &Verdict{Decision: VerdictFail, Summary: "missing citation"}},
+	}}
+	if v, ok := m.LastVerdict("unknown"); ok || v != nil {
+		t.Fatalf("unknown LastVerdict = (%+v, %v), want (nil, false)", v, ok)
+	}
+	if v, ok := m.LastVerdict("running"); ok || v != nil {
+		t.Fatalf("running LastVerdict = (%+v, %v), want (nil, false)", v, ok)
+	}
+	if v, ok := m.LastVerdict("none"); ok || v != nil {
+		t.Fatalf("verdict-less LastVerdict = (%+v, %v), want (nil, false)", v, ok)
+	}
+	v, ok := m.LastVerdict("done")
+	if !ok || v == nil || v.Decision != VerdictFail || v.Summary != "missing citation" {
+		t.Fatalf("done LastVerdict = (%+v, %v), want fail/missing citation", v, ok)
+	}
+	// Mutating the returned copy must not alter internal state.
+	v.Decision = VerdictPass
+	v.Summary = "mutated"
+	v2, ok2 := m.LastVerdict("done")
+	if !ok2 || v2 == nil || v2.Decision != VerdictFail || v2.Summary != "missing citation" {
+		t.Fatalf("defensive copy violated: %+v, %v", v2, ok2)
+	}
+
+	// End-to-end check on an idle (non-OneShot) judge instance.
+	script := &verdictScript{handler: func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		return verdictCall("v1", "pass", "All citations verified.")
+	}}
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	mgr := ForSession(rootSess)
+	res, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+		TypeName: "auditor", Role: "Judge", Prompt: "verify", OneShot: false, SilentParent: true, Verdict: true,
+	})
+	if err != nil {
+		t.Fatalf("InvokeAndWait: %v", err)
+	}
+	got, ok := mgr.LastVerdict(res.ID)
+	if !ok || got == nil || !got.Passed() || got.Summary != "All citations verified." {
+		t.Fatalf("mgr.LastVerdict(%q) = (%+v, %v), want pass/'All citations verified.'", res.ID, got, ok)
+	}
+}

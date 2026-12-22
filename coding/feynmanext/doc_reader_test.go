@@ -1176,9 +1176,12 @@ func TestDocReaderSSRFRefusal(t *testing.T) {
 		}
 	}
 
-	// Also verify fetchSingleArxivHTML refuses loopback URLs with default validator.
-	if _, err := fetchSingleArxivHTML(context.Background(), nil, "arxiv_html", srv.URL+"/html/2405.12345"); err == nil || !strings.Contains(err.Error(), "refused non-public") {
+	// Also verify fetchSingleArxivHTML and fetchArxivHTMLViaFastxiv refuse loopback URLs with default validator.
+	if _, _, err := fetchSingleArxivHTML(context.Background(), nil, "arxiv_html", srv.URL+"/html/2405.12345"); err == nil || !strings.Contains(err.Error(), "refused non-public") {
 		t.Fatalf("expected SSRF refusal for arXiv HTML loopback URL, got %v", err)
+	}
+	if _, _, _, err := fetchArxivHTMLViaFastxiv(context.Background(), &docReaderConfig{arxivBaseURL: srv.URL, fastxivDataDir: t.TempDir()}, "2405.12345"); err == nil || !strings.Contains(err.Error(), "refused non-public") {
+		t.Fatalf("expected SSRF refusal for fetchArxivHTMLViaFastxiv loopback URL, got %v", err)
 	}
 
 	if hits.Load() != 0 {
@@ -1710,5 +1713,251 @@ func TestDocReaderUppercaseOldStyleArxivID(t *testing.T) {
 
 	if hits := csHits.Load(); hits != 1 {
 		t.Fatalf("expected exactly 1 serialized fetch across cs.CL/0102003v1 variants, got %d", hits)
+	}
+}
+
+func TestPaperReadArxivHTMLCachesViaFastxiv(t *testing.T) {
+	setupIsolatedFeynmanDirs(t)
+
+	sampleHTML := `<!doctype html>
+<html>
+<head><title>Cached HTML Paper</title></head>
+<body>
+<article class="ltx_document">
+  <h1 class="ltx_title_document">Cached HTML Paper</h1>
+  <div class="ltx_abstract"><p>Abstract with <math alttext="O(n)"></math> complexity and verified benchmarks.</p></div>
+  <section class="ltx_section">
+    <h2><span class="ltx_tag">1</span>Results</h2>
+    <table><tr><th>Model</th><th>Acc</th></tr><tr><td>A</td><td>91.4</td></tr></table>
+  </section>
+</article>
+</body>
+</html>`
+
+	var htmlHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/html/2407.01001" {
+			htmlHits.Add(1)
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(sampleHTML))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fxDir := t.TempDir()
+	cfg := &docReaderConfig{
+		httpClient:     srv.Client(),
+		validateURL:    allowAllTestURLs,
+		arxivBaseURL:   srv.URL,
+		ar5ivHTMLBase:  srv.URL + "/ar5iv",
+		fastxivDataDir: fxDir,
+	}
+
+	rawArgs, _ := json.Marshal(paperReadArgs{Source: "2407.01001", Sections: []string{"abstract", "results"}})
+	res1, err := executePaperRead(context.Background(), rawArgs, cfg, nil)
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	got1 := decodePaperReadResult(t, res1)
+	wantPath := filepath.Join(fxDir, "papers", "2407.01001.html")
+	if got1.Status != "ok" || got1.Format != "arxiv_html" || got1.Cached || got1.CachedPath != wantPath {
+		t.Fatalf("unexpected first read result: %+v", got1)
+	}
+	if _, statErr := os.Stat(wantPath); statErr != nil {
+		t.Fatalf("expected cached HTML at %s: %v", wantPath, statErr)
+	}
+	if !strings.Contains(got1.Sections["abstract"], `$O(n)$`) || !strings.Contains(got1.Sections["results"], "| A | 91.4 |") {
+		t.Fatalf("expected rich HTML parsing preserved, got sections: %+v", got1.Sections)
+	}
+
+	// Second read must reuse disk cache with zero extra HTTP hits.
+	res2, err := executePaperRead(context.Background(), rawArgs, cfg, nil)
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	got2 := decodePaperReadResult(t, res2)
+	if got2.Status != "ok" || got2.Format != "arxiv_html" || !got2.Cached || got2.CachedPath != wantPath {
+		t.Fatalf("unexpected cached read result: %+v", got2)
+	}
+	if hits := htmlHits.Load(); hits != 1 {
+		t.Fatalf("expected 1 upstream HTML hit across two reads, got %d", hits)
+	}
+}
+
+func TestPaperReadArxivHTML404ReusesFallbackPDFAndPrefersAr5iv(t *testing.T) {
+	setupIsolatedFeynmanDirs(t)
+
+	ar5ivHTML := `<!doctype html><html><head><title>Ar5iv Paper</title></head><body><article class="ltx_document"><h1 class="ltx_title_document">Ar5iv Paper</h1><div class="ltx_abstract"><p>Recovered cleanly from ar5iv before falling back to PDF.</p></div></article></body></html>`
+
+	var htmlHits, pdfHits, ar5ivHits, eprintHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/html/2407.02001", "/html/2407.02002":
+			htmlHits.Add(1)
+			http.NotFound(w, r)
+		case "/ar5iv/2407.02001":
+			ar5ivHits.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(ar5ivHTML))
+		case "/ar5iv/2407.02002":
+			ar5ivHits.Add(1)
+			http.NotFound(w, r)
+		case "/e-print/2407.02002":
+			eprintHits.Add(1)
+			http.NotFound(w, r)
+		case "/pdf/2407.02001.pdf", "/pdf/2407.02002.pdf":
+			pdfHits.Add(1)
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4\nfake pdf payload"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	fxDir := t.TempDir()
+	cfg := &docReaderConfig{
+		httpClient:     srv.Client(),
+		validateURL:    allowAllTestURLs,
+		arxivBaseURL:   srv.URL,
+		ar5ivHTMLBase:  srv.URL + "/ar5iv",
+		fastxivDataDir: fxDir,
+	}
+
+	// Case 1: 404 on arXiv HTML still prefers ar5iv HTML over Poppler PDF.
+	raw1, _ := json.Marshal(paperReadArgs{Source: "2407.02001"})
+	res1, err := executePaperRead(context.Background(), raw1, cfg, nil)
+	if err != nil {
+		t.Fatalf("read 2407.02001: %v", err)
+	}
+	got1 := decodePaperReadResult(t, res1)
+	if got1.Status != "ok" || got1.Format != "ar5iv_html" || !strings.Contains(got1.Content, "Recovered cleanly from ar5iv") {
+		t.Fatalf("expected ar5iv_html precedence, got %+v", got1)
+	}
+
+	// Case 2: When ar5iv and LaTeX also 404, Poppler reuses the fallback PDF without a second download.
+	pdfHits.Store(0)
+	var popplerPath string
+	poppler := &popplerConfig{
+		lookPath: func(name string) (string, error) {
+			if name == "pdftotext" {
+				return "/usr/bin/pdftotext", nil
+			}
+			return "", errors.New("not found")
+		},
+		run: func(_ context.Context, _ string, args ...string) ([]byte, []byte, error) {
+			if len(args) >= 2 {
+				popplerPath = args[len(args)-2]
+			}
+			return []byte("Abstract\nExtracted from cached fallback PDF without duplicate fetch."), nil, nil
+		},
+	}
+
+	raw2, _ := json.Marshal(paperReadArgs{Source: "2407.02002"})
+	res2, err := executePaperRead(context.Background(), raw2, cfg, poppler)
+	if err != nil {
+		t.Fatalf("read 2407.02002: %v", err)
+	}
+	got2 := decodePaperReadResult(t, res2)
+	wantPDFPath := filepath.Join(fxDir, "papers", "2407.02002.pdf")
+	if got2.Status != "ok" || got2.Format != "arxiv_pdf_poppler" || got2.CachedPath != wantPDFPath {
+		t.Fatalf("expected arxiv_pdf_poppler reusing %s, got %+v", wantPDFPath, got2)
+	}
+	if popplerPath != wantPDFPath {
+		t.Fatalf("expected pdftotext invoked on %q, got %q", wantPDFPath, popplerPath)
+	}
+	if got := pdfHits.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 PDF download (reused from html 404 fallback), got %d", got)
+	}
+	if eprintHits.Load() != 1 || ar5ivHits.Load() < 2 {
+		t.Fatalf("expected ar5iv and e-print attempted before Poppler fallback (ar5iv=%d eprint=%d)", ar5ivHits.Load(), eprintHits.Load())
+	}
+}
+
+func TestPaperReadArxivHTMLAntiBotRemovesPoisonedCache(t *testing.T) {
+	setupIsolatedFeynmanDirs(t)
+
+	botHTML := `<!doctype html><html><head><title>Just a moment...</title></head><body><div id="cf-challenge-running">Checking your browser before accessing.</div><div class="g-recaptcha"></div></body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/html/2407.03001" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(botHTML))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	fxDir := t.TempDir()
+	cfg := &docReaderConfig{
+		httpClient:     srv.Client(),
+		validateURL:    allowAllTestURLs,
+		arxivBaseURL:   srv.URL,
+		ar5ivHTMLBase:  srv.URL + "/ar5iv",
+		fastxivDataDir: fxDir,
+	}
+
+	rawArgs, _ := json.Marshal(paperReadArgs{Source: "2407.03001"})
+	res, err := executePaperRead(context.Background(), rawArgs, cfg, nil)
+	if err != nil {
+		t.Fatalf("executePaperRead: %v", err)
+	}
+	got := decodePaperReadResult(t, res)
+	if got.Status != "blocked_antibot" {
+		t.Fatalf("expected status blocked_antibot, got %+v", got)
+	}
+	cachedPath := filepath.Join(fxDir, "papers", "2407.03001.html")
+	if _, statErr := os.Stat(cachedPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected freshly fetched poisoned anti-bot HTML removed from %s, stat err=%v", cachedPath, statErr)
+	}
+}
+
+func TestFetchFastxivPaperSerializedLocksPerPaperAcrossFormats(t *testing.T) {
+	var pdfHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/html/2407.04001":
+			http.NotFound(w, r)
+		case "/pdf/2407.04001.pdf":
+			pdfHits.Add(1)
+			time.Sleep(15 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4\nconcurrent pdf payload"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	fxDir := t.TempDir()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			format := "pdf"
+			if idx%2 == 0 {
+				format = "html"
+			}
+			fetched, err := fetchFastxivPaperSerialized(context.Background(), srv.Client(), srv.URL, fxDir, "2407.04001", format)
+			if err != nil {
+				errs <- fmt.Errorf("format=%s: %w", format, err)
+				return
+			}
+			if fetched.Format != "pdf" || fetched.Bytes == 0 {
+				errs <- fmt.Errorf("format=%s: unexpected fetched %+v", format, fetched)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if hits := pdfHits.Load(); hits != 1 {
+		t.Fatalf("expected exactly 1 PDF download across concurrent html(404->pdf) and pdf calls, got %d", hits)
 	}
 }

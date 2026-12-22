@@ -1060,6 +1060,28 @@ func (m *Manager) lookup(id string) *subagentInstance {
 	return m.instances[id]
 }
 
+// LastVerdict returns a copy of the verdict recorded on the last completed turn of subagent id.
+// Returns (nil, false) when the subagent is unknown, still running, or ended without recording a verdict.
+//
+// µPi: lets extensions (such as builtin:feynman) reconcile async (wait: false) judge subagents
+// structurally without scanning prose.
+func (m *Manager) LastVerdict(id string) (*Verdict, bool) {
+	if m == nil {
+		return nil, false
+	}
+	inst := m.lookup(id)
+	if inst == nil {
+		return nil, false
+	}
+	inst.mu.Lock()
+	defer inst.mu.Unlock()
+	if inst.running || inst.lastVerdict == nil {
+		return nil, false
+	}
+	cp := *inst.lastVerdict
+	return &cp, true
+}
+
 // SendMessage sends a hub message from `from` to `to`.
 func (m *Manager) SendMessage(from, to, body string) (jobs.HubMessage, error) {
 	if m == nil || m.hub == nil {

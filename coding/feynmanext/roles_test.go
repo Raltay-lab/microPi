@@ -641,3 +641,38 @@ func TestOutputsCustomOutputDirEditorPath(t *testing.T) {
 		}
 	})
 }
+
+func TestFeynmanJudgePromptsAndStrictWorkflowContracts(t *testing.T) {
+	if !strings.Contains(feynmanVerifierPrompt, "Structured Judge Mode") ||
+		!strings.Contains(feynmanVerifierPrompt, `verdict(decision="pass"`) ||
+		!strings.Contains(feynmanVerifierPrompt, `verdict(decision="fail"`) {
+		t.Fatal("feynmanVerifierPrompt missing structured judge mode rubric")
+	}
+	if !strings.Contains(feynmanReviewerPrompt, "Structured Judge Mode") ||
+		!strings.Contains(feynmanReviewerPrompt, "standalone /review mode only") ||
+		!strings.Contains(feynmanReviewerPrompt, "omit any prose Verdict heading") {
+		t.Fatal("feynmanReviewerPrompt missing non-conflicting judge mode vs standalone /review guidance")
+	}
+	if !strings.Contains(feynmanResearcherPrompt, "html, text/.md, pdf, and source") {
+		t.Fatal("feynmanResearcherPrompt missing arxiv_fetch html/text/pdf/source guidance")
+	}
+
+	for _, kind := range []string{workflowDeepResearch, workflowLit, workflowRecipe} {
+		raw, err := embeddedPromptsFS.ReadFile("assets/prompts/" + kind + ".md")
+		if err != nil {
+			t.Fatalf("read prompt %s: %v", kind, err)
+		}
+		text := string(raw)
+		if !strings.Contains(text, "verdict") || !strings.Contains(text, "true") {
+			t.Fatalf("strict workflow prompt %s must require verdict: true", kind)
+		}
+	}
+
+	reviewRaw, err := embeddedPromptsFS.ReadFile("assets/prompts/review.md")
+	if err != nil {
+		t.Fatalf("read review.md: %v", err)
+	}
+	if strings.Contains(string(reviewRaw), `"verdict": true`) {
+		t.Fatal("standalone review.md must not mandate judge mode verdict: true")
+	}
+}
