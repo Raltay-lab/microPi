@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"github.com/MichaelKinsy/PiG/internal/pigstrip"
 )
 
 // µPi: guards BuiltInExtensions (stock PiG + microPi) and `-builtin:<name>` opt-out resolution for DesktopResourceLoaderOptions.
@@ -13,10 +15,18 @@ func TestDesktopResourceLoaderOptionsHonorsDisablePatterns(t *testing.T) {
 	agentDir := t.TempDir()
 
 	opts := DesktopResourceLoaderOptions(cwd, agentDir)
-	for _, want := range []string{"builtin:mcp", "builtin:subagents", "builtin:workflows", "builtin:memory", "builtin:fastxiv", "builtin:ollama-cloud", "builtin:websearch"} {
+	wantBuiltins := []string{"builtin:mcp", "builtin:subagents", "builtin:workflows", "builtin:memory", "builtin:fastxiv", "builtin:ollama-cloud", "builtin:websearch"}
+	// µPi: builtin:feynman is included unless stripped via -tags pig_strip_feynman.
+	if !pigstrip.Has(pigstrip.ListExtensions, "feynman") {
+		wantBuiltins = append(wantBuiltins, "builtin:feynman")
+	}
+	for _, want := range wantBuiltins {
 		if !slices.Contains(opts.AdditionalExtensionPaths, want) {
 			t.Fatalf("default paths %v missing %q", opts.AdditionalExtensionPaths, want)
 		}
+	}
+	if pigstrip.Has(pigstrip.ListExtensions, "feynman") && slices.Contains(opts.AdditionalExtensionPaths, "builtin:feynman") {
+		t.Fatalf("expected stripped builtin:feynman to be omitted, got %v", opts.AdditionalExtensionPaths)
 	}
 	if len(opts.ExtensionFactories) != len(opts.AdditionalExtensionPaths) {
 		t.Fatalf("factories=%d != paths=%d", len(opts.ExtensionFactories), len(opts.AdditionalExtensionPaths))

@@ -19,10 +19,12 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/workflows"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/packagemanager"
+	"github.com/MichaelKinsy/PiG/internal/pigstrip"
 )
 
 // BuiltInNames lists microPi's native built-in extension identifiers in load order.
-var BuiltInNames = []string{
+// µPi: includes feynman unless built with -tags pig_strip_feynman.
+var BuiltInNames = append([]string{
 	subagents.ExtensionName,
 	workflows.ExtensionName,
 	memoryext.ExtensionName,
@@ -30,12 +32,12 @@ var BuiltInNames = []string{
 	fastxivext.ExtensionName,
 	ollamacloudext.ExtensionName,
 	websearchext.ExtensionName,
-}
+}, feynmanBuiltInNames()...)
 
 // BuiltInExtensions returns microPi's native built-in extension factories for cli.MainOptions
 // and DefaultResourceLoaderOptions.
 func BuiltInExtensions() []extension.InlineExtension {
-	return []extension.InlineExtension{
+	exts := []extension.InlineExtension{
 		subagents.InlineExtension(),
 		workflows.InlineExtension(),
 		memoryext.InlineExtension(),
@@ -44,6 +46,8 @@ func BuiltInExtensions() []extension.InlineExtension {
 		ollamacloudext.InlineExtension(),
 		websearchext.InlineExtension(),
 	}
+	// µPi: append builtin:feynman when not stripped via -tags pig_strip_feynman or runtime pigstrip.
+	return append(exts, feynmanBuiltInExtensions()...)
 }
 
 // DesktopResourceLoaderOptions returns DefaultResourceLoaderOptions enabling both PiG's stock
@@ -60,8 +64,9 @@ func DesktopResourceLoaderOptions(cwd, agentDir string) *coding.DefaultResourceL
 	opts.ConfigureMcp(agentDir, codingagent.ConfigDirName(), nil, nil)
 
 	stockEntries := builtin.All(opts)
-	allNames := make([]string, 0, len(stockEntries)+len(BuiltInNames))
-	allFactories := make([]extension.InlineExtension, 0, len(stockEntries)+len(BuiltInNames))
+	nativeExts := BuiltInExtensions()
+	allNames := make([]string, 0, len(stockEntries)+len(nativeExts))
+	allFactories := make([]extension.InlineExtension, 0, len(stockEntries)+len(nativeExts))
 	for _, entry := range stockEntries {
 		allNames = append(allNames, entry.Name)
 		allFactories = append(allFactories, extension.NamedInlineExtension{
@@ -71,8 +76,14 @@ func DesktopResourceLoaderOptions(cwd, agentDir string) *coding.DefaultResourceL
 			Builtin:     true,
 		})
 	}
-	allNames = append(allNames, BuiltInNames...)
-	allFactories = append(allFactories, BuiltInExtensions()...)
+	// µPi: filter BuiltInNames against runtime pigstrip so allNames matches BuiltInExtensions().
+	for _, name := range BuiltInNames {
+		if pigstrip.Has(pigstrip.ListExtensions, name) {
+			continue
+		}
+		allNames = append(allNames, name)
+	}
+	allFactories = append(allFactories, nativeExts...)
 
 	sm := codingagent.NewSettingsManager(cwd, agentDir)
 	items, _ := packagemanager.ResolveBuiltinExtensions(sm, allNames)

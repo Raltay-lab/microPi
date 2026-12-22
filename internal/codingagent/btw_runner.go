@@ -446,10 +446,59 @@ var btwReadOnlyTools = map[string]struct{}{
 	"project_search": {},
 	"pdf_info":       {},
 	"pdf_to_images":  {},
+	// µPi: read-only research tools from builtin:fastxiv and builtin:feynman.
+	// Deliberately exclude arxiv_fetch (writes cached files to disk) and paper_annotate.
+	"arxiv_search":      {},
+	"arxiv_paper":       {},
+	"arxiv_related":     {},
+	"science_search":    {},
+	"hf_dataset_info":   {},
+	"hf_repo_files":     {},
+	"hf_repo_read_file": {},
+	"web_fetch":         {},
+	"paper_read":        {},
 }
 
 func btwReadOnlyGuard() agent.BeforeToolCallHook {
 	return func(_ context.Context, _, toolName string, args json.RawMessage) agent.ToolCallHookResult {
+		// µPi: web_fetch writes to disk when save_path is set; block invalid JSON or non-empty save_path in /btw.
+		if toolName == "web_fetch" {
+			var wfArgs struct {
+				SavePath string `json:"save_path"`
+			}
+			if err := json.Unmarshal(args, &wfArgs); err != nil {
+				return agent.ToolCallHookResult{
+					Block:  true,
+					Reason: "/btw side conversations are read-only; invalid web_fetch arguments are blocked",
+				}
+			}
+			if strings.TrimSpace(wfArgs.SavePath) != "" {
+				return agent.ToolCallHookResult{
+					Block:  true,
+					Reason: "/btw side conversations are read-only; web_fetch with save_path is blocked",
+				}
+			}
+			return agent.ToolCallHookResult{}
+		}
+		// µPi: pdf_to_images writes PNGs into arbitrary paths when out_dir is set; block invalid JSON or non-empty out_dir in /btw.
+		if toolName == "pdf_to_images" {
+			var pdfArgs struct {
+				OutDir string `json:"out_dir"`
+			}
+			if err := json.Unmarshal(args, &pdfArgs); err != nil {
+				return agent.ToolCallHookResult{
+					Block:  true,
+					Reason: "/btw side conversations are read-only; invalid pdf_to_images arguments are blocked",
+				}
+			}
+			if strings.TrimSpace(pdfArgs.OutDir) != "" {
+				return agent.ToolCallHookResult{
+					Block:  true,
+					Reason: "/btw side conversations are read-only; pdf_to_images with out_dir is blocked",
+				}
+			}
+			return agent.ToolCallHookResult{}
+		}
 		if _, ok := btwReadOnlyTools[toolName]; ok {
 			return agent.ToolCallHookResult{}
 		}
@@ -513,8 +562,24 @@ func summarizeBtwToolArgs(toolName string, raw json.RawMessage) string {
 		} else {
 			key = "path"
 		}
-	case "project_search":
+	case "project_search", "arxiv_search", "science_search":
+		// µPi: summarize query for fastxiv and feynman search tools.
 		key = "query"
+	case "arxiv_paper", "arxiv_related":
+		// µPi: summarize paper ID for fastxiv metadata/related tools.
+		key = "id"
+	case "hf_dataset_info":
+		// µPi: summarize dataset repo ID.
+		key = "dataset"
+	case "hf_repo_files", "hf_repo_read_file":
+		// µPi: summarize Hugging Face repo ID.
+		key = "repo"
+	case "web_fetch":
+		// µPi: summarize fetched URL.
+		key = "url"
+	case "paper_read":
+		// µPi: summarize paper source (arXiv ID, URL, or file path).
+		key = "source"
 	case "bash":
 		key = "command"
 	}

@@ -32,10 +32,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/net/html"
+
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
-	"golang.org/x/net/html"
 )
 
 const (
@@ -109,8 +110,74 @@ var (
 		},
 	}
 
+	// µPi: default timeout and redirect limit for exported NewPublicHTTPClient.
+	defaultPublicClientTimeout = 15 * time.Second
+	maxPublicClientRedirects   = 5
+
 	toolParamsSchema = json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","maxLength":512},"fetch":{"type":"boolean"}},"required":["query"],"additionalProperties":false}`)
 )
+
+// µPi: NewPublicHTTPClient returns an SSRF-hardened *http.Client that dials only
+// validated public IPs directly (preventing DNS rebinding), caps redirects at 5
+// with public-URL validation on every hop, and scales dial/TLS/header timeouts
+// from timeout (defaulting to 15s when timeout <= 0).
+func NewPublicHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = defaultPublicClientTimeout
+	}
+	connectTimeout := min(timeout, 5*time.Second)
+	dialer := &net.Dialer{Timeout: connectTimeout}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:            dialPublicWithDialer(dialer),
+			ForceAttemptHTTP2:      true,
+			MaxIdleConns:           32,
+			MaxIdleConnsPerHost:    4,
+			MaxConnsPerHost:        4,
+			IdleConnTimeout:        60 * time.Second,
+			TLSHandshakeTimeout:    connectTimeout,
+			ResponseHeaderTimeout:  timeout,
+			MaxResponseHeaderBytes: 65536,
+		},
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) > maxPublicClientRedirects || !IsPublicWebURL(r.URL) {
+				return errors.New("unsafe redirect")
+			}
+			return nil
+		},
+	}
+}
+
+// µPi: IsPublicWebURL reports whether u is an HTTP/HTTPS web URL without userinfo,
+// using standard ports, and rejecting local-only hostnames and non-public literal IPs.
+func IsPublicWebURL(u *url.URL) bool {
+	if !webURL(u) {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home.arpa") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return publicIP(addr)
+	}
+	return true
+}
+
+// µPi: ExtractHTMLText streams HTML tokens from r, skipping non-content elements
+// (script, style, nav, footer, noscript, svg, head), collapsing whitespace, and
+// stopping once limit runes have been collected.
+func ExtractHTMLText(r io.Reader, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	return extractHTMLText(r, limit)
+}
 
 // InlineExtension returns the named inline extension descriptor for micropiext.
 func InlineExtension() extension.InlineExtension {
@@ -495,27 +562,36 @@ func publicIP(a netip.Addr) bool {
 	return true
 }
 
+// µPi: dialPublicWithDialer resolves the hostname once, validates each IP against
+// publicIP, and dials the validated IP directly with dialer so DNS rebinding cannot
+// reach a private host.
+func dialPublicWithDialer(dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range ips {
+			if !publicIP(ip) {
+				continue
+			}
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+		}
+		return nil, errors.New("no reachable public IP")
+	}
+}
+
 // dialPublic resolves the hostname once, validates the IP against publicIP, and
 // dials that exact IP so a second DNS lookup cannot redirect to a private host.
 func dialPublic(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	for _, ip := range ips {
-		if !publicIP(ip) {
-			continue
-		}
-		conn, dialErr := publicDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if dialErr == nil {
-			return conn, nil
-		}
-	}
-	return nil, errors.New("no reachable public IP")
+	return dialPublicWithDialer(&publicDialer)(ctx, network, address)
 }
 
 func isSkippedTag(name []byte) bool {

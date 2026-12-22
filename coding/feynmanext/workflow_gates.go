@@ -1,0 +1,418 @@
+package feynmanext
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
+)
+
+const (
+	feynmanSettleGateCustomType = "micropi-feynman-settle-gate"
+	maxDeliverableInspectBytes  = 256 * 1024
+)
+
+var blockedMarkerRe = regexp.MustCompile(`(?im)^[ \t]*(?:[#>*+-]+[ \t]+)*\*{0,2}(?:verification|status)\*{0,2}[ \t]*:[ \t]*\*{0,2}[ \t]*\*{0,2}blocked\b`)
+
+// onAgentBeforeSettle enforces bounded deliverable, provenance, and multi-agent verification gates
+// before an active Feynman workflow run settles.
+func (e *feynmanExt) onAgentBeforeSettle(ctx context.Context, evt *extension.AgentBeforeSettleEvent) (extension.AgentBeforeSettleEventResult, error) {
+	if evt == nil || evt.Outcome != extension.AgentActivityCompleted {
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+	if hasPendingUserMessages(ctx, evt) {
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+
+	e.reconcilePendingSubagents(ctx, coding.SessionFromContext(ctx))
+
+	e.workflowMu.Lock()
+	if e.workflowRun == nil || !e.workflowRun.Active {
+		e.workflowMu.Unlock()
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+	run := cloneWorkflowRun(e.workflowRun)
+	statePath := e.workflowStatePath
+	e.workflowMu.Unlock()
+
+	deliverablePath, deliverableBody, hasDeliverable := inspectDeliverable(&run)
+	if hasDeliverable && hasBlockedMarker(deliverableBody) {
+		e.finishWorkflowRun(ctx, statePath, "blocked")
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+
+	// /replicate intentionally pauses before execution to let the user pick an environment
+	// (Local / venv / Docker / Remote SSH / Modal / RunPod / Plan only). Do not false-nudge
+	// while waiting for environment confirmation, support plain-chat fallback once the user
+	// replies, and never re-enter awaiting_env after environment confirmation.
+	if run.Kind == workflowReplicate && !hasDeliverable {
+		switch {
+		case run.EnvConfirmed:
+			// Environment already confirmed; proceed to enforce deliverable gate.
+		case run.AwaitingEnv:
+			if run.Stage == "awaiting_env" && !assistantAskingForEnvironment(evt) {
+				e.confirmReplicateEnvironment(ctx)
+				run.AwaitingEnv = false
+				run.EnvConfirmed = true
+				run.Stage = "execute"
+			} else {
+				e.markWorkflowStage(ctx, "awaiting_env")
+				return extension.AgentBeforeSettleEventResult{}, nil
+			}
+		case assistantAskingForEnvironment(evt):
+			e.markWorkflowStage(ctx, "awaiting_env")
+			return extension.AgentBeforeSettleEventResult{}, nil
+		}
+	}
+
+	missing := collectMissingWorkflowRequirements(&run, deliverablePath, hasDeliverable)
+	if len(missing) == 0 {
+		e.finishWorkflowRun(ctx, statePath, "done")
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+
+	e.workflowMu.Lock()
+	if e.workflowRun == nil || !e.workflowRun.Active {
+		e.workflowMu.Unlock()
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+	maxNudges := e.workflowRun.MaxNudges
+	if maxNudges <= 0 {
+		maxNudges = DefaultMaxSettleNudges
+	}
+	if e.workflowRun.NudgeCount >= maxNudges {
+		e.workflowRun.Active = false
+		e.workflowRun.Stage = "budget_exhausted"
+		snapshot := cloneWorkflowRun(e.workflowRun)
+		sp := e.workflowStatePath
+		e.workflowMu.Unlock()
+		_ = saveWorkflowState(sp, &snapshot)
+		e.setStatusPill(ctx, "")
+		return extension.AgentBeforeSettleEventResult{}, nil
+	}
+	e.workflowRun.NudgeCount++
+	nudgeNum := e.workflowRun.NudgeCount
+	snapshot := cloneWorkflowRun(e.workflowRun)
+	sp := e.workflowStatePath
+	e.workflowMu.Unlock()
+
+	_ = saveWorkflowState(sp, &snapshot)
+	e.setStatusPill(ctx, formatWorkflowStatusPill(&snapshot))
+
+	nudgeMsg := formatSettleGateNudge(&snapshot, nudgeNum, maxNudges, missing)
+	cont := true
+	drafts := append([]extension.SessionBoundaryDraft(nil), evt.Entries...)
+	drafts = append(drafts, extension.SessionBoundaryDraft{
+		Type:       extension.SessionBoundaryDraftCustomMessage,
+		CustomType: feynmanSettleGateCustomType,
+		Content:    nudgeMsg,
+		Display:    false,
+	})
+	return extension.AgentBeforeSettleEventResult{
+		Entries:  &drafts,
+		Continue: &cont,
+	}, nil
+}
+
+// reconcilePendingSubagents checks any async (wait: false) verifier/reviewer subagent IDs
+// recorded on the active WorkflowRun against the session's background job hub.
+func (e *feynmanExt) reconcilePendingSubagents(ctx context.Context, sess *coding.Session) {
+	if sess == nil || sess.BackgroundJobs() == nil {
+		return
+	}
+	hub := sess.BackgroundJobs()
+
+	e.workflowMu.Lock()
+	if e.workflowRun == nil || !e.workflowRun.Active {
+		e.workflowMu.Unlock()
+		return
+	}
+	changed := false
+	if !e.workflowRun.VerifierRan && len(e.workflowRun.PendingVerifierIDs) > 0 {
+		ok, remaining, updated := reconcilePendingSubagentIDs(hub, e.workflowRun.PendingVerifierIDs)
+		if ok {
+			e.workflowRun.VerifierRan = true
+			e.workflowRun.PendingVerifierIDs = nil
+			advanceWorkflowStage(e.workflowRun, "cite")
+			changed = true
+		} else if updated {
+			e.workflowRun.PendingVerifierIDs = remaining
+			changed = true
+		}
+	}
+	if !e.workflowRun.ReviewerRan && len(e.workflowRun.PendingReviewerIDs) > 0 {
+		ok, remaining, updated := reconcilePendingSubagentIDs(hub, e.workflowRun.PendingReviewerIDs)
+		if ok {
+			e.workflowRun.ReviewerRan = true
+			e.workflowRun.PendingReviewerIDs = nil
+			advanceWorkflowStage(e.workflowRun, "review")
+			changed = true
+		} else if updated {
+			e.workflowRun.PendingReviewerIDs = remaining
+			changed = true
+		}
+	}
+	if !changed {
+		e.workflowMu.Unlock()
+		return
+	}
+	snapshot := cloneWorkflowRun(e.workflowRun)
+	statePath := e.workflowStatePath
+	e.workflowMu.Unlock()
+
+	_ = saveWorkflowState(statePath, &snapshot)
+	e.setStatusPill(ctx, formatWorkflowStatusPill(&snapshot))
+}
+
+func reconcilePendingSubagentIDs(hub *jobs.Manager, ids []string) (succeeded bool, remaining []string, changed bool) {
+	for _, id := range ids {
+		job, exists := hub.Get(id)
+		if !exists {
+			changed = true
+			continue
+		}
+		if job.Status == jobs.StatusIdle || job.Status == jobs.StatusDone {
+			if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(job.StateDetail)), "error:") {
+				return true, nil, true
+			}
+			changed = true
+			continue
+		}
+		if job.Status.IsTerminal() {
+			changed = true
+			continue
+		}
+		remaining = append(remaining, id)
+	}
+	return false, remaining, changed
+}
+
+func (e *feynmanExt) confirmReplicateEnvironment(ctx context.Context) {
+	e.workflowMu.Lock()
+	if e.workflowRun == nil || !e.workflowRun.Active {
+		e.workflowMu.Unlock()
+		return
+	}
+	e.workflowRun.AwaitingEnv = false
+	e.workflowRun.EnvConfirmed = true
+	e.workflowRun.Stage = "execute"
+	snapshot := cloneWorkflowRun(e.workflowRun)
+	statePath := e.workflowStatePath
+	e.workflowMu.Unlock()
+
+	_ = saveWorkflowState(statePath, &snapshot)
+	e.setStatusPill(ctx, formatWorkflowStatusPill(&snapshot))
+}
+
+func (e *feynmanExt) finishWorkflowRun(ctx context.Context, statePath, finalStage string) {
+	e.workflowMu.Lock()
+	if e.workflowRun == nil {
+		e.workflowMu.Unlock()
+		return
+	}
+	e.workflowRun.Active = false
+	e.workflowRun.Stage = finalStage
+	snapshot := cloneWorkflowRun(e.workflowRun)
+	if statePath == "" {
+		statePath = e.workflowStatePath
+	}
+	e.workflowMu.Unlock()
+
+	_ = saveWorkflowState(statePath, &snapshot)
+	e.setStatusPill(ctx, "")
+}
+
+func (e *feynmanExt) markWorkflowStage(ctx context.Context, stage string) {
+	e.workflowMu.Lock()
+	if e.workflowRun == nil || !e.workflowRun.Active || e.workflowRun.Stage == stage {
+		e.workflowMu.Unlock()
+		return
+	}
+	e.workflowRun.Stage = stage
+	snapshot := cloneWorkflowRun(e.workflowRun)
+	statePath := e.workflowStatePath
+	e.workflowMu.Unlock()
+
+	_ = saveWorkflowState(statePath, &snapshot)
+	e.setStatusPill(ctx, formatWorkflowStatusPill(&snapshot))
+}
+
+func hasPendingUserMessages(ctx context.Context, evt *extension.AgentBeforeSettleEvent) bool {
+	if evt != nil && len(evt.Context.PendingMessages) > 0 {
+		return true
+	}
+	if ec := extension.FromContext(ctx); ec != nil {
+		if pending, err := ec.HasPendingMessages(); err == nil && pending {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectDeliverable checks the canonical DeliverablePath (plus papers/<slug>.md for /deepresearch
+// paper-style drafts) and returns the matched path, bounded content, and non-empty status.
+func inspectDeliverable(run *WorkflowRun) (matchedPath string, content string, ok bool) {
+	if run == nil {
+		return "", "", false
+	}
+	if body, exists := readNonEmptyFileBounded(run.DeliverablePath, maxDeliverableInspectBytes); exists {
+		return run.DeliverablePath, body, true
+	}
+	if run.Kind == workflowDeepResearch && run.OutputDir != "" && run.Slug != "" {
+		paperAlt := filepath.Join(run.OutputDir, "papers", run.Slug+".md")
+		if body, exists := readNonEmptyFileBounded(paperAlt, maxDeliverableInspectBytes); exists {
+			return paperAlt, body, true
+		}
+	}
+	return run.DeliverablePath, "", false
+}
+
+func collectMissingWorkflowRequirements(run *WorkflowRun, matchedDeliverable string, hasDeliverable bool) []string {
+	var missing []string
+	if !hasDeliverable {
+		missing = append(missing, fmt.Sprintf("missing or empty deliverable file: %s", run.DeliverablePath))
+	}
+
+	if workflowRequiresProvenance(run.Kind) {
+		provPath := resolveEffectiveProvenancePath(run, matchedDeliverable)
+		if provPath != "" {
+			if _, ok := readNonEmptyFileBounded(provPath, maxDeliverableInspectBytes); !ok {
+				// Also check primary ProvenancePath if matchedDeliverable was paper-style.
+				primaryOK := provPath != run.ProvenancePath && run.ProvenancePath != "" && fileIsNonEmpty(run.ProvenancePath)
+				if !primaryOK {
+					missing = append(missing, fmt.Sprintf("missing or empty provenance sidecar: %s", provPath))
+				}
+			}
+		}
+		if run.UsedMultiAgent {
+			if !run.VerifierRan {
+				missing = append(missing, fmt.Sprintf("required multi-agent verification stage not completed: invoke %s via invoke_subagent (wait: true)", RoleFeynmanVerifier))
+			}
+			if !run.ReviewerRan {
+				missing = append(missing, fmt.Sprintf("required multi-agent review stage not completed: invoke %s via invoke_subagent (wait: true)", RoleFeynmanReviewer))
+			}
+		}
+	}
+	return missing
+}
+
+func resolveEffectiveProvenancePath(run *WorkflowRun, matchedDeliverable string) string {
+	if run.Kind == workflowDeepResearch && matchedDeliverable != "" && matchedDeliverable != run.DeliverablePath {
+		if strings.HasSuffix(matchedDeliverable, ".md") {
+			return strings.TrimSuffix(matchedDeliverable, ".md") + ".provenance.md"
+		}
+	}
+	return run.ProvenancePath
+}
+
+func workflowRequiresProvenance(kind string) bool {
+	switch kind {
+	case workflowDeepResearch, workflowLit, workflowRecipe:
+		return true
+	default:
+		return false
+	}
+}
+
+func fileIsNonEmpty(path string) bool {
+	_, ok := readNonEmptyFileBounded(path, maxDeliverableInspectBytes)
+	return ok
+}
+
+func readNonEmptyFileBounded(path string, limit int64) (string, bool) {
+	if strings.TrimSpace(path) == "" {
+		return "", false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() == 0 {
+		return "", false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return "", false
+	}
+	body := string(data)
+	if strings.TrimSpace(body) == "" {
+		return "", false
+	}
+	return body, true
+}
+
+func hasBlockedMarker(content string) bool {
+	return blockedMarkerRe.MatchString(content)
+}
+
+func formatSettleGateNudge(run *WorkflowRun, nudgeNum, maxNudges int, missing []string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[Feynman /%s completion gate - check %d/%d]\n", run.Kind, nudgeNum, maxNudges)
+	b.WriteString("Do not settle yet. The active Feynman workflow is missing required outputs or verification stages:\n")
+	for _, item := range missing {
+		b.WriteString("- ")
+		b.WriteString(item)
+		b.WriteByte('\n')
+	}
+	b.WriteString("Complete the missing items now and write the final deliverable to disk. ")
+	b.WriteString("Only if genuine tool, network, or anti-bot outages prevent completion, write the deliverable marked `Verification: BLOCKED` (or `Status: BLOCKED`) explaining the exact outage.")
+	return b.String()
+}
+
+// assistantAskingForEnvironment checks whether the last assistant message in the settle context
+// is asking the user to pick an execution environment for `/replicate`.
+func assistantAskingForEnvironment(evt *extension.AgentBeforeSettleEvent) bool {
+	if evt == nil {
+		return false
+	}
+	text := lastAssistantText(evt.Context.LLMMessages)
+	if text == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	if strings.Contains(lower, "execution environment") || strings.Contains(lower, "environment selection") || strings.Contains(lower, "where to execute") || strings.Contains(lower, "which environment") {
+		return true
+	}
+	if !strings.Contains(lower, "?") {
+		return false
+	}
+	optionHits := 0
+	for _, kw := range []string{"docker", "venv", "virtual environment", "remote", "modal", "runpod", "plan only", "local"} {
+		if strings.Contains(lower, kw) {
+			optionHits++
+		}
+	}
+	return optionHits >= 2
+}
+
+func lastAssistantText(messages []ai.Message) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		am, ok := messages[i].(ai.AssistantMessage)
+		if !ok {
+			if ptr, ptrOK := messages[i].(*ai.AssistantMessage); ptrOK && ptr != nil {
+				am = *ptr
+			} else {
+				continue
+			}
+		}
+		var b strings.Builder
+		for _, block := range am.Content {
+			if tc, ok := block.(ai.TextContent); ok {
+				b.WriteString(tc.Text)
+				b.WriteByte('\n')
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
+	return ""
+}

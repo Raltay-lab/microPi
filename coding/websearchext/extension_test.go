@@ -246,3 +246,142 @@ func TestExtensionOptInRegistration(t *testing.T) {
 		}
 	})
 }
+
+// µPi: guards exported IsPublicWebURL against loopback, private, link-local, local-only hostnames, non-standard ports, and non-HTTP schemes.
+func TestIsPublicWebURL(t *testing.T) {
+	if IsPublicWebURL(nil) {
+		t.Fatal("expected nil URL to be rejected")
+	}
+	allowed := []string{
+		"https://example.com/paper",
+		"http://example.com:80/index.html",
+		"https://example.com:443/path?x=1",
+		"https://1.1.1.1/dns",
+		"https://[2606:4700:4700::1111]/",
+	}
+	for _, raw := range allowed {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if !IsPublicWebURL(u) {
+			t.Errorf("expected %q to be allowed", raw)
+		}
+	}
+
+	rejected := []string{
+		"http://127.0.0.1/",
+		"http://127.0.0.1:80/secret",
+		"http://[::1]/",
+		"http://localhost/",
+		"https://LOCALHOST./",
+		"https://sub.localhost/",
+		"http://printer.local/",
+		"http://service.internal/",
+		"http://router.home.arpa/",
+		"http://10.0.0.1/",
+		"http://192.168.1.1/",
+		"http://172.16.0.1/",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.64.0.1/",
+		"http://168.63.129.16/",
+		"https://[fc00::1]/",
+		"https://[::ffff:192.168.1.1]/",
+		"https://example.com:8443/",
+		"http://example.com:8080/",
+		"https://user:pass@example.com/",
+		"file:///etc/passwd",
+		"ftp://example.com/file",
+	}
+	for _, raw := range rejected {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if IsPublicWebURL(u) {
+			t.Errorf("expected %q to be rejected", raw)
+		}
+	}
+}
+
+// µPi: guards exported NewPublicHTTPClient timeout scaling, SSRF loopback refusal, and redirect-to-private refusal.
+func TestNewPublicHTTPClient(t *testing.T) {
+	// Default timeout when <= 0.
+	cDefault := NewPublicHTTPClient(0)
+	if cDefault.Timeout != 15*time.Second {
+		t.Fatalf("default timeout = %v, want 15s", cDefault.Timeout)
+	}
+	trDefault := cDefault.Transport.(*http.Transport)
+	if trDefault.TLSHandshakeTimeout != 5*time.Second || trDefault.ResponseHeaderTimeout != 15*time.Second {
+		t.Fatalf("default transport timeouts: tls=%v header=%v, want 5s/15s", trDefault.TLSHandshakeTimeout, trDefault.ResponseHeaderTimeout)
+	}
+
+	// Short timeout scales down both TLS and header timeouts.
+	cShort := NewPublicHTTPClient(2 * time.Second)
+	trShort := cShort.Transport.(*http.Transport)
+	if cShort.Timeout != 2*time.Second || trShort.TLSHandshakeTimeout != 2*time.Second || trShort.ResponseHeaderTimeout != 2*time.Second {
+		t.Fatalf("short timeouts: client=%v tls=%v header=%v, want 2s/2s/2s", cShort.Timeout, trShort.TLSHandshakeTimeout, trShort.ResponseHeaderTimeout)
+	}
+
+	// Long timeout scales ResponseHeaderTimeout to full budget while capping TLS handshake at 5s.
+	cLong := NewPublicHTTPClient(25 * time.Second)
+	trLong := cLong.Transport.(*http.Transport)
+	if cLong.Timeout != 25*time.Second || trLong.TLSHandshakeTimeout != 5*time.Second || trLong.ResponseHeaderTimeout != 25*time.Second {
+		t.Fatalf("long timeouts: client=%v tls=%v header=%v, want 25s/5s/25s", cLong.Timeout, trLong.TLSHandshakeTimeout, trLong.ResponseHeaderTimeout)
+	}
+
+	// DialContext refuses loopback/private addresses directly (no real external traffic).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "secret")
+	}))
+	defer srv.Close()
+
+	if _, err := trDefault.DialContext(context.Background(), "tcp", srv.Listener.Addr().String()); err == nil {
+		t.Fatalf("expected DialContext to refuse loopback address %s", srv.Listener.Addr().String())
+	} else if !strings.Contains(err.Error(), "no reachable public IP") {
+		t.Fatalf("unexpected DialContext error: %v", err)
+	}
+
+	// CheckRedirect refuses redirects to private/loopback/local/non-HTTP URLs and >5 hops.
+	makeReq := func(raw string) *http.Request {
+		r, err := http.NewRequestWithContext(context.Background(), http.MethodGet, raw, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", raw, err)
+		}
+		return r
+	}
+	for _, target := range []string{
+		"http://127.0.0.1/admin",
+		"http://localhost/admin",
+		"http://10.0.0.1/internal",
+		"http://169.254.169.254/latest/meta-data/",
+		"file:///etc/passwd",
+	} {
+		if err := cDefault.CheckRedirect(makeReq(target), []*http.Request{makeReq("https://example.com/")}); err == nil {
+			t.Errorf("expected CheckRedirect to refuse %q", target)
+		}
+	}
+	if err := cDefault.CheckRedirect(makeReq("https://example.com/hop5"), make([]*http.Request, 5)); err != nil {
+		t.Errorf("expected 5th redirect to public URL to succeed, got %v", err)
+	}
+	if err := cDefault.CheckRedirect(makeReq("https://example.com/hop6"), make([]*http.Request, 6)); err == nil {
+		t.Error("expected 6th redirect to be refused")
+	}
+}
+
+// µPi: guards exported ExtractHTMLText stripping of non-content tags, rune limits, and non-positive limit safety.
+func TestExtractHTMLTextExport(t *testing.T) {
+	doc := `<html><head><title>Skip</title><style>.x{}</style></head><body><script>evil()</script><article>Research   <b>summary</b></article><footer>foot</footer></body></html>`
+	if got := ExtractHTMLText(strings.NewReader(doc), 100); got != "Research summary" {
+		t.Fatalf("ExtractHTMLText = %q, want %q", got, "Research summary")
+	}
+	if got := ExtractHTMLText(strings.NewReader(doc), 8); got != "Research" {
+		t.Fatalf("ExtractHTMLText(limit=8) = %q, want %q", got, "Research")
+	}
+	if got := ExtractHTMLText(strings.NewReader(doc), 0); got != "" {
+		t.Fatalf("ExtractHTMLText(limit=0) = %q, want empty", got)
+	}
+	if got := ExtractHTMLText(strings.NewReader(doc), -5); got != "" {
+		t.Fatalf("ExtractHTMLText(limit=-5) = %q, want empty", got)
+	}
+}

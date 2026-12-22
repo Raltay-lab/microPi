@@ -349,6 +349,20 @@ func TestBtwRunner_ReadOnlyToolGuard(t *testing.T) {
 		{"project_search", `{"query":"BtwRunner"}`},
 		{"pdf_info", `{"path":"doc.pdf"}`},
 		{"pdf_to_images", `{"path":"doc.pdf"}`},
+		{"pdf_to_images", `{"path":"doc.pdf","out_dir":""}`},
+		{"pdf_to_images", `{"path":"doc.pdf","out_dir":"   "}`},
+		// µPi: read-only research tools allowed in /btw.
+		{"arxiv_search", `{"query":"flash attention"}`},
+		{"arxiv_paper", `{"id":"2405.12345"}`},
+		{"arxiv_related", `{"id":"2405.12345"}`},
+		{"science_search", `{"source":"openalex","query":"transformers"}`},
+		{"hf_dataset_info", `{"dataset":"HuggingFaceH4/ultrachat_200k"}`},
+		{"hf_repo_files", `{"repo":"openai-community/gpt2"}`},
+		{"hf_repo_read_file", `{"repo":"openai-community/gpt2","path":"README.md"}`},
+		{"web_fetch", `{"url":"https://example.org/paper"}`},
+		{"web_fetch", `{"url":"https://example.org/paper","save_path":""}`},
+		{"web_fetch", `{"url":"https://example.org/paper","save_path":"   "}`},
+		{"paper_read", `{"source":"2405.12345"}`},
 		{"bash", `{"command":"ls -la","tty":false}`},
 		{"bash", `{"command":"git status"}`},
 	}
@@ -378,6 +392,18 @@ func TestBtwRunner_ReadOnlyToolGuard(t *testing.T) {
 		{"manage_subagents", `{}`},
 		{"define_subagent", `{}`},
 		{"plan_update", `{}`},
+		// µPi: web_fetch(save_path) and pdf_to_images(out_dir) write files to disk; block non-empty targets and invalid JSON.
+		{"web_fetch", `{"url":"https://example.org/paper","save_path":"go.mod"}`},
+		{"web_fetch", `{"url":"https://example.org/paper","save_path":"/tmp/out.txt"}`},
+		{"web_fetch", `{invalid`},
+		{"web_fetch", `{"url":"https://example.org/paper","save_path":123}`},
+		{"pdf_to_images", `{"path":"doc.pdf","out_dir":"rendered"}`},
+		{"pdf_to_images", `{"path":"doc.pdf","out_dir":"/tmp/rendered"}`},
+		{"pdf_to_images", `{invalid`},
+		{"pdf_to_images", `{"path":"doc.pdf","out_dir":true}`},
+		// µPi: arxiv_fetch writes cached files to disk and paper_annotate mutates annotations.json; both must stay blocked.
+		{"arxiv_fetch", `{"id":"2405.12345","format":"pdf"}`},
+		{"paper_annotate", `{"paper":"2405.12345","note":"important"}`},
 		{"unknown_tool", `{}`},
 	}
 	for _, tc := range blocked {
@@ -387,6 +413,38 @@ func TestBtwRunner_ReadOnlyToolGuard(t *testing.T) {
 		}
 		if !strings.Contains(res.Reason, "read-only") {
 			t.Errorf("blocked tool %s(%s) reason %q should mention read-only", tc.name, tc.args, res.Reason)
+		}
+	}
+
+	// µPi: explicitly guard that arxiv_fetch and paper_annotate are never present in btwReadOnlyTools.
+	if _, ok := btwReadOnlyTools["arxiv_fetch"]; ok {
+		t.Fatal("arxiv_fetch must NOT be in btwReadOnlyTools because it writes cached files to disk")
+	}
+	if _, ok := btwReadOnlyTools["paper_annotate"]; ok {
+		t.Fatal("paper_annotate must NOT be in btwReadOnlyTools because it mutates annotations.json")
+	}
+}
+
+// µPi: guards that /btw summarizes arguments cleanly for all 9 allowlisted research tools.
+func TestBtwRunner_ResearchToolArgSummaries(t *testing.T) {
+	cases := []struct {
+		tool string
+		args string
+		want string
+	}{
+		{"arxiv_search", `{"query":"sparse attention"}`, "sparse attention"},
+		{"science_search", `{"source":"pubmed","query":"CRISPR"}`, "CRISPR"},
+		{"arxiv_paper", `{"id":"2405.12345"}`, "2405.12345"},
+		{"arxiv_related", `{"id":"hep-th/9901001"}`, "hep-th/9901001"},
+		{"hf_dataset_info", `{"dataset":"HuggingFaceH4/ultrachat_200k"}`, "HuggingFaceH4/ultrachat_200k"},
+		{"hf_repo_files", `{"repo":"openai-community/gpt2"}`, "openai-community/gpt2"},
+		{"hf_repo_read_file", `{"repo":"openai-community/gpt2","path":"README.md"}`, "openai-community/gpt2"},
+		{"web_fetch", `{"url":"https://example.org/spec"}`, "https://example.org/spec"},
+		{"paper_read", `{"source":"https://arxiv.org/abs/2405.12345"}`, "https://arxiv.org/abs/2405.12345"},
+	}
+	for _, tc := range cases {
+		if got := summarizeBtwToolArgs(tc.tool, json.RawMessage(tc.args)); got != tc.want {
+			t.Errorf("summarizeBtwToolArgs(%q, %s) = %q, want %q", tc.tool, tc.args, got, tc.want)
 		}
 	}
 }
