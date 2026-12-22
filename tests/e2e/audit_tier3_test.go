@@ -218,7 +218,7 @@ func TestAuditTier3_DeepPlusGoalSkipsIntermediateCritic(t *testing.T) {
 	srv := auditNewLLMServer(t, func(req CapturedRequest, _ int) auditTurn {
 		if auditIsSubagentRequest(req, "challenger") {
 			criticCount.Add(1)
-			return auditTextTurn("VERDICT: PASS")
+			return auditToolTurn("v_pass", "verdict", map[string]any{"decision": "pass", "summary": "No issues found."})
 		}
 		if strings.Contains(allMessagesText(req), "/goal continuation") {
 			criticCountWhenRound2Arrived.Store(criticCount.Load())

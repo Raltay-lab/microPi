@@ -18,6 +18,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/coding/radianceext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 )
 
@@ -145,6 +146,7 @@ func runAuthLoginSession(signals *commandSignals, args []string, env authRunEnv)
 		return 1
 	}
 	defer modelRuntime.Close()
+	_ = modelRuntime.RegisterNativeProvider(radianceext.NewController().ModelsProvider())
 
 	ctx := signals.ctx
 	return RunAuthLogin(ctx, args, AuthLoginOptions{

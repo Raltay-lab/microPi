@@ -3,6 +3,7 @@ package workflows
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,31 +129,47 @@ func TestTeamworkGateLedgerUnanimousThreeRoleGate(t *testing.T) {
 	}
 }
 
-// µPi: guards parseVictoryAuditVerdict against false positives (Blocker 3, M3).
-func TestParseVictoryAuditVerdict(t *testing.T) {
-	cases := []struct {
-		text string
-		want bool
-	}{
-		{"All checks pass.\nVERDICT: VICTORY CONFIRMED", true},
-		{"All checks pass.\nVERDICT: **VICTORY CONFIRMED**", true},
-		{"All checks pass.\n**VERDICT:** VICTORY CONFIRMED.", true},
-		{"Hygiene clean.\n- VERDICT: CLEAN — all checks green", true},
-		{"Hygiene clean.\nVERDICT: CLEAN", true},
-		{"Found 2 blockers.\nVERDICT: FAIL", false},
-		{"VERDICT: REJECT — tree is not CLEAN", false},
-		{"VERDICT: FAIL — VICTORY CONFIRMED denied", false},
-		{"VERDICT: NOT VICTORY CONFIRMED", false},
-		{"Cannot approve claimed VERDICT: VICTORY CONFIRMED", false},
-		{"Do not treat as VERDICT: CLEAN", false},
-		{"VERDICT: CLEANUP NEEDED", false},
-		{"VERDICT: VICTORY CONFIRMED\nVERDICT: INCOMPLETE", false},
-		{"No verdict line at all.", false},
+// µPi: guards team_victory_audit against a text verdict (Blocker 3, M3): an auditor that writes
+// "VERDICT: VICTORY CONFIRMED" in prose without calling the verdict tool is asked again for the
+// call and, still not making it, records no verdict, so /teamwork stays active.
+func TestTeamVictoryAuditRejectsTextVerdict(t *testing.T) {
+	var judgeCalls int
+	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		judgeCalls++
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "All checks pass.\nVERDICT: VICTORY CONFIRMED"}}
+	}, newFakeAskUI(), nil)
+	ctx := sessionTestCtx(sess)
+	ctrl := forSession(sess, nil)
+	ctrl.mu.Lock()
+	ctrl.activeMode = "teamwork"
+	ctrl.teamwork = &teamworkState{
+		snap:  coding.TeamworkSnapshot{Active: true, Objective: "Ship clean-room workflows"},
+		gates: &TeamworkGateLedger{},
 	}
-	for _, tc := range cases {
-		if got, _ := parseVictoryAuditVerdict(tc.text); got != tc.want {
-			t.Errorf("parseVictoryAuditVerdict(%q) = %v, want %v", tc.text, got, tc.want)
-		}
+	ctrl.writeOriginalRequestLocked("Ship clean-room workflows")
+	ctrl.mu.Unlock()
+
+	res, err := ctrl.makeTeamVictoryAuditTool().Execute(ctx, "va-text", json.RawMessage(`{"summary":"All milestones green"}`), nil)
+	if err != nil {
+		t.Fatalf("team_victory_audit failed: %v", err)
+	}
+	details, _ := res.Details.(map[string]any)
+	if confirmed, _ := details["confirmed"].(bool); confirmed {
+		t.Fatalf("expected confirmed=false for a text-only verdict, got details=%+v", details)
+	}
+	// One turn plus the requests for its verdict: the judge was asked again before the audit failed.
+	if text := toolResultText(res); judgeCalls < 2 || !strings.Contains(text, fmt.Sprintf("(asked again %d time(s))", judgeCalls-1)) {
+		t.Fatalf("judge calls = %d, result %q; want the judge asked again for its verdict before the audit failed", judgeCalls, text)
+	}
+	if v, _ := details["verdict"].(*subagents.Verdict); v != nil {
+		t.Fatalf("expected no recorded verdict, got %+v", v)
+	}
+	if !ctrl.isTeamworkActive() {
+		t.Fatal("expected /teamwork to stay active when the auditor records no verdict")
+	}
+	reportPath, _ := details["reportPath"].(string)
+	if raw, err := os.ReadFile(reportPath); err != nil || !strings.Contains(string(raw), "Verdict: none recorded") {
+		t.Fatalf("unexpected VICTORY_AUDIT.md (%v): %s", err, string(raw))
 	}
 }
 
@@ -254,8 +271,11 @@ func TestSwarmLifecycleBoardAndSynthesis(t *testing.T) {
 // B2 (second-wave dispatch after Wave 1 drain does not wedge scheduler), and B3 (active swarm replacement).
 func TestSwarmErrorRetryBackoffAndSecondWave(t *testing.T) {
 	speccov.SatisfiesLeanClaim(t, "SW-RETRY-NO-DUPLICATE:19d6c5e2450a")
-	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		return []ai.AssistantContentBlock{ai.TextContent{Text: "worker completed cleanly\nVERDICT: PASS"}}
+	sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		if promptContains(req, "Perform an independent adversarial audit of this /swarm run") {
+			return verdictTurn("v-pass", "pass", "Both waves cover the Original Objective.")
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "worker completed cleanly"}}
 	}, newFakeAskUI(), nil)
 	ctx := sessionTestCtx(sess)
 	ctrl := forSession(sess, nil)
@@ -352,10 +372,11 @@ func TestSwarmErrorRetryBackoffAndSecondWave(t *testing.T) {
 	}
 }
 
-// µPi: guards team_victory_audit OneShot auditor execution and VICTORY_AUDIT.md persistence (Blocker 6).
+// µPi: guards team_victory_audit OneShot auditor execution: a pass verdict recorded through the verdict tool
+// confirms victory and is written to VICTORY_AUDIT.md (Blocker 6).
 func TestTeamVictoryAuditOneShotAndReport(t *testing.T) {
 	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		return []ai.AssistantContentBlock{ai.TextContent{Text: "Phase A-C verified.\nVERDICT: VICTORY CONFIRMED"}}
+		return verdictTurn("v-pass", "pass", "Phase A-C verified.")
 	}, newFakeAskUI(), nil)
 	ctx := sessionTestCtx(sess)
 	ctrl := forSession(sess, nil)
@@ -380,7 +401,7 @@ func TestTeamVictoryAuditOneShotAndReport(t *testing.T) {
 	if reportPath == "" {
 		t.Fatal("expected non-empty VICTORY_AUDIT.md reportPath")
 	}
-	if raw, err := os.ReadFile(reportPath); err != nil || !strings.Contains(string(raw), "VICTORY CONFIRMED") {
+	if raw, err := os.ReadFile(reportPath); err != nil || !strings.Contains(string(raw), "Verdict: pass") {
 		t.Fatalf("unexpected VICTORY_AUDIT.md (%v): %s", err, string(raw))
 	}
 }
@@ -614,12 +635,13 @@ func TestSharedAgentBoardTeamworkAndSwarm(t *testing.T) {
 	}
 }
 
-// µPi: guards /swarm hardening — swarm_collect rejects failed units and rejects synthesis when auditor returns FAIL.
+// µPi: guards /swarm hardening — swarm_collect rejects failed units and rejects synthesis when the auditor
+// records a fail verdict.
 func TestSwarmCollectHardeningFailedUnitsAndAuditorGate(t *testing.T) {
 	speccov.SatisfiesLeanClaim(t, "SW-FAILED-UNITS-BLOCK-COLLECT:efd521f61b5d")
 	speccov.SatisfiesLeanClaim(t, "SW-AUDITOR-BEFORE-SYNTH:ba68c6724f38")
 	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		return []ai.AssistantContentBlock{ai.TextContent{Text: "Missing test coverage for edge case.\nVERDICT: FAIL"}}
+		return verdictTurn("v-fail", "fail", "Missing test coverage for edge case.")
 	}, newFakeAskUI(), nil)
 	ctx := sessionTestCtx(sess)
 	ctrl := forSession(sess, nil)
@@ -653,6 +675,9 @@ func TestSwarmCollectHardeningFailedUnitsAndAuditorGate(t *testing.T) {
 	if passed, _ := details["passed"].(bool); passed {
 		t.Fatalf("expected passed=false on auditor FAIL, got %+v", details)
 	}
+	if v, _ := details["verdict"].(*subagents.Verdict); !v.Failed() {
+		t.Fatalf("expected the auditor's fail verdict in the result, got %+v", details)
+	}
 	if !ctrl.isSwarmActive() {
 		t.Fatal("swarm must remain active when independent auditor rejects synthesis")
 	}
@@ -662,7 +687,7 @@ func TestSwarmCollectHardeningFailedUnitsAndAuditorGate(t *testing.T) {
 func TestTeamworkOpenTasksVictoryGuardAndIdleNudge(t *testing.T) {
 	speccov.SatisfiesLeanClaim(t, "TW-DEPENDENCY-SAFE-DONE:0f5f882588bb")
 	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		return []ai.AssistantContentBlock{ai.TextContent{Text: "VERDICT: VICTORY CONFIRMED"}}
+		return verdictTurn("v-pass", "pass", "All requirements verified.")
 	}, newFakeAskUI(), nil)
 	ctx := sessionTestCtx(sess)
 	ctrl := forSession(sess, nil)

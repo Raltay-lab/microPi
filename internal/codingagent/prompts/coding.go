@@ -185,6 +185,9 @@ const persistenceRule = "Work autonomously through tool calls until the user's r
 // µPi: integrityRule blocks shortcutting, eval/test gaming, and unverified completion claims.
 const integrityRule = "Honor the spirit of the objective: never weaken, skip, bypass, or game tests, evals, metrics, or acceptance criteria, and never claim completion without concrete verification evidence; if genuinely blocked, state the blocker honestly instead of taking shortcuts"
 
+// µPi: conciseReasoningRule keeps model reasoning brief and stops models from drafting full replies inside thinking.
+const conciseReasoningRule = "IMPORTANT: keep your reasoning short. NEVER draft your answer in your reasoning; write it directly in your reply."
+
 // renderRules mirrors upstream buildRules.
 func renderRules(tools []string, toolGuidelines map[string][]string, promptGuidelines []string) string {
 	var lines []string
@@ -234,6 +237,8 @@ func guidelinesFor(tools []string, toolGuidelines map[string][]string, promptGui
 	add(persistenceRule)
 	// µPi: prevent gaming tests, evals, metrics, or criteria when stuck.
 	add(integrityRule)
+	// µPi: keep reasoning short and write replies directly instead of drafting in thinking.
+	add(conciseReasoningRule)
 	add("Be concise in your responses")
 	add("Show file paths clearly when working with files")
 	return out

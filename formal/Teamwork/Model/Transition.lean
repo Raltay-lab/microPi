@@ -234,7 +234,7 @@ def mergeGuard (s : State) (subagentId : String) (ms : String) (iter : Nat) : Bo
      | some w => !w.merged) &&
     gateIterationPassed s.gateLedger ms iter
 
-/-- team_victory_audit (teamwork_gates.go L338+): early-reject while open tasks remain
+/-- team_victory_audit (teamwork_gates.go L333+): early-reject while open tasks remain
 (`open_tasks` guard) and the task-spec requirement: confirm only when all requirements are
 covered by the objective coverage set (accumulated by `RequirementCovered`).
 
@@ -375,7 +375,7 @@ def mergeWorktree (s : State) (subagentId : String) (taskId : Option String) : S
   | none => s1
   | some tid => { s1 with tasks := s1.tasks.map (fun t => if t.id == tid then { t with status := .Done } else t) }
 
-/-- Victory confirmed (teamwork_gates.go ~L464-475): stop the watchdog, clear Active and
+/-- Victory confirmed (teamwork_gates.go ~L464-485): stop the watchdog, clear Active and
 activeMode. -/
 def victoryConfirm (s : State) : State :=
   { s with victoryConfirmed := true,

@@ -10,8 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
@@ -323,40 +321,6 @@ func (c *Controller) makeTeamGateRecordTool(agentID string) extension.ToolDefini
 	}
 }
 
-func hasWordPrefix(s, prefix string) bool {
-	if !strings.HasPrefix(s, prefix) {
-		return false
-	}
-	if len(s) == len(prefix) {
-		return true
-	}
-	r, _ := utf8.DecodeRuneInString(s[len(prefix):])
-	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
-}
-
-// parseVictoryAuditVerdict inspects the independent auditor's final output for an explicit confirmation line.
-// Only lines starting with VERDICT: (ignoring leading markdown/list punctuation) are considered; the last such line
-// decides and must begin with VICTORY CONFIRMED or CLEAN on a word boundary with no negation/failure tokens.
-func parseVictoryAuditVerdict(text string) (confirmed bool, verdictLine string) {
-	for line := range strings.SplitSeq(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		cleaned := strings.TrimLeft(strings.ToUpper(trimmed), "*_`#-> \t")
-		if !strings.HasPrefix(cleaned, "VERDICT:") {
-			continue
-		}
-		verdictLine = trimmed
-		confirmed = false
-		after := strings.TrimLeft(strings.TrimSpace(cleaned[len("VERDICT:"):]), "*_` \t")
-		if strings.Contains(after, "FAIL") || strings.Contains(after, "REJECT") || strings.Contains(after, "NOT ") {
-			continue
-		}
-		if hasWordPrefix(after, "VICTORY CONFIRMED") || hasWordPrefix(after, "CLEAN") {
-			confirmed = true
-		}
-	}
-	return confirmed, verdictLine
-}
-
 const maxVictoryAuditContextBytes = 16 * 1024
 
 func capAuditPromptSnippet(b []byte) string {
@@ -465,7 +429,7 @@ Audit phases:
 - Phase A (Scope & Completeness): Compare every deliverable against ORIGINAL_REQUEST.md and the immutable Original Objective. Reject if any requested part was dropped or deferred.
 - Phase B (Integrity & Hygiene): Run git status / git diff; verify zero unintended edits, no weakened/fake tests, no untracked clutter.
 - Phase C (Independent Re-Verification): Independently run the build/test checks and confirm they pass.
-End with a clear verdict line: VERDICT: VICTORY CONFIRMED or VERDICT: FAIL.`)
+Finish by calling the verdict tool: decision "pass" only when victory is confirmed, otherwise "fail" with every blocking finding in the summary.`)
 
 			res, err := mgr.InvokeAndWait(ctx, subagents.InvokeSpec{
 				TypeName:      "auditor",
@@ -474,22 +438,27 @@ End with a clear verdict line: VERDICT: VICTORY CONFIRMED or VERDICT: FAIL.`)
 				ThinkingLevel: "high",
 				OneShot:       true,
 				SilentParent:  true,
+				Verdict:       true,
 			})
 			if err != nil {
 				return extension.AgentToolResult{}, fmt.Errorf("victory auditor failed: %w", err)
 			}
 
-			confirmed, verdictLine := parseVictoryAuditVerdict(res.Output)
+			confirmed := res.Verdict.Passed()
+			verdictText := "none recorded"
+			if res.Verdict != nil {
+				verdictText = res.Verdict.Decision
+			}
 			auditPath := filepath.Join(runDir, "VICTORY_AUDIT.md")
 			report := fmt.Sprintf("# Victory Audit\n\nAuditor ID: %s\nConfirmed: %v\nVerdict: %s\n\n%s\n",
-				res.ID, confirmed, verdictLine, strings.TrimSpace(res.Output))
+				res.ID, confirmed, verdictText, res.VerdictExplanation())
 			_ = writeAtomicFile(auditPath, []byte(report))
 
 			details := map[string]any{
-				"auditorId":   res.ID,
-				"confirmed":   confirmed,
-				"verdictLine": verdictLine,
-				"reportPath":  auditPath,
+				"auditorId":  res.ID,
+				"confirmed":  confirmed,
+				"verdict":    res.Verdict,
+				"reportPath": auditPath,
 			}
 			status := "FAIL — do NOT claim completion; send blocking findings back to the Orchestrator."
 			if confirmed {
@@ -515,7 +484,7 @@ End with a clear verdict line: VERDICT: VICTORY CONFIRMED or VERDICT: FAIL.`)
 				c.notify()
 				status = "VICTORY CONFIRMED — /teamwork concluded cleanly; you may now deliver the final summary to the user."
 			}
-			return textResult(fmt.Sprintf("Victory Audit (%s): %s\nReport: %s\n\n%s", res.ID, status, auditPath, strings.TrimSpace(res.Output)), details), nil
+			return textResult(fmt.Sprintf("Victory Audit (%s): %s\nReport: %s\n\n%s", res.ID, status, auditPath, res.VerdictExplanation()), details), nil
 		},
 	}
 }

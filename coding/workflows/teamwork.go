@@ -20,7 +20,7 @@ You are the lightweight Sentinel (User-Liaison) in a 4-phase gated /teamwork top
 - Tier 2 (Orchestrator subagent): Runs Phase 0 Survey (parallel read-only research explorers -> PROJECT.md with exclusive file ownership per wave), Phase 1 implementation waves, Phase 2 adversarial verification gates (reviewer + challenger + auditor recorded via team_gate_record; unanimous PASS required before team_merge_worktree), and Phase 3 handoff to Sentinel.
 - Tier 3 (Workers): research, architect, implementer (isolated git worktrees), challenger, verifier, auditor.
 
-CRITICAL: Do NOT declare completion to the user until you have run team_victory_audit and received VERDICT: VICTORY CONFIRMED. Do NOT poll the Orchestrator in a loop — reports arrive automatically over the Hub mailbox.`
+CRITICAL: Do NOT declare completion to the user until you have run team_victory_audit and its result reports VICTORY CONFIRMED. Do NOT poll the Orchestrator in a loop — reports arrive automatically over the Hub mailbox.`
 
 const maxTeamworkRestarts = 3
 
@@ -226,7 +226,7 @@ func buildOrchestratorPrompt(objective, boardPath, runDir, planPath string, task
 	b.WriteString(`4-Phase Protocol:
 - Phase 0 (Survey & Plan): If no approved plan exists, spawn parallel read-only research explorers to inspect the codebase, then decompose work into small vertical slices with exclusive file ownership per wave using team_task_create.
 - Phase 1 (Implementation Waves): Spawn parallel implementer workers (workspace: "worktree" for isolated edits; use a fresh worker on retry iterations). Encourage workers to share findings, contracts, and warnings via board_post / board_read.
-- Phase 2 (Adversarial Verification Gate): For each milestone, run independent verifier (role="reviewer"), challenger (role="challenger"), and auditor (role="auditor") subagents and record every verdict via team_gate_record. Only integrate via team_merge_worktree after unanimous 3-role gate PASS.
+- Phase 2 (Adversarial Verification Gate): For each milestone, run independent verifier (role="reviewer"), challenger (role="challenger"), and auditor (role="auditor") subagents with verdict: true and wait: true, and record each returned verdict.decision via team_gate_record: pass -> APPROVE (CLEAN for the auditor), fail or no verdict -> REJECT (FAIL for the auditor). Only integrate via team_merge_worktree after unanimous 3-role gate PASS.
 - Phase 3 (Handoff to Sentinel): Ensure every task on the board is marked "done", then report concise milestone updates and the final verified completion claim back to the Sentinel via send_message(recipient: "root", ...) so the Sentinel can run the independent Victory Audit.`)
 	return b.String()
 }
@@ -1053,18 +1053,19 @@ func (c *Controller) makeTeamMergeWorktreeTool() extension.ToolDefinition {
 				vres, vErr := mgr.InvokeAndWait(ctx, subagents.InvokeSpec{
 					TypeName:     "verifier",
 					Role:         "Merge Verifier",
-					Prompt:       fmt.Sprintf("Verify changes in worktree %s (branch %s) before squash-merge into %s. Run relevant read-only checks/tests and end with `VERDICT: PASS` or `VERDICT: FAIL`.", wtPath, branch, c.sess.CWD()),
+					Prompt:       fmt.Sprintf("Verify changes in worktree %s (branch %s) before squash-merge into %s. Run relevant read-only checks/tests, then call the verdict tool with your decision and evidence.", wtPath, branch, c.sess.CWD()),
 					CWD:          wtPath,
 					SilentParent: true,
 					OneShot:      true,
+					Verdict:      true,
 				})
 				if vErr != nil {
 					c.updateTaskStatus(input.TaskID, "review", "Verifier failed to run: "+truncateText(vErr.Error(), 180))
 					return textResult("Merge blocked: verifier failed to execute: "+vErr.Error(), map[string]any{"verified": false, "verifierError": vErr.Error()}), nil
 				}
-				if !verdictPassed(vres.Output) {
-					c.updateTaskStatus(input.TaskID, "review", "Verifier rejected merge: "+truncateText(vres.Output, 180))
-					return textResult("Merge blocked by verifier:\n"+vres.Output, map[string]any{"verified": false}), nil
+				if !vres.Verdict.Passed() {
+					c.updateTaskStatus(input.TaskID, "review", "Verifier rejected merge: "+truncateText(vres.VerdictExplanation(), 180))
+					return textResult("Merge blocked by verifier:\n"+vres.VerdictExplanation(), map[string]any{"verified": false, "verdict": vres.Verdict}), nil
 				}
 			}
 

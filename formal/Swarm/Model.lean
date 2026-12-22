@@ -35,7 +35,7 @@ verified swarm.go line anchors):
           L854-864 finalize gates (L856 0 units; L859 pending/running; L861-863
                 µPi hardening: unresolved failed units block finalization)
           L896-931 independent adversarial auditor (L896 AuditorEnabled;
-                L915 InvokeAndWait; L926-929 !verdictPassed -> REJECTED)
+                L915 InvokeAndWait; L926-929 !ares.Verdict.Passed() -> REJECTED)
           L932-951 finalize (L944 board.Active = false; L948 activeMode = "")
     L1030-1100 retrySwarmUnits (L1040 failed-only match; L1045-1052 needDeactivate
           -> deactivateOtherModes("swarm"); L1064-1077 IN-PLACE requeue of the SAME
@@ -43,7 +43,7 @@ verified swarm.go line anchors):
           reactivate board + activeMode)
 - coding/workflows/state.go L337-356 deactivateOtherModes (mode exclusivity:
   switching modes tears down the previous one)
-- coding/workflows/goal.go L687-693 verdictPassed ("VERDICT: PASS"/"VERDICT: FAIL")
+- coding/subagents/verdict.go verdict tool: a judge launched with InvokeSpec.Verdict records "pass"/"fail" by calling it (InvokeResult.Verdict); prose is never read as a verdict
 - coding/workflows/config.go L22 DefaultSwarmMaxConcurrent = 6, L24
   DefaultSwarmMaxRetries = 1, L78-84 AuditorEnabled (default true)
 
@@ -161,8 +161,8 @@ inductive UnitOutcome where
   deriving DecidableEq, Repr
 
 /-- Independent-auditor verdict for a synthesis attempt. Go ground truth:
-verdictPassed (goal.go L687-693) — output contains "VERDICT: PASS" (and not
-"VERDICT: FAIL"). The auditor runs inside swarmCollectTool (swarm.go L896-931,
+the verdict tool call (coding/subagents/verdict.go): decision "pass" or "fail" recorded by
+the call, none when the turn ends without it. The auditor runs inside swarmCollectTool (swarm.go L896-931,
 AuditorEnabled default true, config.go L78-84); the model splits it into the
 predecessor event `RecordAuditorVerdict` so the ordering "audit before
 finalization" is an explicit guard — the swarm.go L895 anchor —
@@ -321,7 +321,7 @@ inductive Event where
   | RecordAuditorVerdict (verdict : AuditorVerdict)
   /-- `swarm_collect(synthesis: ...)` finalize path — the gates +
   swarm.go L854-864 + L896-931 auditor + L932-951 finalize). Requires the auditor verdict
-  Pass to have been recorded (L895 anchor; verdictPassed goal.go L687).
+  Pass to have been recorded (L895 anchor; verdict tool, coding/subagents/verdict.go).
   Effect: synthesized := true, board/activeMode cleared (swarm.go L944/L948). -/
   | SynthesizeSwarm
   /-- `/swarm stop` (swarm.go L986-987 -> stopSwarm L283-315): deactivate

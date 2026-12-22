@@ -25,7 +25,7 @@ func TestUpstreamSystemPromptSecondHalfExactSections(t *testing.T) {
 		" and the docs in " + docsRoot + ", following their links; docs/... paths are under that folder, not the working folder.\n</docs>"
 	const toolsTail = "\n\nAdditional tools may be available.\n</tools>"
 	// µPi: microPi's ordered-calls, automatic-messages, and persistence rules come before the closing rules.
-	const rulesTail = "\n- " + orderedCallsRule + "\n- " + automaticMessagesRule + "\n- " + persistenceRule + "\n- " + integrityRule + "\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>"
+	const rulesTail = "\n- " + orderedCallsRule + "\n- " + automaticMessagesRule + "\n- " + persistenceRule + "\n- " + integrityRule + "\n- " + conciseReasoningRule + "\n- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>"
 	const skills = `<skills>
 The following skills provide specialized instructions for specific tasks.
 Use bash to load a skill's file when the task matches its description.

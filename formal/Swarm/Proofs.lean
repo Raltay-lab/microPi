@@ -17,7 +17,7 @@ Theorem map (each is a `Swarm.step` consequence, not a hand-waving assertion):
                                id, old unit terminal (swarm.go L1064-1077,
                                L710-733 duplicate rejection).
 - `SwarmAuditorBeforeSynthesis` — finalize requires auditor verdict Pass
-                               (swarm.go L895/L896-931; goal.go L687 verdictPassed).
+                               (swarm.go L895/L896-931; verdict tool, coding/subagents/verdict.go).
 - `SwarmModeExclusivity`     — no swarm transition can activate teamwork; pairs
                                with T2's `startTeamworkGuard = !teamworkActive`
                                (Teamwork/Model/Transition.lean L308) and Go's
@@ -507,7 +507,7 @@ theorem SwarmRetryNoDuplicate (s s' : State) (uid : String)
 
 /-- **SwarmAuditorBeforeSynthesis.** The finalize path requires the auditor
 verdict Pass to have been recorded (swarm.go L895 gate; the auditor runs at
-L896-931; goal.go L687 `verdictPassed`). Extracted from synthesizeGuard. -/
+L896-931; verdict recorded via the verdict tool, coding/subagents/verdict.go). Extracted from synthesizeGuard. -/
 theorem SwarmAuditorBeforeSynthesis (s s' : State) (h : Swarm.step s .SynthesizeSwarm s') :
     s.auditorPassed = some AuditorVerdict.Pass := by
   simp only [Swarm.step, Swarm.stepCase] at h

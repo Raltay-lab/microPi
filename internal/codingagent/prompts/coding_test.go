@@ -30,7 +30,7 @@ func TestRulesDeduplicateTrimAndKeepToolOrder(t *testing.T) {
 		"absent": {"Never listed"},
 	}, []string{"Global rule", "Edit rule"})
 	// µPi: microPi's ordered-calls, automatic-messages, and persistence rules follow the guidelines.
-	want := []string{"Edit rule", "Shared", "Use mcp tool X for Y", "Read rule", "Global rule", orderedCallsRule, automaticMessagesRule, persistenceRule, integrityRule, "Be concise in your responses", "Show file paths clearly when working with files"}
+	want := []string{"Edit rule", "Shared", "Use mcp tool X for Y", "Read rule", "Global rule", orderedCallsRule, automaticMessagesRule, persistenceRule, integrityRule, conciseReasoningRule, "Be concise in your responses", "Show file paths clearly when working with files"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("rules\n got: %q\nwant: %q", got, want)
 	}

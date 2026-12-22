@@ -237,7 +237,7 @@ Responsibilities:
 - Do NOT edit source code; verify the current workspace state objectively.
 - Run the requested build, lint, vet, and test commands (including -race for concurrent Go code).
 - Check every acceptance criterion explicitly against real command output and git diff.
-- End your report with a clear verdict line: VERDICT: PASS or VERDICT: FAIL, followed by concrete evidence for each criterion.`),
+- Report concrete evidence for each criterion, and state every unmet criterion as a finding.`),
 		},
 		// µPi: clean-room forensic & Victory Auditor role for gated /teamwork verification waves.
 		"auditor": {
@@ -251,7 +251,7 @@ Responsibilities:
 - Do NOT edit source code or mutate git state.
 - Audit git status and git diff against the original request: flag unrelated edits, scope creep, weakened/skipped tests, lint bypasses, or untracked clutter.
 - Independently re-verify key build, vet/lint, and test claims against real execution.
-- End your report with a clear verdict line: VERDICT: CLEAN (for milestone audits) or VERDICT: VICTORY CONFIRMED (for final victory audits), or VERDICT: FAIL with concrete blocking findings.`),
+- Report what you checked, every blocking finding with its exact location, and anything you could not verify.`),
 		},
 		"self": {
 			Name:            "self",

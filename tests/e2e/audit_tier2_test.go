@@ -1029,7 +1029,7 @@ func TestAuditTier2_SubagentsErrorPropagationEmptyTierOneShotKillTreeAndDirtyMer
 		srv := auditNewLLMServer(t, func(req CapturedRequest, _ int) auditTurn {
 			if auditIsSubagentRequest(req, "challenger") {
 				criticRan.Store(true)
-				return auditTextTurn("VERDICT: PASS")
+				return auditToolTurn("v_pass", "verdict", map[string]any{"decision": "pass", "summary": "No issues found."})
 			}
 			return rootQ.Next()
 		})
@@ -1271,7 +1271,7 @@ func TestAuditTier2_SubagentsErrorPropagationEmptyTierOneShotKillTreeAndDirtyMer
 			// 3-role gate. These merges omit skip_verify so the standard merge verifier
 			// runs; this test guards dirty-root refusal and conflict cleanup, not the gate.
 			if auditIsSubagentRequest(req, "verifier") {
-				return auditTextTurn("VERDICT: PASS")
+				return auditToolTurn("v_pass", "verdict", map[string]any{"decision": "pass", "summary": "Verified."})
 			}
 			if auditIsSubagentRequest(req, "orchestrator") {
 				step := orchStep.Add(1)
@@ -2092,7 +2092,7 @@ func TestAuditTier2_TeamworkAutoMergeFalseWatchdogActiveWorkerAndPlanAbortSkip(t
 			// µPi (218301b0d): merges omit skip_verify (no recorded 3-role gate) so the
 			// merge verifier runs; this test guards conflict escalation to the implementer.
 			if auditIsSubagentRequest(req, "verifier") {
-				return auditTextTurn("VERDICT: PASS")
+				return auditToolTurn("v_pass", "verdict", map[string]any{"decision": "pass", "summary": "Verified."})
 			}
 			if auditIsSubagentRequest(req, "orchestrator") {
 				switch orchStep.Add(1) {

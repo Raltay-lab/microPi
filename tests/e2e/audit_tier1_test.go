@@ -1009,28 +1009,31 @@ func TestAuditTier1_PlanApprovalGateOnAgentSettled(t *testing.T) {
 	assertContains(t, env.ReadFile("out.txt"), "PLAN_APPROVED_AND_EXECUTED", "approved plan executed write tool")
 }
 
-// TestAuditTier1_DeepLineBasedVerdictAndGrillMeExitTransition guards F28:
-// (1) /deep includes the user's prompt in the challenger critic prompt, parses
-// line-based VERDICT: PASS without spurious refinement, parses line-based
-// VERDICT: FAIL even when prose mentions "VERDICT: PASS" inline, and restores
-// thinking level after single-shot /deep finishes;
+// TestAuditTier1_DeepVerdictToolAndGrillMeExitTransition guards F28:
+// (1) /deep includes the user's prompt in the challenger critic prompt and
+// gives the critic the verdict tool; a pass verdict recorded with it causes
+// no refinement, a fail verdict triggers the refinement turn, and single-shot
+// /deep restores the thinking level after it finishes;
 // (2) /grill-me exits cleanly when the user picks "Execute now" on the final
 // ask_question dialog.
-func TestAuditTier1_DeepLineBasedVerdictAndGrillMeExitTransition(t *testing.T) {
-	t.Run("DeepLineBasedPassAndThinkingRestore", func(t *testing.T) {
+func TestAuditTier1_DeepVerdictToolAndGrillMeExitTransition(t *testing.T) {
+	t.Run("DeepPassVerdictAndThinkingRestore", func(t *testing.T) {
 		env := auditNewEnv(t)
 		const userPrompt = "AUDIT_DEEP_USER_PROMPT_9001"
 
 		var criticReqCount atomic.Int32
 		var rootReqCount atomic.Int32
 		var criticPromptText atomic.Value
+		var criticHasVerdictTool atomic.Bool
+		var criticTools atomic.Value
 
 		srv := auditNewLLMServer(t, func(req CapturedRequest, _ int) auditTurn {
 			if auditIsSubagentRequest(req, "challenger") {
 				criticReqCount.Add(1)
 				criticPromptText.Store(allMessagesText(req))
-				// Line 1 mentions "critical" and "major", line 2 carries VERDICT: PASS.
-				return auditTextTurn("No critical or major issues found.\nVERDICT: PASS")
+				criticHasVerdictTool.Store(hasToolName(req, "verdict"))
+				criticTools.Store(req.ToolNames)
+				return auditToolTurn("v_pass", "verdict", map[string]any{"decision": "pass", "summary": "No critical or major issues found."})
 			}
 			rootReqCount.Add(1)
 			return auditTextTurn("Deep draft answer addressing the question.")
@@ -1051,9 +1054,14 @@ func TestAuditTier1_DeepLineBasedVerdictAndGrillMeExitTransition(t *testing.T) {
 		}
 		gotCriticPrompt, _ := criticPromptText.Load().(string)
 		assertContains(t, gotCriticPrompt, userPrompt, "critic prompt must include user prompt")
+		assertContains(t, gotCriticPrompt, "verdict tool", "critic prompt must tell the critic to record its verdict with the verdict tool")
+		if !criticHasVerdictTool.Load() {
+			tools, _ := criticTools.Load().([]string)
+			t.Fatalf("expected the critic request to declare the verdict tool, got tools=%v", tools)
+		}
 
 		if rootReqCount.Load() != 1 {
-			t.Fatalf("expected 1 root turn (no spurious refinement on line-based VERDICT: PASS), got %d", rootReqCount.Load())
+			t.Fatalf("expected 1 root turn (no spurious refinement on a pass verdict), got %d", rootReqCount.Load())
 		}
 
 		// Single-shot /deep must restore previous thinking level ("low") after settling.
@@ -1070,15 +1078,14 @@ func TestAuditTier1_DeepLineBasedVerdictAndGrillMeExitTransition(t *testing.T) {
 		}
 	})
 
-	t.Run("DeepLineBasedFailWithInlinePassMentionTriggersRefinement", func(t *testing.T) {
+	t.Run("DeepFailVerdictTriggersRefinement", func(t *testing.T) {
 		env := auditNewEnv(t)
 		var criticCount atomic.Int32
 		var rootReqCount atomic.Int32
 		srv := auditNewLLMServer(t, func(req CapturedRequest, _ int) auditTurn {
 			if auditIsSubagentRequest(req, "challenger") {
 				criticCount.Add(1)
-				// Prose mentions "VERDICT: PASS" inline, but the verdict line is VERDICT: FAIL.
-				return auditTextTurn("This draft does not qualify for VERDICT: PASS.\nVERDICT: FAIL\n- Fix off-by-one boundary error.")
+				return auditToolTurn("v_fail", "verdict", map[string]any{"decision": "fail", "summary": "- Fix off-by-one boundary error."})
 			}
 			n := rootReqCount.Add(1)
 			if n == 1 {
@@ -1100,7 +1107,7 @@ func TestAuditTier1_DeepLineBasedVerdictAndGrillMeExitTransition(t *testing.T) {
 			t.Fatalf("expected exactly 1 challenger critic invocation, got %d", got)
 		}
 		if rootReqCount.Load() < 2 {
-			t.Fatalf("expected line-based VERDICT: FAIL to trigger refinement turn even when prose mentions VERDICT: PASS inline; got %d root turns", rootReqCount.Load())
+			t.Fatalf("expected a fail verdict to trigger the refinement turn; got %d root turns", rootReqCount.Load())
 		}
 	})
 

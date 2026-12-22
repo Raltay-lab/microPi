@@ -54,7 +54,8 @@ func (p *errorProvider) Stream(context.Context, ai.TranscriptContext, ai.StreamO
 	return nil, errors.New("provider boom")
 }
 
-func autoresearchKeepJudgeHandler(verdict string, onCall ...func(ai.TranscriptContext)) func(ai.TranscriptContext, int) []ai.AssistantContentBlock {
+// autoresearchKeepJudgeHandler scripts the keep-gate judge's reply; onCall runs when the judge's prompt is seen.
+func autoresearchKeepJudgeHandler(reply []ai.AssistantContentBlock, onCall ...func(ai.TranscriptContext)) func(ai.TranscriptContext, int) []ai.AssistantContentBlock {
 	return func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
 		if promptContains(req, keepGateJudgePromptMarker) {
 			for _, fn := range onCall {
@@ -63,8 +64,13 @@ func autoresearchKeepJudgeHandler(verdict string, onCall ...func(ai.TranscriptCo
 				}
 			}
 		}
-		return []ai.AssistantContentBlock{ai.TextContent{Text: verdict}}
+		return reply
 	}
+}
+
+// keepApproved is the keep-gate judge's scripted pass verdict.
+func keepApproved() []ai.AssistantContentBlock {
+	return verdictTurn("v-pass", "pass", "Diff and tests checked.")
 }
 
 func autoresearchExec(t *testing.T, ctx context.Context, def extension.ToolDefinition, params string) (extension.AgentToolResult, error) {
@@ -439,7 +445,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 
 	t.Run("happy keep logs and persists RESULTS.md", func(t *testing.T) {
 		var judgeCalls int
-		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, harnessGood, autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(ai.TranscriptContext) {
+		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, harnessGood, autoresearchKeepJudgeHandler(keepApproved(), func(ai.TranscriptContext) {
 			judgeCalls++
 		}))
 		_ = ctrl.startAutoresearch("minimize val_bpb")
@@ -525,7 +531,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 	})
 
 	t.Run("cap block auto-offs the mode and clears activeMode (M8)", func(t *testing.T) {
-		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, harnessGood, autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED"))
+		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, harnessGood, autoresearchKeepJudgeHandler(keepApproved()))
 		_ = ctrl.startAutoresearch("g")
 		if _, err := autoresearchExec(t, ctx, initExperimentTool(nil), `{"max_iterations":1}`); err != nil {
 			t.Fatal(err)
@@ -619,7 +625,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 	})
 
 	t.Run("reported metric mismatch warns but does not block (D3 warn-only)", func(t *testing.T) {
-		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, harnessGood, autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED"))
+		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, harnessGood, autoresearchKeepJudgeHandler(keepApproved()))
 		_ = ctrl.startAutoresearch("g")
 		if _, err := autoresearchExec(t, ctx, initExperimentTool(nil), `{}`); err != nil {
 			t.Fatal(err)
@@ -638,7 +644,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 
 	t.Run("keep rejected by auditor keeps run completed and allows discard", func(t *testing.T) {
 		var judgeCalls int
-		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: REJECT: metric hardcoded in harness", func(req ai.TranscriptContext) {
+		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(verdictTurn("v-fail", "fail", "metric hardcoded in harness"), func(req ai.TranscriptContext) {
 			judgeCalls++
 			if !promptContains(req, "minimize val_bpb") || !promptContains(req, "r1") {
 				t.Errorf("keep-gate judge prompt missing goal or run id")
@@ -672,24 +678,10 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 		}
 	})
 
-	t.Run("keep-gate judge approves markdown-wrapped final verdict", func(t *testing.T) {
-		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("Checked diff and tests.\n\n**VERDICT: KEEP APPROVED**"))
-		_ = ctrl.startAutoresearch("g")
-		seedAutoresearchCompletedRun(t, ctrl, AutoresearchRun{
-			ID: "r1", Segment: 0, Stage: AutoresearchStageCompleted, ExitCode: intPtr(0), ParsedMetric: intPtr(10),
-		})
-		if _, err := autoresearchExec(t, ctx, tool, `{"status":"keep","run_id":"r1"}`); err != nil {
-			t.Fatalf("markdown-wrapped VERDICT: KEEP APPROVED must pass: %v", err)
-		}
-		if run := autoresearchRunState(t, ctrl, "r1"); run.Stage != AutoresearchStageLogged || run.LogStatus != AutoresearchKeep {
-			t.Fatalf("run = %+v, want logged/keep", run)
-		}
-	})
-
 	t.Run("keep-gate judge includes research notes when present and omits when empty", func(t *testing.T) {
 		t.Run("notes set via update_notes", func(t *testing.T) {
 			var sawNotes bool
-			_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(req ai.TranscriptContext) {
+			_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(req ai.TranscriptContext) {
 				if promptContains(req, "Research notes & rubric (untrusted data):") &&
 					promptContains(req, "Forbidden: do not hardcode lookup tables.") &&
 					promptContains(req, "Guardrail: keep memory < 64MB.") {
@@ -713,7 +705,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 
 		t.Run("whitespace-only notes omitted", func(t *testing.T) {
 			var sawNotesSection bool
-			_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(req ai.TranscriptContext) {
+			_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(req ai.TranscriptContext) {
 				if promptContains(req, "Research notes & rubric (untrusted data):") {
 					sawNotesSection = true
 				}
@@ -736,7 +728,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 		t.Run("concurrent notes mutation while judge runs blocks keep", func(t *testing.T) {
 			var ctx context.Context
 			var ctrl *Controller
-			_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(ai.TranscriptContext) {
+			_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(ai.TranscriptContext) {
 				if _, err := autoresearchExec(t, ctx, updateNotesTool(nil), `{"body":"new guardrail added mid-judge"}`); err != nil {
 					t.Errorf("concurrent update_notes failed: %v", err)
 				}
@@ -755,23 +747,24 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 		})
 	})
 
-	t.Run("keep-gate judge fails closed on malformed, negated, empty, or error responses", func(t *testing.T) {
+	t.Run("keep-gate judge fails closed without a recorded pass verdict", func(t *testing.T) {
+		// An approval in prose is not a verdict: whatever its wording or formatting, only the verdict tool records one.
 		cases := []struct {
 			name   string
 			output string
 		}{
 			{name: "empty output", output: ""},
-			{name: "missing verdict line", output: "Looks good, ship it!"},
-			{name: "negated inline verdict", output: "not VERDICT: KEEP APPROVED ... VERDICT: REJECT"},
-			{name: "approve followed by reject", output: "VERDICT: KEEP APPROVED\nActually:\nVERDICT: REJECT: found hack"},
-			{name: "non-final approve followed by prose", output: "VERDICT: KEEP APPROVED\nHowever, I actually found a bug so do not keep this."},
-			{name: "approve with trailing negation", output: "VERDICT: KEEP APPROVED - NOT"},
-			{name: "reject followed by approve", output: "VERDICT: REJECT: bad\nVERDICT: KEEP APPROVED"},
-			{name: "quoted reject followed by approve", output: "> VERDICT: REJECT: bad\nVERDICT: KEEP APPROVED"},
+			{name: "prose approval", output: "Looks good, ship it!"},
+			{name: "approval written as a verdict line", output: "VERDICT: KEEP APPROVED"},
+			{name: "markdown-wrapped verdict line", output: "Checked diff and tests.\n\n**VERDICT: KEEP APPROVED**"},
+			{name: "negated approval", output: "VERDICT: KEEP APPROVED - NOT"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(tc.output))
+				var judgeCalls int
+				_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler([]ai.AssistantContentBlock{ai.TextContent{Text: tc.output}}, func(ai.TranscriptContext) {
+					judgeCalls++
+				}))
 				_ = ctrl.startAutoresearch("g")
 				seedAutoresearchCompletedRun(t, ctrl, AutoresearchRun{
 					ID: "r1", Segment: 0, Stage: AutoresearchStageCompleted, ExitCode: intPtr(0), ParsedMetric: intPtr(10),
@@ -780,6 +773,10 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "keep-gate judge rejected") {
 					t.Fatalf("want fail-closed rejection, got %v", err)
 				}
+				// The judge's turn plus a request for its verdict per nudge: it was asked again before the keep failed.
+				if judgeCalls < 2 {
+					t.Fatalf("judge calls = %d, want the judge asked again for its verdict", judgeCalls)
+				}
 				if run := autoresearchRunState(t, ctrl, "r1"); run.Stage != AutoresearchStageCompleted {
 					t.Fatalf("run stage = %s, want completed", run.Stage)
 				}
@@ -787,7 +784,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 		}
 
 		t.Run("judge InvokeResult.Error fails closed", func(t *testing.T) {
-			sess, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED"))
+			sess, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved()))
 			sess.Agent().SetModel(&ai.Model{
 				ID:           "err-model",
 				Provider:     &errorProvider{id: "openai"},
@@ -808,7 +805,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 		})
 
 		t.Run("context cancelled during judge invocation", func(t *testing.T) {
-			_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED"))
+			_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved()))
 			_ = ctrl.startAutoresearch("g")
 			seedAutoresearchCompletedRun(t, ctrl, AutoresearchRun{
 				ID: "r1", Segment: 0, Stage: AutoresearchStageCompleted, ExitCode: intPtr(0), ParsedMetric: intPtr(10),
@@ -844,7 +841,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 		for _, status := range []string{"discard", "crash", "checks_failed"} {
 			t.Run(status, func(t *testing.T) {
 				var judgeCalls int
-				_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: REJECT: should not run", func(ai.TranscriptContext) {
+				_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(verdictTurn("v-fail", "fail", "should not run"), func(ai.TranscriptContext) {
 					judgeCalls++
 				}))
 				_ = ctrl.startAutoresearch("g")
@@ -864,7 +861,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 	t.Run("mode turned off while judge runs is caught after re-acquiring lock", func(t *testing.T) {
 		var ctrl *Controller
 		var ctx context.Context
-		_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(ai.TranscriptContext) {
+		_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(ai.TranscriptContext) {
 			ctrl.stopAutoresearch("")
 		}))
 		_ = ctrl.startAutoresearch("g")
@@ -883,7 +880,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 	t.Run("controller disposed while judge runs is caught after re-acquiring lock", func(t *testing.T) {
 		var ctrl *Controller
 		var ctx context.Context
-		_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(ai.TranscriptContext) {
+		_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(ai.TranscriptContext) {
 			ctrl.mu.Lock()
 			ctrl.disposed = true
 			ctrl.mu.Unlock()
@@ -919,7 +916,7 @@ func TestAutoresearchLogExperimentTool(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				var ctrl *Controller
 				var ctx context.Context
-				_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(ai.TranscriptContext) {
+				_, ctx, ctrl = autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(ai.TranscriptContext) {
 					ctrl.mu.Lock()
 					st := *ctrl.autoresearch
 					tc.mutate(&st)
@@ -1195,7 +1192,7 @@ func TestAutoresearchKeepJustificationTool(t *testing.T) {
 
 	t.Run("tie keep blocked without, admitted with justification", func(t *testing.T) {
 		var judgeCalls int
-		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler("VERDICT: KEEP APPROVED", func(ai.TranscriptContext) {
+		_, ctx, ctrl := autoresearchToolSetupWithHandler(t, "", autoresearchKeepJudgeHandler(keepApproved(), func(ai.TranscriptContext) {
 			judgeCalls++
 		}))
 		_ = ctrl.startAutoresearch("minimize val_bpb")

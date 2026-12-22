@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/coding/radianceext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/sortx"
@@ -126,6 +127,15 @@ func runLoginOptions(ctx context.Context, opts *loginCLIOptions) int {
 
 	switch opts.command {
 	case authLogin:
+		if strings.EqualFold(strings.TrimSpace(opts.provider), radianceext.ProviderID) {
+			return runAuthLoginCommand([]string{radianceext.ProviderID}, authRunEnv{
+				ctx:      ctx,
+				stdout:   os.Stdout,
+				stderr:   os.Stderr,
+				agentDir: agentDir,
+				color:    chalkStdoutColor(),
+			})
+		}
 		provider, err := resolveLoginProvider(ctx, opts.provider, &contributions)
 		if err != nil {
 			loginError(ctx, "Error:", err)

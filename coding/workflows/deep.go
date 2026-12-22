@@ -172,8 +172,7 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 				userReq := lastUserPrompt(c.sess)
 				var cp strings.Builder
 				cp.WriteString("Challenge this draft response rigorously against the real codebase. Focus ONLY on real bugs, wrong assumptions, missed edge cases, or unverified claims.\n")
-				cp.WriteString("If no Critical or Major issues exist, reply with `VERDICT: PASS` on its own line.\n")
-				cp.WriteString("If Critical or Major issues exist, reply with `VERDICT: FAIL` on its own line followed by concrete bullet points.\n\n")
+				cp.WriteString("Call the verdict tool with decision \"fail\" when a Critical or Major issue exists, listing each concrete issue in the summary; otherwise record \"pass\".\n\n")
 				if userReq != "" {
 					fmt.Fprintf(&cp, "User prompt:\n%s\n\n", truncateText(userReq, 2000))
 				}
@@ -185,8 +184,9 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 					Prompt:       cp.String(),
 					SilentParent: true,
 					OneShot:      true,
+					Verdict:      true,
 				})
-				if err == nil && criticFoundMajorIssues(res.Output) {
+				if err == nil && res.Verdict.Failed() {
 					c.mu.Lock()
 					c.deepPhase = "refining"
 					c.mu.Unlock()
@@ -197,7 +197,7 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 					drafts = append(drafts, extension.SessionBoundaryDraft{
 						Type:       extension.SessionBoundaryDraftCustomMessage,
 						CustomType: "micropi-deep-critic",
-						Content:    "[Deep Reasoning Challenger Review — Address these findings before finalizing]\n" + strings.TrimSpace(res.Output),
+						Content:    "[Deep Reasoning Challenger Review — Address these findings before finalizing]\n" + res.Verdict.Summary,
 						Display:    false,
 					})
 					return extension.AgentBeforeSettleEventResult{
@@ -219,28 +219,6 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 		c.notify()
 	}
 	return extension.AgentBeforeSettleEventResult{}, false
-}
-
-func criticFoundMajorIssues(out string) bool {
-	trimmed := strings.TrimSpace(out)
-	if trimmed == "" {
-		return false
-	}
-	// Prefer explicit line-anchored VERDICT headers over incidental prose keywords.
-	for _, rawLine := range strings.Split(trimmed, "\n") {
-		line := strings.ToUpper(strings.TrimSpace(strings.Trim(rawLine, "`*#_ ")))
-		if strings.HasPrefix(line, "VERDICT: PASS") || strings.HasPrefix(line, "VERDICT:PASS") {
-			return false
-		}
-		if strings.HasPrefix(line, "VERDICT: FAIL") || strings.HasPrefix(line, "VERDICT:FAIL") {
-			return true
-		}
-	}
-	upper := strings.ToUpper(trimmed)
-	if strings.Contains(upper, "NO MAJOR ISSUES") {
-		return false
-	}
-	return strings.Contains(upper, "VERDICT: FAIL") || strings.Contains(upper, "VERDICT:FAIL")
 }
 
 func registerDeepCommand(pi extension.API) {

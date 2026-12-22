@@ -68,7 +68,11 @@ func (p *echoProvider) Stream(_ context.Context, transcript ai.TranscriptContext
 
 func newTestRootSession(t *testing.T, cwd, agentDir string) (*coding.Session, *coding.AgentSessionServices) {
 	t.Helper()
-	prov := &echoProvider{}
+	return newTestRootSessionWithProvider(t, cwd, agentDir, &echoProvider{})
+}
+
+func newTestRootSessionWithProvider(t *testing.T, cwd, agentDir string, prov ai.Provider) (*coding.Session, *coding.AgentSessionServices) {
+	t.Helper()
 	model := &ai.Model{
 		ID:          "faux-1",
 		DisplayName: "Faux 1",

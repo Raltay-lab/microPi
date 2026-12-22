@@ -78,7 +78,7 @@ Six targets + `SwarmInv` (`formal/Swarm/Invariants.lean`, preservation in
 | SwarmNoOrphanedUnits | `SwarmNoOrphanedUnits` | `swarm.go` vanished-worker path L451-458, at L535 `SilentParent: true`, stop kill L283-315 | — | **GAP** (P) |
 | SwarmFailedUnitsBlockCollect | `SwarmFailedUnitsBlockCollect` | `swarm.go` µPi hardening L861-863 | `TestSwarmCollectHardeningFailedUnitsAndAuditorGate` | T |
 | SwarmRetryNoDuplicate | `SwarmRetryNoDuplicate` | `swarm.go` in-place requeue L1064-1077 (same unit id, `Retries = 0`, WorkerID/Error cleared L1071-1072), dup-id rejection L710-733 | `TestSwarmErrorRetryBackoffAndSecondWave` | T |
-| SwarmAuditorBeforeSynthesis | `SwarmAuditorBeforeSynthesis` | swarm.go L896-931 auditor (`AuditorEnabled` L896, `InvokeAndWait` L915, REJECTED on `!verdictPassed` L926-929), `goal.go verdictPassed` L687-693 | `TestSwarmCollectHardeningFailedUnitsAndAuditorGate`; `TestBuiltinAuditorRolePermissions`; `TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially` | T; **H** caveat: `AuditorEnabled` flag not modeled (deviation 7, §6) |
+| SwarmAuditorBeforeSynthesis | `SwarmAuditorBeforeSynthesis` | swarm.go L896-931 auditor (`AuditorEnabled` L896, `InvokeAndWait` L915, REJECTED on `!ares.Verdict.Passed()` L926-929), verdict recorded through the verdict tool (`subagents.Verdict`, coding/subagents/verdict.go) | `TestSwarmCollectHardeningFailedUnitsAndAuditorGate`; `TestBuiltinAuditorRolePermissions`; `TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially` | T; **H** caveat: `AuditorEnabled` flag not modeled (deviation 7, §6) |
 | SwarmModeExclusivity | `SwarmModeExclusivity` | `swarm.go startSwarm` calls `deactivateOtherModes("swarm")` L228 (teardown, not refusal) | — | **H** (deviation 4 hardens to a blocking guard) + **GAP** (P) |
 
 ## 3. Go functions named in Lean doc comments → Go tests (checklist item 1)
@@ -94,8 +94,8 @@ Six targets + `SwarmInv` (`formal/Swarm/Invariants.lean`, preservation in
 | `team_task_create` (teamwork.go L553) hardcodes `pending` at L601 | State.lean | seed path exercised via `TestTeamworkSentinelAndOrchestratorBoard` |
 | `team_task_update` (teamwork.go L619; dependency guard ~L655-670) / `updateTaskStatus` L846-867 | State/Transition headers | `TestTeamworkOpenTasksVictoryGuardAndIdleNudge` §4 |
 | `team_merge_worktree` (teamwork.go L722; guard `SkipVerify` at teamwork.go L762) | Transition.lean | merge mechanics: `TestWorktreeCreateSquashMergeAndConflict`; tool-level `skip_verify` bypass: e2e `audit_tier2_test.go` executes `skip_verify:true` merges (:1298/:1318/:1774/:2111) but never asserts the bypass property — **GAP** (P) for the bypass itself (BugLedger Note-for-T6) |
-| `team_victory_audit` (teamwork_gates.go L338+) | Transition.lean | `TestTeamVictoryAuditOneShotAndReport` |
-| `parseVictoryAuditVerdict` | Transition.lean | `TestParseVictoryAuditVerdict` |
+| `team_victory_audit` (teamwork_gates.go L333+) | Transition.lean | `TestTeamVictoryAuditOneShotAndReport` |
+| `team_victory_audit` verdict: `res.Verdict.Passed()` (teamwork_gates.go L447; no text parsing) | Transition.lean | `TestTeamVictoryAuditOneShotAndReport`; `TestTeamVictoryAuditRejectsTextVerdict` |
 | `EvaluateMilestoneGate` / gate-ledger guards (teamwork_gates.go L56-111, L246-250) | State/Invariants | `TestTeamworkGateLedgerUnanimousThreeRoleGate` |
 | team_auditor role permissions | Invariants.lean | `TestBuiltinAuditorRolePermissions` |
 | `HasActiveDescendants` (manager.go L314-343) | State/Transition headers | `TestIdleParentWaitsForActiveDescendants` |
@@ -106,7 +106,7 @@ Six targets + `SwarmInv` (`formal/Swarm/Invariants.lean`, preservation in
 | `SendMessage` terminal refusal (hub.go L110; L188-191 `IsTerminal` refusal branch) | Transition.lean Finding 3 | `TestSubagentHubMailboxAndIdleWakeup` (hub_subagents_test.go:125-127): SendMessage to a killed (terminal) subagent must error — the hub.go L188 `IsTerminal` guard's refusal path |
 | `GitRepoRoot` (worktree.go L79) / `CreateWorktreeIn` (worktree.go L95) | BugLedger (d) | `TestWorktreeCreateSquashMergeAndConflict`; silent ErrNotGitRepo fallthrough (manager.go:587-590): **GAP** (BugLedger (d)) |
 | `deactivateOtherModes` (state.go L337-356) | Swarm/Teamwork headers | no direct teardown assertion — `TestReenterPlanPreservesExternalDiskEdits` calls it incidentally (clean_room_teamwork_swarm_test.go:396, plan-mode setup, no teardown assertion); **GAP** (P) for the mode-teardown property |
-| `verdictPassed` (goal.go L687-693) | Swarm headers | `TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially` |
+| `Verdict` / `Verdict.Passed` (coding/subagents/verdict.go; replaced `verdictPassed`), verdict nudge | Swarm headers | `TestVerdictToolRecordsDecisionAndEndsTurn`, `TestVerdictToolRejectsInvalidCallsAndIsJudgeOnly`, `TestVerdictToolNudgesJudgeWithoutVerdict`, `TestVerdictToolForkedJudgeGetsInstructionsInUserPrompt` (coding/subagents); `TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially`, `TestTeamVictoryAuditRejectsTextVerdict` |
 | `countSwarmUnits` (swarm.go L160) | Swarm headers | `TestSwarmSnapshotAndUIActions` |
 | `onSwarmBeforeSettle` (swarm.go L84-128) | Swarm headers | `TestSwarmBeforeSettleContinuationGuard` |
 | `startSwarm` (swarm.go L227-258) | Swarm headers | `TestSwarmLifecycleBoardAndSynthesis` |
@@ -134,7 +134,7 @@ Six targets + `SwarmInv` (`formal/Swarm/Invariants.lean`, preservation in
 | Hardening | Where | Reality in Go |
 |---|---|---|
 | `GateUnanimity` (unanimous 3-role CLEAN gate) | Transition.lean guard; Invariants.lean:162 | Prompt-level rule; code enforces only CLEAN⇒auditor well-formedness (teamwork_gates.go L246-250) and ledger shape |
-| `RequirementsCovered` (victory ⇒ all requirements covered) | Transition.lean victoryGuard; Invariants.lean:136 | Auditor-LLM prompt instructions only; no code-level coverage check; `victoryConfirmed` follows the LLM's conclusion |
+| `RequirementsCovered` (victory ⇒ all requirements covered) | Transition.lean victoryGuard; Invariants.lean:136 | Auditor-LLM prompt instructions only; no code-level coverage check; `victoryConfirmed` follows the verdict the auditor LLM records with the verdict tool |
 | `mergeGuard` unanimity conjunct | Transition.lean:230 | `skip_verify: true` (teamwork.go L734-762) bypasses the verifier gate — BugLedger Note-for-T6 paragraph (entry (c) is the separate, anchor-free checkout-placement deviation) |
 | Swarm auditor before synthesis | Swarm/Invariants.lean | `AuditorEnabled` config flag (swarm.go L896) not modeled; when disabled Go skips the auditor entirely (deviation 7) |
 | `startSwarmGuard` blocking mode check | Swarm/Model.lean | Go *tears down* the other mode (swarm.go L228) instead of refusing (deviation 4) |

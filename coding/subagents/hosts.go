@@ -255,6 +255,7 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 	prevThinking := inst.thinkingLevel
 	prevWorktree := inst.worktreePath != ""
 	prevOutput := inst.lastOutput
+	prevVerdictTool := inst.verdictTool
 	sess := inst.sess
 	inst.mu.Unlock()
 
@@ -315,6 +316,7 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		ParentID:      prevParent,
 		Depth:         prevDepth,
 		SilentParent:  spec.Wait,
+		Verdict:       prevVerdictTool,
 	}
 
 	var (

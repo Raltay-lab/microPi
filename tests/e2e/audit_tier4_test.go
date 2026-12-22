@@ -249,7 +249,7 @@ func TestAuditTier4_Scenario_TeamworkParallelWorktreesDirtyRootAndVerifiedMerge(
 			verifierCWDsMu.Lock()
 			verifierCWDs = append(verifierCWDs, strings.TrimSpace(pwdOut))
 			verifierCWDsMu.Unlock()
-			return auditTextTurn("Checked worktree changes cleanly.\nVERDICT: PASS")
+			return auditToolTurn("v_pass", "verdict", map[string]any{"decision": "pass", "summary": "Checked worktree changes cleanly."})
 		}
 
 		if auditIsSubagentRequest(req, "orchestrator") {

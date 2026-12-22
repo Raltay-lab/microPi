@@ -91,7 +91,8 @@ func rootInvokeTool() extension.ToolDefinition {
 							"thinking_level": { "type": "string", "description": "Optional thinking level override (off|minimal|low|medium|high|xhigh|max|inherit)." },
 							"workspace": { "type": "string", "enum": ["inherit", "worktree"], "description": "Workspace isolation: inherit (shared cwd, default) or worktree (isolated git worktree branch)." },
 							"host": { "type": "string", "description": "Optional execution host: inherit (default), local, auto (pick host with most free slots), a configured host name from subagents.hosts, or an SSH target (user@host:/dir)." },
-							"fork": { "type": "boolean", "description": "Optional: if true, fork the parent session's completed-turn prefix and system/tool prefix for warm KV-cache reuse (defaults type_name to 'self')." }
+							"fork": { "type": "boolean", "description": "Optional: if true, fork the parent session's completed-turn prefix and system/tool prefix for warm KV-cache reuse (defaults type_name to 'self')." },
+							"verdict": { "type": "boolean", "description": "Judge mode: the subagent gets the verdict tool and ends its turn by recording a pass/fail decision, which its result and reports carry as the verdict field. A subagent that ends without one is asked again; one that records none has not passed." }
 						},
 						"required": ["role", "prompt"]
 					}

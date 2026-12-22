@@ -251,6 +251,22 @@ func promptContains(transcript ai.TranscriptContext, needle string) bool {
 	return false
 }
 
+// verdictTurn is a judge subagent's scripted reply: it records the decision, and the call ends its turn.
+func verdictTurn(id, decision, summary string) []ai.AssistantContentBlock {
+	return []ai.AssistantContentBlock{ai.ToolCall{ID: id, Name: "verdict", Arguments: map[string]any{"decision": decision, "summary": summary}}}
+}
+
+// toolResultText is the text content of a tool result.
+func toolResultText(res extension.AgentToolResult) string {
+	var text string
+	for _, b := range res.Content {
+		if tc, ok := b.(ai.TextContent); ok {
+			text += tc.Text
+		}
+	}
+	return text
+}
+
 // µPi: guards ask_question tool (native AskQuestionsUIContext + Select/Input fallback) and /grill-me mode.
 func TestAskQuestionAndGrillMe(t *testing.T) {
 	ui := newFakeAskUI()
@@ -387,7 +403,7 @@ func TestGoalContinuationAndVerificationGate(t *testing.T) {
 		// Detect independent verifier subagent calls by system prompt/content.
 		if promptContains(req, "Independently verify that this /goal is genuinely complete") {
 			verifierCalls++
-			return []ai.AssistantContentBlock{ai.TextContent{Text: "VERDICT: PASS\nAll checks verified."}}
+			return verdictTurn("v-pass", "pass", "All checks verified.")
 		}
 		rootCalls++
 		switch rootCalls {
@@ -491,13 +507,15 @@ func TestIsGoalBlockedReply(t *testing.T) {
 	}
 }
 
-// µPi: guards that verifier VERDICT: FAIL keeps /goal active so the agent continues, and that empty verify_commands warns the verifier to check independently.
+// µPi: guards that a verifier fail verdict keeps /goal active so the agent continues and the findings reach it,
+// and that empty verify_commands warns the verifier to check independently.
 func TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially(t *testing.T) {
 	speccov.SatisfiesLeanClaim(t, "SW-AUDITOR-BEFORE-SYNTH:ba68c6724f38")
 	var rootCalls int
 	var verifierCalls int
 	var sawNoVerifyCmdWarning bool
 	var sawAdversarialPrompt bool
+	var sawFailSummary bool
 	sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
 		if promptContains(req, "Independently verify that this /goal is genuinely complete") {
 			verifierCalls++
@@ -508,9 +526,9 @@ func TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially(t *testing.T) 
 				sawNoVerifyCmdWarning = true
 			}
 			if verifierCalls == 1 {
-				return []ai.AssistantContentBlock{ai.TextContent{Text: "VERDICT: FAIL\nMissing edge-case test."}}
+				return verdictTurn("v-fail", "fail", "Missing edge-case test.")
 			}
-			return []ai.AssistantContentBlock{ai.TextContent{Text: "VERDICT: PASS\nEdge-case test verified."}}
+			return verdictTurn("v-pass", "pass", "Edge-case test verified.")
 		}
 		rootCalls++
 		switch rootCalls {
@@ -534,6 +552,15 @@ func TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially(t *testing.T) 
 			}
 		case 3:
 			// After verifier rejection, goal must still be active; retry goal_complete.
+			for _, m := range req.Messages() {
+				if tr, ok := m.(ai.ToolResultMessage); ok && tr.ToolCallID == "tc-gc-1" {
+					for _, b := range tr.Content {
+						if tc, ok := b.(ai.TextContent); ok && strings.Contains(tc.Text, "Missing edge-case test.") {
+							sawFailSummary = true
+						}
+					}
+				}
+			}
 			return []ai.AssistantContentBlock{
 				ai.ToolCall{
 					ID:        "tc-gc-2",
@@ -560,42 +587,63 @@ func TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially(t *testing.T) 
 	if !sawNoVerifyCmdWarning {
 		t.Fatal("expected missing verify_commands warning in verifier prompt")
 	}
+	if !sawFailSummary {
+		t.Fatal("expected the verifier's fail summary to reach the main agent")
+	}
 	snap := sess.WorkflowSnapshot()
 	if snap.Goal == nil || snap.Goal.Active || snap.Goal.VerifierStatus != "passed" {
 		t.Fatalf("expected completed goal with VerifierStatus=passed, got %+v", snap.Goal)
 	}
 }
 
-// µPi: guards /deep thinking elevation + challenger critic pass triggering one refinement pass.
+// µPi: guards /deep thinking elevation + challenger critic pass: a fail verdict recorded through the verdict tool
+// triggers one refinement pass carrying the findings; a critic that records no verdict is asked again for it,
+// twice, and then leaves the draft alone.
 func TestDeepReasoningCriticRefinement(t *testing.T) {
-	var criticRuns int
-	var sawRefinementPrompt bool
-	sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		if promptContains(req, "Challenge this draft response rigorously") {
-			criticRuns++
-			return []ai.AssistantContentBlock{ai.TextContent{Text: "VERDICT: FAIL\n- MAJOR: missed nil guard"}}
-		}
-		if promptContains(req, "Deep Reasoning Challenger Review") {
-			sawRefinementPrompt = true
-			return []ai.AssistantContentBlock{ai.TextContent{Text: "Refined answer including nil guard."}}
-		}
-		return []ai.AssistantContentBlock{ai.TextContent{Text: "Initial draft answer."}}
-	}, extension.NoopUIContext, nil)
+	cases := []struct {
+		name           string
+		criticTurn     []ai.AssistantContentBlock
+		wantRefine     bool
+		wantCriticRuns int
+	}{
+		{"fail verdict refines", verdictTurn("v-fail", "fail", "- MAJOR: missed nil guard"), true, 1},
+		// One turn plus the two requests for its verdict.
+		{"no verdict leaves the draft", []ai.AssistantContentBlock{ai.TextContent{Text: "Looks fine."}}, false, 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var criticRuns int
+			var sawRefinementPrompt bool
+			var sawFindings bool
+			sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+				if promptContains(req, "Challenge this draft response rigorously") {
+					criticRuns++
+					return tc.criticTurn
+				}
+				if promptContains(req, "Deep Reasoning Challenger Review") {
+					sawRefinementPrompt = true
+					sawFindings = promptContains(req, "- MAJOR: missed nil guard")
+					return []ai.AssistantContentBlock{ai.TextContent{Text: "Refined answer including nil guard."}}
+				}
+				return []ai.AssistantContentBlock{ai.TextContent{Text: "Initial draft answer."}}
+			}, extension.NoopUIContext, nil)
 
-	origThinking := sess.ThinkingLevel()
-	promptAndWaitSettled(t, sess, "/deep analyze concurrency safety")
-	if criticRuns != 1 {
-		t.Fatalf("criticRuns = %d, want 1", criticRuns)
-	}
-	if !sawRefinementPrompt {
-		t.Fatal("expected challenger critic findings to trigger refinement pass")
-	}
-	// Single-shot /deep restores thinking level and turns deep mode off after settling.
-	if snap := sess.WorkflowSnapshot(); snap.DeepReasoning {
-		t.Fatalf("expected single-shot /deep to turn off after settle, got %+v", snap)
-	}
-	if got := sess.ThinkingLevel(); got != origThinking {
-		t.Fatalf("thinkingLevel = %q, want restored %q", got, origThinking)
+			origThinking := sess.ThinkingLevel()
+			promptAndWaitSettled(t, sess, "/deep analyze concurrency safety")
+			if criticRuns != tc.wantCriticRuns {
+				t.Fatalf("criticRuns = %d, want %d", criticRuns, tc.wantCriticRuns)
+			}
+			if sawRefinementPrompt != tc.wantRefine || sawFindings != tc.wantRefine {
+				t.Fatalf("refinement pass = %v, findings carried = %v; want both %v", sawRefinementPrompt, sawFindings, tc.wantRefine)
+			}
+			// Single-shot /deep restores thinking level and turns deep mode off after settling.
+			if snap := sess.WorkflowSnapshot(); snap.DeepReasoning {
+				t.Fatalf("expected single-shot /deep to turn off after settle, got %+v", snap)
+			}
+			if got := sess.ThinkingLevel(); got != origThinking {
+				t.Fatalf("thinkingLevel = %q, want restored %q", got, origThinking)
+			}
+		})
 	}
 }
 
@@ -688,7 +736,7 @@ func TestGoalAntiScopeShrinkageAndImmutableOriginalObjective(t *testing.T) {
 				promptContains(req, "build backend, UI, and end-to-end tests") {
 				auditorSawOriginal = true
 			}
-			return []ai.AssistantContentBlock{ai.TextContent{Text: "VERDICT: PASS\nAll original requirements verified."}}
+			return verdictTurn("v-pass", "pass", "All original requirements verified.")
 		}
 		// Detect whether goal_update rejected the attempt to drop incomplete criterion c2.
 		for _, m := range req.Messages() {

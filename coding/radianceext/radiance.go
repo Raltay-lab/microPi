@@ -96,10 +96,16 @@ func InferenceURL(serverURL string) (string, error) {
 }
 
 // Controller manages discovered models and auth for the `radiance` provider.
+const modelRefreshTTL = 30 * time.Second
+
 type Controller struct {
-	mu     sync.RWMutex
-	models []*ai.Model
-	client *http.Client
+	mu           sync.RWMutex
+	models       []*ai.Model
+	serverURL    string
+	apiKey       string
+	lastFetch    time.Time
+	allowLive    bool
+	client       *http.Client
 }
 
 // NewController constructs a Radiance provider controller.
@@ -115,7 +121,8 @@ type storedModel struct {
 	BaseURL       string   `json:"baseUrl"`
 	ContextWindow int      `json:"contextWindow"`
 	MaxTokens     int      `json:"maxTokens"`
-	Input         []string `json:"input,omitempty"`
+	Input          []string `json:"input,omitempty"`
+	ThinkingLevels []string `json:"thinkingLevels,omitempty"`
 }
 
 func (s storedModel) toAIModel() *ai.Model {
@@ -144,9 +151,46 @@ func (s storedModel) toAIModel() *ai.Model {
 		SupportsUsageInStreaming: new(true),
 		MaxTokensField:           "max_tokens",
 	}
+	var thinkingMap map[ai.ModelThinkingLevel]*string
+	if len(s.ThinkingLevels) > 0 {
+		allowed := make(map[ai.ModelThinkingLevel]bool, len(s.ThinkingLevels))
+		for _, raw := range s.ThinkingLevels {
+			switch strings.ToLower(strings.TrimSpace(raw)) {
+			case "none", "off":
+				allowed[ai.ThinkingOff] = true
+			case "minimal":
+				allowed[ai.ThinkingMinimal] = true
+			case "low":
+				allowed[ai.ThinkingLow] = true
+			case "medium":
+				allowed[ai.ThinkingMedium] = true
+			case "high":
+				allowed[ai.ThinkingHigh] = true
+			case "xhigh":
+				allowed[ai.ThinkingXHigh] = true
+			case "max":
+				allowed[ai.ThinkingMax] = true
+			}
+		}
+		if len(allowed) > 0 {
+			thinkingMap = make(map[ai.ModelThinkingLevel]*string, 7)
+			for _, lvl := range []ai.ModelThinkingLevel{
+				ai.ThinkingOff, ai.ThinkingMinimal, ai.ThinkingLow, ai.ThinkingMedium,
+				ai.ThinkingHigh, ai.ThinkingXHigh, ai.ThinkingMax,
+			} {
+				if allowed[lvl] {
+					v := string(lvl)
+					thinkingMap[lvl] = &v
+				} else {
+					thinkingMap[lvl] = nil
+				}
+			}
+		}
+	}
 	return &ai.Model{
-		ID:          s.ID,
-		DisplayName: name,
+		ID:               s.ID,
+		DisplayName:      name,
+		ThinkingLevelMap: thinkingMap,
 		Capabilities: ai.ModelCapabilities{
 			MaxThinking:     ai.ThinkingLevelHigh,
 			SupportsImages:  slices.Contains(input, "image"),
@@ -186,13 +230,44 @@ func (c *Controller) ModelsProvider() *ai.ModelsProvider {
 	}
 }
 
+func (c *Controller) maybeRefreshLive() {
+	c.mu.RLock()
+	allow := c.allowLive
+	infURL := c.serverURL
+	apiKey := c.apiKey
+	last := c.lastFetch
+	c.mu.RUnlock()
+	if !allow || infURL == "" || time.Since(last) < modelRefreshTTL {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	discovered, err := c.fetchModels(ctx, infURL, apiKey)
+	if err != nil {
+		c.mu.Lock()
+		c.lastFetch = time.Now()
+		c.mu.Unlock()
+		return
+	}
+	aiModels := make([]*ai.Model, 0, len(discovered))
+	for _, sm := range discovered {
+		aiModels = append(aiModels, sm.toAIModel())
+	}
+	c.mu.Lock()
+	c.models = aiModels
+	c.lastFetch = time.Now()
+	c.mu.Unlock()
+}
+
 func (c *Controller) getModels() ([]*ai.Model, error) {
+	c.maybeRefreshLive()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return slices.Clone(c.models), nil
 }
 
 func (c *Controller) getAllModels() ([]ai.AnyModel, error) {
+	c.maybeRefreshLive()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	out := make([]ai.AnyModel, len(c.models))
@@ -358,6 +433,10 @@ func (c *Controller) refreshModels(refresh ai.RefreshModelsContext) error {
 		Update: func() {
 			c.mu.Lock()
 			c.models = aiModels
+			c.serverURL = infURL
+			c.apiKey = apiKey
+			c.lastFetch = time.Now()
+			c.allowLive = true
 			c.mu.Unlock()
 		},
 	})
@@ -385,8 +464,11 @@ type openAIModelsResponse struct {
 		ContextLength   int    `json:"context_length,omitempty"`
 		NCtx            int    `json:"n_ctx,omitempty"`
 		MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
-		MaxTokens       int    `json:"max_tokens,omitempty"`
-		Meta            *struct {
+		MaxTokens                 int      `json:"max_tokens,omitempty"`
+		SupportedReasoningEfforts []string `json:"supported_reasoning_efforts,omitempty"`
+		ReasoningEfforts          []string `json:"reasoning_efforts,omitempty"`
+		ThinkingLevels            []string `json:"thinking_levels,omitempty"`
+		Meta                      *struct {
 			NCtxTrain int `json:"n_ctx_train,omitempty"`
 		} `json:"meta,omitempty"`
 	} `json:"data"`
@@ -450,13 +532,21 @@ func (c *Controller) fetchModels(ctx context.Context, inferenceURL, apiKey strin
 		if maxOut <= 0 {
 			maxOut = min(defaultMaxOutput, ctxWin)
 		}
+		thinkingLvls := entry.SupportedReasoningEfforts
+		if len(thinkingLvls) == 0 {
+			thinkingLvls = entry.ReasoningEfforts
+		}
+		if len(thinkingLvls) == 0 {
+			thinkingLvls = entry.ThinkingLevels
+		}
 		out = append(out, storedModel{
-			ID:            id,
-			Name:          strings.TrimSpace(entry.Name),
-			BaseURL:       inferenceURL,
-			ContextWindow: ctxWin,
-			MaxTokens:     maxOut,
-			Input:         []string{"text", "image"},
+			ID:             id,
+			Name:           strings.TrimSpace(entry.Name),
+			BaseURL:        inferenceURL,
+			ContextWindow:  ctxWin,
+			MaxTokens:      maxOut,
+			Input:          []string{"text", "image"},
+			ThinkingLevels: thinkingLvls,
 		})
 	}
 	return out, nil

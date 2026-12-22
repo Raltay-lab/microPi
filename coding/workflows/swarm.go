@@ -1032,7 +1032,7 @@ func swarmCollectTool(pi extension.API) extension.ToolDefinition {
 					fmt.Fprintf(&auditPrompt, "\nShared Agent Board Notes:\n%s\n", bctx)
 				}
 				fmt.Fprintf(&auditPrompt, "\nProposed Final Synthesis:\n%s\n\n", synthText)
-				auditPrompt.WriteString("Check whether EVERY requirement of the Original Objective is genuinely satisfied and verified (not deferred or narrowed). End your response with `VERDICT: PASS` or `VERDICT: FAIL` followed by concrete gaps.")
+				auditPrompt.WriteString("Check whether EVERY requirement of the Original Objective is genuinely satisfied and verified (not deferred or narrowed). Finish by calling the verdict tool: decision \"fail\" with every concrete gap in the summary, or \"pass\" with the evidence per requirement.")
 
 				ares, aErr := mgr.InvokeAndWait(ctx, subagents.InvokeSpec{
 					TypeName:      "auditor",
@@ -1041,12 +1041,13 @@ func swarmCollectTool(pi extension.API) extension.ToolDefinition {
 					ThinkingLevel: "high",
 					OneShot:       true,
 					SilentParent:  true,
+					Verdict:       true,
 				})
 				if aErr != nil {
 					return textResult("swarm_collect REJECTED: independent swarm auditor failed to execute: "+aErr.Error(), map[string]any{"passed": false, "auditorError": aErr.Error()}), nil
 				}
-				if !verdictPassed(ares.Output) {
-					return textResult("swarm_collect REJECTED by independent swarm auditor.\nDo NOT conclude /swarm yet — address every finding below (dispatch follow-up units if needed) and retry swarm_collect:\n\n"+strings.TrimSpace(ares.Output), map[string]any{"passed": false, "auditorId": ares.ID, "auditorOutput": strings.TrimSpace(ares.Output)}), nil
+				if !ares.Verdict.Passed() {
+					return textResult("swarm_collect REJECTED by independent swarm auditor.\nDo NOT conclude /swarm yet — address every finding below (dispatch follow-up units if needed) and retry swarm_collect:\n\n"+ares.VerdictExplanation(), map[string]any{"passed": false, "auditorId": ares.ID, "verdict": ares.Verdict, "auditorOutput": strings.TrimSpace(ares.Output)}), nil
 				}
 			}
 

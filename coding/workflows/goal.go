@@ -583,7 +583,7 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				} else {
 					vp.WriteString("Verification commands: NONE registered — you MUST independently run relevant build/test/lint checks and inspect git status/diff and modified files to verify every requirement.\n")
 				}
-				vp.WriteString("Audit checklist (FAIL on ANY violation):\n1. Compare the workspace directly against EVERY requirement in the Original User Request (not just the agent's self-written criteria).\n2. Inspect git status, git diff, and modified/created files without editing source files.\n3. Check for shortcuts, stubs, TODO/FIXME placeholders, skipped/weakened tests, or scope shrinkage.\n4. If the claimed summary admits partial completion, deferred work, 'next steps', or 'follow-up' items that belong to the Original User Request, you MUST return VERDICT: FAIL.\nConclude with a standalone line `VERDICT: PASS` or `VERDICT: FAIL` plus concrete evidence per requirement.")
+				vp.WriteString("Audit checklist (FAIL on ANY violation):\n1. Compare the workspace directly against EVERY requirement in the Original User Request (not just the agent's self-written criteria).\n2. Inspect git status, git diff, and modified/created files without editing source files.\n3. Check for shortcuts, stubs, TODO/FIXME placeholders, skipped/weakened tests, or scope shrinkage.\n4. If the claimed summary admits partial completion, deferred work, 'next steps', or 'follow-up' items that belong to the Original User Request, you MUST record decision \"fail\".\nFinish by calling the verdict tool: decision \"fail\" with every blocking finding in the summary, or \"pass\" with concrete evidence per requirement.")
 
 				res, vErr := mgr.InvokeAndWait(ctx, subagents.InvokeSpec{
 					TypeName:      "auditor",
@@ -592,6 +592,7 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 					Prompt:        vp.String(),
 					SilentParent:  true,
 					OneShot:       true,
+					Verdict:       true,
 				})
 				if vErr != nil {
 					errMsg := fmt.Sprintf("Independent verifier failed to run: %v", vErr)
@@ -605,18 +606,19 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 					ctrl.notify()
 					return textResult("goal_complete REJECTED: "+errMsg+"\nRetry goal_complete once the verifier can execute.", map[string]any{"passed": false, "verifierError": vErr.Error()}), nil
 				}
-				verifierNote = strings.TrimSpace(res.Output)
-				if !verdictPassed(verifierNote) {
+				if !res.Verdict.Passed() {
+					explanation := res.VerdictExplanation()
 					ctrl.mu.Lock()
 					if ctrl.goal != nil {
 						ctrl.goal.snap.VerifierStatus = "failed"
-						ctrl.goal.snap.VerifierSummary = truncateText(verifierNote, 240)
+						ctrl.goal.snap.VerifierSummary = truncateText(explanation, 240)
 						ctrl.persistGoalLocked()
 					}
 					ctrl.mu.Unlock()
 					ctrl.notify()
-					return textResult("goal_complete REJECTED by independent verifier:\n"+verifierNote+"\nAddress every finding above and retry goal_complete.", map[string]any{"passed": false, "verifierOutput": verifierNote}), nil
+					return textResult("goal_complete REJECTED by independent verifier:\n"+explanation+"\nAddress every finding above and retry goal_complete.", map[string]any{"passed": false, "verdict": res.Verdict, "verifierOutput": strings.TrimSpace(res.Output)}), nil
 				}
+				verifierNote = res.Verdict.Summary
 			}
 
 			// Passed all gates!
@@ -689,30 +691,6 @@ func isGoalBlockedReply(text string) bool {
 		}
 	}
 	return false
-}
-
-func verdictPassed(out string) bool {
-	trimmed := strings.TrimSpace(out)
-	if trimmed == "" {
-		return false
-	}
-	sawPass := false
-	for _, rawLine := range strings.Split(trimmed, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
-			continue
-		}
-		cleaned := stripKeepGateMarkdown(line)
-		upper := strings.ToUpper(cleaned)
-		if strings.HasPrefix(upper, "VERDICT:") {
-			body := strings.ToUpper(stripKeepGateMarkdown(cleaned[len("VERDICT:"):]))
-			if body != "PASS" {
-				return false
-			}
-			sawPass = true
-		}
-	}
-	return sawPass
 }
 
 func truncateText(s string, maxLen int) string {

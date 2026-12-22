@@ -46,6 +46,9 @@ type InvokeSpec struct {
 	SilentParent bool   `json:"-"` // when true (e.g. internal InvokeAndWait), skip automatic parent JobReporter steer
 	OneShot      bool   `json:"-"` // when true, close the child actor cleanly after its first turn settles
 	CWD          string `json:"-"` // optional explicit working directory override (e.g. verifier auditing a worktree)
+	// Verdict makes the subagent a judge: it gets the verdict tool, its turn ends with a recorded pass/fail
+	// decision, and InvokeAndWait returns that decision as InvokeResult.Verdict.
+	Verdict bool `json:"verdict,omitempty"`
 }
 
 // InvokeResult is returned when a subagent is launched (and optionally waited on).
@@ -63,6 +66,10 @@ type InvokeResult struct {
 	Status         string `json:"status"`
 	Output         string `json:"output,omitempty"`
 	Error          string `json:"error,omitempty"`
+	// Verdict is the decision a judge (InvokeSpec.Verdict) recorded in its first turn; nil when it recorded none.
+	Verdict *Verdict `json:"verdict,omitempty"`
+	// VerdictNudges is how often the judge was asked again for ending its turn without a verdict.
+	VerdictNudges int `json:"verdictNudges,omitempty"`
 	// µPi: Item 10 — KV-cache fork metadata.
 	CachePrefixShared    bool `json:"cache_prefix_shared,omitempty"`
 	ForkedPrefixMessages int  `json:"forked_prefix_messages,omitempty"`
@@ -118,6 +125,7 @@ type subagentInstance struct {
 	keepWorktree   bool
 	silentParent   bool
 	oneShot        bool
+	verdictTool    bool
 	transcriptPath string
 
 	mgr    *Manager
@@ -137,7 +145,12 @@ type subagentInstance struct {
 	transcript       []jobs.TranscriptEntry
 	lastOutput       string
 	lastErr          string
-	turnWaiter       chan struct{}
+	// verdict is what the verdict tool recorded in the running turn; lastVerdict is the verdict at the end of
+	// the last completed turn, which InvokeAndWait returns.
+	verdict     *Verdict
+	lastVerdict *Verdict
+	lastNudges  int
+	turnWaiter  chan struct{}
 }
 
 var (
@@ -534,6 +547,7 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		keepWorktree: spec.KeepWorktree,
 		silentParent: spec.SilentParent,
 		oneShot:      spec.OneShot,
+		verdictTool:  spec.Verdict,
 		mgr:          m,
 		inbox:        make(chan jobs.HubMessage, 32),
 		done:         make(chan struct{}),
@@ -797,6 +811,10 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		parentSysPrompt = parentSess.SystemPrompt()
 		parentActiveTools = parentSess.ActiveToolNames()
 		initialPrompt = buildForkUserPrompt(inst.id, roleLabel, roleSpec, spec.ParentID, wtBranch, wtPath, spec.Prompt)
+		if spec.Verdict {
+			// The fork keeps the parent's system prompt, so judge mode is stated in the appended user message.
+			initialPrompt += "\n\n" + judgeInstructions
+		}
 		resLoaderOpts = &coding.DefaultResourceLoaderOptions{
 			NoExtensions:             true,
 			NoThemes:                 true,
@@ -815,6 +833,11 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 			fmt.Fprintf(&sysPrompt, "- Remote SSH target: %s:%s (file and shell tools execute on the remote host)\n", remoteTarget.Host, remoteTarget.Dir)
 		}
 		sysPrompt.WriteString("- Use send_message to communicate asynchronously with your parent or peers. Your final reply automatically reports back to your parent.\n")
+		if spec.Verdict {
+			// Judge mode gets its own system-prompt section: the role prompt is shared with plain invocations
+			// and must not tie the role to a verdict format.
+			sysPrompt.WriteString("\n" + judgeInstructions + "\n")
+		}
 		resLoaderOpts = &coding.DefaultResourceLoaderOptions{
 			NoExtensions:             true,
 			NoThemes:                 true,
@@ -839,6 +862,9 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 
 	// Assemble child custom tools: always send_message, plus subagent tools if allowed (or present in parent for fork KV-cache parity).
 	customTools := []extension.ToolDefinition{m.makeSendMessageTool(inst.id)}
+	if spec.Verdict {
+		customTools = append(customTools, m.makeVerdictTool(inst))
+	}
 	includeSubagentTools := roleSpec.EnableSubagents && nextDepth < cfg.MaxDepth
 	if spec.Fork && (slices.Contains(parentActiveTools, "invoke_subagent") || slices.Contains(parentActiveTools, "manage_subagents") || slices.Contains(parentActiveTools, "define_subagent")) {
 		includeSubagentTools = true
@@ -871,8 +897,12 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 	if spec.Fork {
 		// µPi: preserve parent's exact tool declarations and SystemPrompt when forking; restricted
 		// roles remain enforced at execution time by the inline read-only/no-write tool call hooks.
+		// A forked judge additionally gets the verdict tool, which costs it the shared cache prefix.
 		if len(parentActiveTools) > 0 {
 			createOpts.Tools = slices.Clone(parentActiveTools)
+			if spec.Verdict {
+				createOpts.Tools = append(createOpts.Tools, "verdict")
+			}
 		}
 	} else {
 		if len(roleSpec.Tools) > 0 {
@@ -999,6 +1029,8 @@ func (m *Manager) InvokeAndWait(ctx context.Context, spec InvokeSpec) (InvokeRes
 	inst.mu.Lock()
 	res.Output = inst.lastOutput
 	res.Error = inst.lastErr
+	res.Verdict = inst.lastVerdict
+	res.VerdictNudges = inst.lastNudges
 	inst.mu.Unlock()
 	if job, ok := m.hub.Get(res.ID); ok {
 		res.Status = string(job.Status)
@@ -1365,6 +1397,21 @@ func (inst *subagentInstance) kill() {
 	}
 }
 
+// sendTurn delivers text to the subagent session, then runs any steering message that queued up while it ran.
+func (inst *subagentInstance) sendTurn(ctx context.Context, text string) error {
+	_, sendErr := inst.sess.Send(ctx, text)
+	// Drain any steering message that raced into the session's pending queue right as Send exited.
+	for ctx.Err() == nil && inst.sess.HasPendingMessages() {
+		if _, err := inst.sess.Agent().ContinueMessages(ctx); err != nil {
+			if sendErr == nil {
+				sendErr = err
+			}
+			break
+		}
+	}
+	return sendErr
+}
+
 // extractTurnOutcome inspects messages appended during a Send() call so provider/LLM errors
 // (where Session.Send returns err == nil with StopReasonError on the assistant message) are
 // surfaced cleanly instead of silently hanging or replaying a stale previous turn's text.
@@ -1478,6 +1525,8 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		inst.running = true
 		inst.inFlightTools = 0
 		inst.steerInterrupted = false
+		// A verdict belongs to one turn: a judge woken for another turn records a new one.
+		inst.verdict = nil
 		inst.mu.Unlock()
 		inst.handle.Update(func(j *jobs.Job) {
 			j.Status = jobs.StatusRunning
@@ -1494,7 +1543,7 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			if inst.sess != nil {
 				prevCount = len(inst.sess.Messages())
 			}
-			_, sendErr = inst.sess.Send(ctx, currentPrompt)
+			sendErr = inst.sendTurn(ctx, currentPrompt)
 
 			// µPi: #96 if deliver() intentionally aborted an active model-generation stream
 			// to deliver a steering message, pivot immediately to the queued steering message
@@ -1519,24 +1568,25 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 				}
 			}
 
-			// Drain any steering message that raced into the session's pending queue right as Send exited.
-			for ctx.Err() == nil && inst.sess != nil && inst.sess.HasPendingMessages() {
-				if _, err := inst.sess.Agent().ContinueMessages(ctx); err != nil {
-					if sendErr == nil {
-						sendErr = err
-					}
-					break
-				}
-			}
 			break
 		}
-
 		reply, turnErr := extractTurnOutcome(inst.sess, prevCount, sendErr)
+
+		// µPi: a judge that ended without a verdict is asked for it before its turn counts as verdict-less.
+		var nudges int
+		if inst.verdictTool {
+			reply, turnErr, nudges = inst.nudgeForVerdict(ctx, reply, turnErr)
+		}
 
 		inst.mu.Lock()
 		inst.running = false
-		inst.lastOutput = reply
 		inst.lastErr = turnErr
+		inst.lastVerdict = inst.verdict
+		inst.lastNudges = nudges
+		if inst.verdict != nil {
+			reply = inst.verdict.report()
+		}
+		inst.lastOutput = reply
 		if inst.turnWaiter != nil {
 			select {
 			case <-inst.turnWaiter:
