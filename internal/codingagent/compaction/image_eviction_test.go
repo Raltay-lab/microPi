@@ -206,6 +206,36 @@ func TestEffectiveImageLimits_CapsHighAPILimits(t *testing.T) {
 	}
 }
 
+// µPi: guards per-session working-set image cap overrides (used by opt-in extensions such as
+// builtin:feynman) while preserving upstream default 8, lower model API caps, and env precedence.
+func TestEffectiveImageLimitsWithDefault(t *testing.T) {
+	api := &ai.ModelInputLimits{
+		MaxRequestBytes: 512 * 1024 * 1024,
+		Images:          &ai.ModelImageInputLimits{MaxPerRequest: 600},
+	}
+	// Non-positive defaultCap falls back to DefaultMaxWorkingSetImages (8).
+	if got := EffectiveImageLimitsWithDefault(api, 0).Images.MaxPerRequest; got != DefaultMaxWorkingSetImages {
+		t.Fatalf("defaultCap=0 MaxPerRequest = %d, want %d", got, DefaultMaxWorkingSetImages)
+	}
+	// Positive defaultCap raises the working-set ceiling for high-limit models and nil limits.
+	if got := EffectiveImageLimitsWithDefault(api, 24).Images.MaxPerRequest; got != 24 {
+		t.Fatalf("defaultCap=24 MaxPerRequest = %d, want 24", got)
+	}
+	if got := EffectiveImageLimitsWithDefault(nil, 24).Images.MaxPerRequest; got != 24 {
+		t.Fatalf("nil limits with defaultCap=24 MaxPerRequest = %d, want 24", got)
+	}
+	// Explicit lower model API cap is never exceeded.
+	small := &ai.ModelInputLimits{Images: &ai.ModelImageInputLimits{MaxPerRequest: 12}}
+	if got := EffectiveImageLimitsWithDefault(small, 24).Images.MaxPerRequest; got != 12 {
+		t.Fatalf("small API limit with defaultCap=24 = %d, want 12", got)
+	}
+	// Explicit MICROPI_MAX_REQUEST_IMAGES env override wins over defaultCap.
+	t.Setenv("MICROPI_MAX_REQUEST_IMAGES", "10")
+	if got := EffectiveImageLimitsWithDefault(api, 24).Images.MaxPerRequest; got != 10 {
+		t.Fatalf("env override with defaultCap=24 = %d, want 10", got)
+	}
+}
+
 func BenchmarkEvictImagesBlockCut(b *testing.B) {
 	limits := &ai.ModelInputLimits{
 		MaxRequestBytes: 32 * 1024 * 1024,

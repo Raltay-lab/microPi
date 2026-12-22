@@ -16,6 +16,10 @@ type ToolResultPruningConfig struct {
 	TriggerTokens int
 	KeepRecent    int
 	MinChars      int
+	// µPi: optional per-session overrides for image-only tool-result pruning (0 keeps the
+	// upstream 6-image trigger and 2-image keepRecent defaults).
+	ImageTriggerCount int
+	ImageKeepRecent   int
 }
 
 // DefaultToolResultPruningConfig mirrors µPi's SETTINGS_DEFAULTS.toolResultPruning (settings-defaults.ts).

@@ -286,6 +286,18 @@ func seenAgentImageToolResults(messages []agent.AgentMessage) int {
 	return seen
 }
 
+func effectiveImagePruningLimits(settings ToolResultPruningSettings) (triggerCount, keepRecent int) {
+	triggerCount = defaultImagePruningTriggerCount
+	if settings.ImageTriggerCount > 0 {
+		triggerCount = settings.ImageTriggerCount
+	}
+	keepRecent = defaultImagePruningKeepRecent
+	if settings.ImageKeepRecent > 0 {
+		keepRecent = settings.ImageKeepRecent
+	}
+	return triggerCount, keepRecent
+}
+
 // pruneToolResults is PruneToolResults that also returns the estimated tokens it cleared (tool-result-pruning.ts prunedTokens).
 func pruneToolResults(messages []ai.Message, settings ToolResultPruningSettings) ([]ai.Message, int) {
 	keepRecent := max(1, settings.KeepRecent)
@@ -309,8 +321,9 @@ func pruneToolResults(messages []ai.Message, settings ToolResultPruningSettings)
 	if !fullTrigger {
 		// µPi: when image count grows high without hitting the text-token or 2*keepRecent tool-result
 		// gates, prune old tool-result images in anchored steps so KV-cache prefixes stay warm.
-		imageStep := max(1, min(keepRecent, defaultImagePruningKeepRecent))
-		if totalImages < defaultImagePruningTriggerCount || imageToolResults <= imageStep {
+		imgTrigger, imgKeep := effectiveImagePruningLimits(settings)
+		imageStep := max(1, min(keepRecent, imgKeep))
+		if totalImages < imgTrigger || imageToolResults <= imageStep {
 			return messages, 0
 		}
 		clearBeforeImg := min((imageToolResults-imageStep)/imageStep*imageStep, seenImageToolResults(messages))
@@ -395,7 +408,7 @@ func TokensAfterPruning(tokens int, messages []agent.AgentMessage, usageIndex in
 // converting the history: the check runs before every request, and Pi's WeakMap caches of the conversion have no Go counterpart. A
 // user, assistant, tool-result or system message converts to one of the same estimate; only a custom message is converted to be
 // estimated.
-func prunedAgentImageTokens(messages []agent.AgentMessage, keepRecent int) int {
+func prunedAgentImageTokens(messages []agent.AgentMessage, keepRecent int, settings ToolResultPruningSettings) int {
 	totalImages, imageToolResults := 0, 0
 	for _, message := range messages {
 		switch {
@@ -414,8 +427,9 @@ func prunedAgentImageTokens(messages []agent.AgentMessage, keepRecent int) int {
 			}
 		}
 	}
-	imageStep := max(1, min(keepRecent, defaultImagePruningKeepRecent))
-	if totalImages < defaultImagePruningTriggerCount || imageToolResults <= imageStep {
+	imgTrigger, imgKeep := effectiveImagePruningLimits(settings)
+	imageStep := max(1, min(keepRecent, imgKeep))
+	if totalImages < imgTrigger || imageToolResults <= imageStep {
 		return 0
 	}
 	clearBeforeImg := min((imageToolResults-imageStep)/imageStep*imageStep, seenAgentImageToolResults(messages))
@@ -454,7 +468,7 @@ func prunedAgentTokens(messages []agent.AgentMessage, settings ToolResultPruning
 		}
 	}
 	if toolResults < 2*keepRecent {
-		return prunedAgentImageTokens(messages, keepRecent)
+		return prunedAgentImageTokens(messages, keepRecent, settings)
 	}
 	clearBefore := min((toolResults-keepRecent)/keepRecent*keepRecent, seenAgentToolResults(messages))
 	// The large results before the boundary, the ones pruning would clear: with none, nothing is cleared whatever the size of the
@@ -475,7 +489,7 @@ func prunedAgentTokens(messages []agent.AgentMessage, settings ToolResultPruning
 		}
 	}
 	if len(large) == 0 {
-		return prunedAgentImageTokens(messages, keepRecent)
+		return prunedAgentImageTokens(messages, keepRecent, settings)
 	}
 	tokens := 0
 	for _, message := range messages {
@@ -488,7 +502,7 @@ func prunedAgentTokens(messages []agent.AgentMessage, settings ToolResultPruning
 		tokens += EstimateTokens(message)
 	}
 	if tokens < settings.TriggerTokens {
-		return prunedAgentImageTokens(messages, keepRecent)
+		return prunedAgentImageTokens(messages, keepRecent, settings)
 	}
 	cleared := 0
 	for _, result := range large {

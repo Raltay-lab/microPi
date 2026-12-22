@@ -294,6 +294,81 @@ func TestPruneToolResultsHighImageCountWithoutTextThreshold(t *testing.T) {
 	}
 }
 
+// µPi: guards per-session ImageTriggerCount/ImageKeepRecent overrides (used by builtin:feynman)
+// in both PruneToolResults and TokensAfterPruning while leaving zero fields at 6/2 defaults.
+func TestPruneToolResultsCustomImageLimitsAndTokensAfterPruning(t *testing.T) {
+	settings := ToolResultPruningSettings{
+		Enabled:           true,
+		TriggerTokens:     89_600,
+		KeepRecent:        16,
+		MinChars:          2000,
+		ImageTriggerCount: 16,
+		ImageKeepRecent:   6,
+	}
+	buildLLM := func(n int) []ai.Message {
+		msgs := []ai.Message{ai.UserMessage{Content: ai.UserText("compare plots")}}
+		for i := range n {
+			id := "img-" + string(rune('a'+i))
+			msgs = append(msgs,
+				ai.AssistantMessage{Content: []ai.AssistantContentBlock{ai.ToolCall{ID: id, Name: "read"}}, StopReason: ai.StopReasonToolUse},
+				ai.ToolResultMessage{ToolCallID: id, ToolName: "read", Content: []ai.ToolResultMessageContent{
+					ai.ImageContent{Data: "AAAA", MimeType: "image/png"},
+				}},
+			)
+		}
+		msgs = append(msgs, ai.AssistantMessage{Content: []ai.AssistantContentBlock{ai.TextContent{Text: "ok"}}, StopReason: ai.StopReasonStop})
+		return msgs
+	}
+	buildAgent := func(n int) []agent.AgentMessage {
+		msgs := []agent.AgentMessage{{User: &agent.UserMessage{Role: "user", Content: ai.UserText("compare plots")}}}
+		for i := range n {
+			id := "img-" + string(rune('a'+i))
+			msgs = append(msgs,
+				agent.AgentMessage{Assistant: &agent.AssistantMessage{Role: "assistant", Content: []ai.AssistantContentBlock{ai.ToolCall{ID: id, Name: "read"}}, StopReason: ai.StopReasonToolUse}},
+				agent.AgentMessage{ToolResult: &agent.ToolResultMessage{Role: "toolResult", ToolCallID: id, ToolName: "read", Content: []ai.ToolResultMessageContent{
+					ai.ImageContent{Data: "AAAA", MimeType: "image/png"},
+				}}},
+			)
+		}
+		msgs = append(msgs, agent.AgentMessage{Assistant: &agent.AssistantMessage{Role: "assistant", Content: []ai.AssistantContentBlock{ai.TextContent{Text: "ok"}}, StopReason: ai.StopReasonStop}})
+		return msgs
+	}
+
+	// Below custom trigger (15 < 16): no image pruning occurs even though 15 >= default 6.
+	msgs15 := buildLLM(15)
+	if pruned := PruneToolResults(msgs15, settings); &pruned[0] != &msgs15[0] {
+		t.Fatal("expected 15 images to remain unpruned when ImageTriggerCount=16")
+	}
+	agent15 := buildAgent(15)
+	if got := TokensAfterPruning(50_000, agent15, -1, settings); got != 50_000 {
+		t.Fatalf("TokensAfterPruning(15 images, trigger=16) = %d, want 50000", got)
+	}
+
+	// At custom trigger (16): floor((16-6)/6)*6 = 6 oldest images cleared, 10 kept.
+	msgs16 := buildLLM(16)
+	pruned16 := PruneToolResults(msgs16, settings)
+	cleared := 0
+	for _, msg := range pruned16 {
+		tr, ok := msg.(ai.ToolResultMessage)
+		if !ok || len(tr.Content) != 1 {
+			continue
+		}
+		if txt, ok := tr.Content[0].(ai.TextContent); ok && txt.Text == prunedImagePlaceholder {
+			cleared++
+		}
+	}
+	if cleared != 6 {
+		t.Fatalf("clearedImages at trigger=16, keepRecent=6 = %d, want 6", cleared)
+	}
+	agent16 := buildAgent(16)
+	sampleImg := ai.ToolResultMessage{ToolName: "read", Content: []ai.ToolResultMessageContent{ai.ImageContent{Data: "AAAA", MimeType: "image/png"}}}
+	sampleReplaced, _ := clearedToolResultImagesOnly(sampleImg)
+	wantTokens := 50_000 - 6*(estimateLLMTokens(sampleImg)-estimateLLMTokens(sampleReplaced))
+	if got := TokensAfterPruning(50_000, agent16, -1, settings); got != wantTokens {
+		t.Fatalf("TokensAfterPruning(16 images, trigger=16, keep=6) = %d, want %d", got, wantTokens)
+	}
+}
+
 func TestPruneToolResultsMarksErrorResults(t *testing.T) {
 	messages := pruningConversation(4, -1)
 	messages[2] = ai.ToolResultMessage{

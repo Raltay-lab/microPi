@@ -30,12 +30,15 @@ const (
 )
 
 // workingSetMaxImages returns the active per-request working-set image cap, honoring a positive
-// MICROPI_MAX_REQUEST_IMAGES env override and otherwise DefaultMaxWorkingSetImages.
-func workingSetMaxImages() int {
+// MICROPI_MAX_REQUEST_IMAGES env override, then positive defaultCap, and otherwise DefaultMaxWorkingSetImages.
+func workingSetMaxImages(defaultCap int) int {
 	if raw := strings.TrimSpace(os.Getenv("MICROPI_MAX_REQUEST_IMAGES")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			return n
 		}
+	}
+	if defaultCap > 0 {
+		return defaultCap
 	}
 	return DefaultMaxWorkingSetImages
 }
@@ -44,7 +47,15 @@ func workingSetMaxImages() int {
 // working-set budget (default 8, or MICROPI_MAX_REQUEST_IMAGES) when the API limit is absent or
 // higher. Explicit lower API limits are preserved unchanged. Never mutates limits.
 func EffectiveImageLimits(limits *ai.ModelInputLimits) *ai.ModelInputLimits {
-	capImages := workingSetMaxImages()
+	return EffectiveImageLimitsWithDefault(limits, DefaultMaxWorkingSetImages)
+}
+
+// EffectiveImageLimitsWithDefault behaves like EffectiveImageLimits but allows a per-session
+// default working-set cap (when positive and MICROPI_MAX_REQUEST_IMAGES is unset).
+// µPi: lets opt-in extensions (such as builtin:feynman) raise working-set image retention without
+// changing the default 8-image budget when disabled or overriding MICROPI_MAX_REQUEST_IMAGES.
+func EffectiveImageLimitsWithDefault(limits *ai.ModelInputLimits, defaultCap int) *ai.ModelInputLimits {
+	capImages := workingSetMaxImages(defaultCap)
 	if limits == nil {
 		return &ai.ModelInputLimits{
 			MaxRequestBytes: defaultMaxRequestBytes,

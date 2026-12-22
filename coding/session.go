@@ -237,6 +237,9 @@ type Session struct {
 	branchSumDone         chan struct{}                            // closed when the current tree navigation releases ownership
 	// compactionAhead is the summary made in the background near the compaction threshold (µPi compaction-ahead.ts).
 	compactionAhead compaction.CompactionAhead
+	// µPi: optional per-session image retention and vision sidecall overrides set by opt-in
+	// extensions (such as builtin:feynman); nil keeps upstream defaults (512 / 6-2 / 8).
+	imageBudgets atomic.Pointer[ImageBudgetOverrides]
 
 	// overflowRecoveryAttempted prevents recursive overflow compaction.
 	// Set to true on the first overflow recovery attempt; any subsequent
@@ -746,7 +749,7 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 				if m := sess.limitsModel(); m != nil {
 					inputLimits = m.InputLimits
 				}
-				messages = compaction.EvictImagesBlockCutLLM(messages, compaction.EffectiveImageLimits(inputLimits))
+				messages = compaction.EvictImagesBlockCutLLM(messages, compaction.EffectiveImageLimitsWithDefault(inputLimits, sess.ImageBudgets().MaxWorkingSetImages))
 			}
 			if !blocksImages || !svcs.SettingsManager().GetBlockImages() {
 				return messages
@@ -3215,6 +3218,42 @@ func (s *Session) resolveCompleter() compaction.SimpleCompleter {
 	return compaction.ProviderCompleter{StreamFn: s.agent.EffectiveStreamFunction()}
 }
 
+// ImageBudgetOverrides holds optional per-session overrides for working-set image eviction,
+// image-only tool-result pruning, and the read(path, question) vision sidecall token limit.
+// Zero fields preserve upstream defaults (8 working-set images, 6/2 pruning, 512 sidecall tokens).
+// µPi: used by opt-in extensions such as builtin:feynman.
+type ImageBudgetOverrides struct {
+	MaxWorkingSetImages     int
+	ImagePruneTrigger       int
+	ImagePruneKeepRecent    int
+	VisionSidecallMaxTokens int
+}
+
+// SetImageBudgets installs or clears (when zero) per-session image retention and vision-sidecall
+// budget overrides. Safe for concurrent use with active turns.
+func (s *Session) SetImageBudgets(budgets ImageBudgetOverrides) {
+	if s == nil {
+		return
+	}
+	if budgets == (ImageBudgetOverrides{}) {
+		s.imageBudgets.Store(nil)
+		return
+	}
+	copyVal := budgets
+	s.imageBudgets.Store(&copyVal)
+}
+
+// ImageBudgets returns the active per-session image budget overrides (zero value when unset).
+func (s *Session) ImageBudgets() ImageBudgetOverrides {
+	if s == nil {
+		return ImageBudgetOverrides{}
+	}
+	if b := s.imageBudgets.Load(); b != nil {
+		return *b
+	}
+	return ImageBudgetOverrides{}
+}
+
 // inspectImageSidecall runs an isolated single-turn vision inspection on the active model so
 // repeated screenshot/render checks return concise text without inflating the main transcript.
 func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.ImageContent, question string) (string, error) {
@@ -3245,9 +3284,11 @@ func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.Ima
 			},
 		},
 	})
-	// µPi: 1536-token budget handles dense multi-column tables/plots and models whose reasoning
-	// tokens share MaxTokens, without bloating main context.
-	stream, err := streamFn(ctx, model, req, ai.StreamOptions{MaxTokens: 1536})
+	maxTokens := 512
+	if override := s.ImageBudgets().VisionSidecallMaxTokens; override > 0 {
+		maxTokens = override
+	}
+	stream, err := streamFn(ctx, model, req, ai.StreamOptions{MaxTokens: maxTokens})
 	if err != nil {
 		return "", err
 	}

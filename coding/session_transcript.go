@@ -323,7 +323,12 @@ func (s *Session) effectiveToolResultPruningSettings() compaction.ToolResultPrun
 	if maxPct, err := s.SettingsManager().GetCompactionMaxContextPercent(model); err == nil {
 		compCfg.MaxContextPercent = maxPct
 	}
-	return compaction.EffectiveToolResultPruningSettings(pruning, triggerExplicit, keepRecentExplicit, model, compCfg)
+	effective := compaction.EffectiveToolResultPruningSettings(pruning, triggerExplicit, keepRecentExplicit, model, compCfg)
+	if budgets := s.ImageBudgets(); budgets.ImagePruneTrigger > 0 || budgets.ImagePruneKeepRecent > 0 {
+		effective.ImageTriggerCount = budgets.ImagePruneTrigger
+		effective.ImageKeepRecent = budgets.ImagePruneKeepRecent
+	}
+	return effective
 }
 
 // nextRequestTokens is the size of what the next request sends for projection, the current session projection, which the compaction

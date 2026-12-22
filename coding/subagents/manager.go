@@ -1015,6 +1015,9 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 		m.cleanupFailedStart(inst, err)
 		return InvokeResult{}, nil, fmt.Errorf("create subagent session: %w", err)
 	}
+	if budgets := parentSess.ImageBudgets(); budgets != (coding.ImageBudgetOverrides{}) {
+		created.Session.SetImageBudgets(budgets)
+	}
 	_ = created.Session.BindExtensions(context.Background(), coding.ExtensionBindings{
 		Mode: extension.ModePrint,
 	})

@@ -114,10 +114,24 @@ func (e *feynmanExt) activateFeynmanTools(sess *coding.Session, toolNames []stri
 	}
 }
 
+// feynmanImageBudgets raises per-session image retention and vision-sidecall limits while
+// builtin:feynman is enabled so multi-figure comparisons and dense academic tables fit cleanly,
+// while leaving upstream defaults (512 sidecall tokens, 6/2 pruning, 8 working-set images)
+// untouched whenever Feynman is disabled.
+var feynmanImageBudgets = coding.ImageBudgetOverrides{
+	MaxWorkingSetImages:     24,
+	ImagePruneTrigger:       16,
+	ImagePruneKeepRecent:    6,
+	VisionSidecallMaxTokens: 1536,
+}
+
 func (e *feynmanExt) onSessionStart(ctx context.Context, _ extension.SessionStartEvent) error {
 	sess := coding.SessionFromContext(ctx)
 	if !IsEnabled() {
 		return nil
+	}
+	if sess != nil {
+		sess.SetImageBudgets(feynmanImageBudgets)
 	}
 	if ui := getUI(ctx); ui != nil {
 		e.setLastUI(ui)
@@ -133,7 +147,10 @@ func (e *feynmanExt) onSessionStart(ctx context.Context, _ extension.SessionStar
 	return nil
 }
 
-func (e *feynmanExt) onSessionShutdown(_ context.Context, _ extension.SessionShutdownEvent) error {
+func (e *feynmanExt) onSessionShutdown(ctx context.Context, _ extension.SessionShutdownEvent) error {
+	if sess := coding.SessionFromContext(ctx); sess != nil {
+		sess.SetImageBudgets(coding.ImageBudgetOverrides{})
+	}
 	e.cleanupFeynmanSubagentRegistration()
 	e.setLastUI(nil)
 	return nil

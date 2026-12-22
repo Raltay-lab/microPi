@@ -221,6 +221,7 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 	var lines []string
 	lines = append(lines,
 		fmt.Sprintf("Feynman: %s (outputDir: %s)", state, s.OutputDir),
+		"Image budgets: "+formatImageBudgetStatus(sess, s.Enabled),
 		"fastxiv: "+fxStatus,
 		fmt.Sprintf("websearch: %s | web_fetch: %s", webSearchStatus, webFetchStatus),
 		"MCP servers: "+mcpLine,
@@ -235,6 +236,36 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 		lines = append(lines, reloadNote)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func formatImageBudgetStatus(sess *coding.Session, enabled bool) string {
+	b := coding.ImageBudgetOverrides{}
+	if sess != nil {
+		b = sess.ImageBudgets()
+	} else if enabled {
+		b = feynmanImageBudgets
+	}
+
+	if b != (coding.ImageBudgetOverrides{}) {
+		summary := fmt.Sprintf("working-set=%d, prune=%d/%d, sidecall=%d tok (Feynman)",
+			b.MaxWorkingSetImages, b.ImagePruneTrigger, b.ImagePruneKeepRecent, b.VisionSidecallMaxTokens)
+		if sess != nil && !enabled {
+			return summary + "; /reload restores 8, 6/2, 512 tok"
+		}
+		return summary
+	}
+
+	summary := "working-set=8, prune=6/2, sidecall=512 tok (defaults)"
+	if sess != nil && enabled {
+		return fmt.Sprintf("%s; /reload applies %d, %d/%d, %d tok",
+			summary,
+			feynmanImageBudgets.MaxWorkingSetImages,
+			feynmanImageBudgets.ImagePruneTrigger,
+			feynmanImageBudgets.ImagePruneKeepRecent,
+			feynmanImageBudgets.VisionSidecallMaxTokens,
+		)
+	}
+	return summary
 }
 
 func (e *feynmanExt) formatAlphaXivMCPStatus(sess *coding.Session) string {

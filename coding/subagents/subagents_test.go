@@ -638,3 +638,35 @@ func TestBuiltinRoleListAndChildSendMessageAndAsyncVerdictNone(t *testing.T) {
 		t.Fatalf("expected async verdict-less judge report to start with '[verdict: none] ', got %+v", taken)
 	}
 }
+
+// µPi: guards that child subagents inherit non-zero ImageBudgetOverrides from their parent session
+// (since children run with NoExtensions=true and do not execute opt-in extension session_start hooks).
+func TestSubagentInheritsParentImageBudgets(t *testing.T) {
+	rootSess, _ := newTestRootSession(t, t.TempDir(), t.TempDir())
+	want := coding.ImageBudgetOverrides{
+		MaxWorkingSetImages:     24,
+		ImagePruneTrigger:       16,
+		ImagePruneKeepRecent:    6,
+		VisionSidecallMaxTokens: 1536,
+	}
+	rootSess.SetImageBudgets(want)
+
+	mgr := ForSession(rootSess)
+	res, err := mgr.Invoke(context.Background(), InvokeSpec{
+		TypeName: "research",
+		Role:     "Image Budget Scout",
+		Prompt:   "inspect figures",
+	})
+	if err != nil {
+		t.Fatalf("Invoke failed: %v", err)
+	}
+	inst := mgr.lookup(res.ID)
+	if inst == nil || inst.sess == nil {
+		t.Fatalf("expected live subagent instance for %s", res.ID)
+	}
+	if got := inst.sess.ImageBudgets(); got != want {
+		t.Fatalf("child ImageBudgets() = %+v, want %+v", got, want)
+	}
+	mgr.Kill(res.ID)
+	<-inst.done
+}

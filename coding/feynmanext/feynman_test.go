@@ -1059,3 +1059,54 @@ func TestExternalContentToolNoticesAndVisionSidecallGuidance(t *testing.T) {
 		t.Fatal("feynmanReviewerPrompt missing read(path, question) guidance")
 	}
 }
+
+// µPi: guards that upstream image/vision defaults (512 / 6-2 / 8) stay untouched when Feynman is
+// disabled, rise to feynmanImageBudgets (1536 / 16-6 / 24) when enabled, and reset cleanly on
+// disable + /reload.
+func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
+	agentDir, cwd := setupIsolatedFeynmanDirs(t)
+
+	// 1. Disabled by default: zero overrides preserve upstream 512 / 6-2 / 8 defaults.
+	disabledSess := newTestSession(t, agentDir, cwd, newTestUI(), InlineExtension())
+	if got := disabledSess.ImageBudgets(); got != (coding.ImageBudgetOverrides{}) {
+		t.Fatalf("disabled session ImageBudgets() = %+v, want zero defaults", got)
+	}
+	ext := &feynmanExt{}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2, sidecall=512 tok (defaults)") {
+		t.Fatalf("disabled status card missing default image budgets:\n%s", card)
+	}
+
+	// 2. Enabling via settings before reload notes pending /reload; after reload installs feynmanImageBudgets.
+	if err := SaveSettings(Settings{Enabled: true}); err != nil {
+		t.Fatalf("SaveSettings(true): %v", err)
+	}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "/reload applies 24, 16/6, 1536 tok") {
+		t.Fatalf("pending-enable status card missing reload hint:\n%s", card)
+	}
+	if err := disabledSess.Reload(context.Background()); err != nil {
+		t.Fatalf("Reload after enable: %v", err)
+	}
+	if got := disabledSess.ImageBudgets(); got != feynmanImageBudgets {
+		t.Fatalf("enabled session ImageBudgets() = %+v, want %+v", got, feynmanImageBudgets)
+	}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=24, prune=16/6, sidecall=1536 tok (Feynman)") {
+		t.Fatalf("enabled status card missing Feynman image budgets:\n%s", card)
+	}
+
+	// 3. Disabling via settings before reload notes pending /reload; after reload clears overrides back to upstream defaults.
+	if err := SaveSettings(Settings{Enabled: false}); err != nil {
+		t.Fatalf("SaveSettings(false): %v", err)
+	}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "/reload restores 8, 6/2, 512 tok") {
+		t.Fatalf("pending-disable status card missing reload hint:\n%s", card)
+	}
+	if err := disabledSess.Reload(context.Background()); err != nil {
+		t.Fatalf("Reload after disable: %v", err)
+	}
+	if got := disabledSess.ImageBudgets(); got != (coding.ImageBudgetOverrides{}) {
+		t.Fatalf("re-disabled session ImageBudgets() = %+v, want zero defaults", got)
+	}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2, sidecall=512 tok (defaults)") {
+		t.Fatalf("re-disabled status card missing default image budgets:\n%s", card)
+	}
+}
