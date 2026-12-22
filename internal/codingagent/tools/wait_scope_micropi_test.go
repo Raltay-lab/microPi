@@ -474,7 +474,7 @@ func TestWaitScopeParallelWokenAttribution(t *testing.T) {
 		if strings.Contains(text, "parallel attribution probe") {
 			sawMessage = true
 		}
-		if strings.Contains(text, "Wait ended for an incoming message (user input or a hub message).") {
+		if strings.Contains(text, "Wait ended for an incoming message (user input or an agent message).") {
 			sawWoken = true
 		}
 		if strings.Contains(text, "message from the user") {

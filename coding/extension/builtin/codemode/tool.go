@@ -81,7 +81,7 @@ func (o Options) inlineBudget() *int {
 // promptSnippet and promptGuidelines are upstream's codemodeToolSystemPromptContribution.
 const promptSnippet = "Run JavaScript that calls other tools"
 
-var promptGuidelines = []string{"Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls."}
+var promptGuidelines = []string{"Use codemode for chaining tool calls, filtering large output, or batching many calls (Promise.allSettled); direct multi-call responses are fine for a few simple edits or checks."}
 
 // inputSchema is upstream's codemodeSchema in TypeBox's key order (type, required, properties; type before description): the order reaches the model's tool declaration and the validation messages.
 var inputSchema = json.RawMessage(`{"type":"object","required":["code"],"properties":{"code":{"type":"string","description":"Raw JavaScript source."}}}`)
@@ -314,7 +314,7 @@ func prepareLoadout(loadout extension.ToolLoadout, options Options) *extension.T
 		defaultBudget := DefaultInlineBudget
 		budget = &defaultBudget
 	}
-	descriptions[ToolName] = CreateDescription(listed, DescriptionOptions{Models: options.Models, Namespaces: namespaces, Guidelines: guidelines, Deferred: deferred, InlineBudget: budget})
+	descriptions[ToolName] = CreateDescription(listed, DescriptionOptions{Models: options.Models, Namespaces: namespaces, Guidelines: guidelines, Deferred: deferred, InlineBudget: budget, ModeOnly: mode == ModeOnly})
 	hidden := []string{}
 	if mode == ModeOnly {
 		declared := map[string]bool{}

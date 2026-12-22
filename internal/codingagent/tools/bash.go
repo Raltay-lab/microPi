@@ -20,7 +20,7 @@ import (
 // Ports packages/coding-agent/src/core/tools/bash.ts.
 //
 // Contract (mirrors upstream tools/bash.ts):
-//   - One-shot spawn per call. cwd does NOT persist between calls.
+//   - One-shot spawn per call. cwd does NOT persist between calls unless ShellState is set.
 //   - Resolved command = CommandPrefix + "\n" + command (when prefix set).
 //   - Spawn via getShellConfig: settings shellPath, else /bin/bash, bash on
 //     PATH, then sh (always with -c).
@@ -86,10 +86,17 @@ func (t *BashTool) BorrowedSchema() ai.ToolSchema { return t.schema(true) }
 func (t *BashTool) schema(borrow bool) ai.ToolSchema {
 	var guidelines []string
 	if !t.HideSessionEnvironment {
-		// µPi: microPi's bashToolSystemPromptContribution.guidelines.
-		guidelines = []string{sessionGuideline, bashBackgroundGuideline}
+		guidelines = append(guidelines, sessionGuideline)
 	}
-	return shellToolSchemaWithTTY("bash", "bash", guidelines, t.autoBackgroundSeconds(), t.PTY != nil, borrow)
+	autoBG := t.autoBackgroundSeconds()
+	if autoBG > 0 {
+		guidelines = append(guidelines, formatBashBackgroundGuideline(autoBG))
+	}
+	descriptionExtra := ""
+	if t.ShellState != nil {
+		descriptionExtra = " Working directory and shell state persist across foreground calls."
+	}
+	return shellToolSchemaWithOptions("bash", "bash", guidelines, autoBG, true, t.PTY != nil, descriptionExtra, borrow)
 }
 
 // autoBackgroundSeconds is after how long a command goes on in the background: 0 without background jobs.

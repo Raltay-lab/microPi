@@ -172,6 +172,8 @@ type ReadToolOptions struct {
 	Operations *ReadOperations
 	Tracker    *filetracking.Tracker
 	Checks     *checks.BackgroundChecks
+	// InspectImage handles isolated single-turn vision checks when question is passed to read.
+	InspectImage func(ctx context.Context, path string, img ai.ImageContent, question string) (string, error)
 }
 
 // BashToolOptions is upstream's BashToolOptions (bash.ts:214-226).
@@ -304,7 +306,7 @@ func orEmpty[T any](options *T) T {
 // CreateReadTool is upstream's createReadTool (read.ts:222).
 func CreateReadTool(cwd string, options *ReadToolOptions) *ReadTool {
 	o := orEmpty(options)
-	return &ReadTool{CWD: cwd, AutoResizeImages: o.AutoResizeImages, ResizeOptions: o.ResizeOptions, Operations: o.Operations, Tracker: o.Tracker, Checks: o.Checks}
+	return &ReadTool{CWD: cwd, AutoResizeImages: o.AutoResizeImages, ResizeOptions: o.ResizeOptions, Operations: o.Operations, Tracker: o.Tracker, Checks: o.Checks, InspectImage: o.InspectImage}
 }
 
 // CreateBashTool is upstream's createBashTool (bash.ts:434).

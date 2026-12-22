@@ -82,6 +82,7 @@ var automaticMessageLabels = map[string]string{
 	"background-job":           "background job report",
 	"check-report":             "background check report",
 	"cut-off-response":         "output limit notice",
+	"silent-stop-response":     "silent stop notice",
 	"docsearch-recall":         "project documentation recall",
 	LoopWarningMessageType:     "loop warning",
 	"micropi-workflow-context": "workflow context",
@@ -99,7 +100,7 @@ func labelAutomaticMessage(customType string, content ai.UserContentBlocks) ai.U
 	if !ok {
 		return content
 	}
-	header := ai.TextContent{Text: "[Automatic µPi message: " + label + ". The user did not write this and is not waiting for a reply to it; use it to continue your work.]"}
+	header := ai.TextContent{Text: "[Automatic µPi message: " + label + "]"}
 	return append(ai.UserContentBlocks{header}, content...)
 }
 

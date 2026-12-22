@@ -3,10 +3,19 @@
 package cli
 
 import (
+	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/llama"
 	"github.com/MichaelKinsy/PiG/internal/pigstrip"
 )
+
+// llamaNativeProvider returns the built-in llama.cpp native provider, or nil when stripped.
+func llamaNativeProvider() *ai.ModelsProvider {
+	if pigstrip.Has(pigstrip.ListExtensions, llamaBuiltinName) {
+		return nil
+	}
+	return llama.CreateLlamaProvider().ModelsProvider()
+}
 
 // llamaInlineExtensions is the built-in llama.cpp extension's entry of nativeBuiltInExtensions.
 //

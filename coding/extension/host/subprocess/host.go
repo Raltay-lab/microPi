@@ -290,7 +290,9 @@ type Host struct {
 	exts               map[string]*managedExt
 	// lingering holds the removed generations that keep their process because they still own a provider, a bridged OAuth login or a virtual model (lingerRemoved). Guarded by mu.
 	lingering map[*managedExt]struct{}
-	xref      xrefHub
+	// retiring holds replaced/removed generations whose stop was deferred by retireGeneration until a running command finishes. Guarded by mu.
+	retiring map[*managedExt]struct{}
+	xref     xrefHub
 	// providerConfigRefs maps a provider to the xref of its effective registered configuration root in the owning Node realm.
 	providerConfigRefs map[string]providerConfigRef
 	// configRefreshes holds the publish callback of each running config-form refreshModels request (providerRefreshModels), keyed by connection and request.
@@ -2737,7 +2739,48 @@ func TerminateHostProcesses(hosts ...*Host) {
 		reaped = append(reaped, hostReaped...)
 		logs = append(logs, hostLogs...)
 	}
+	// Dispose child sessions created by extensions so any nested host processes they own do not outlive forced exit.
+	var childCloseTargets []*Host
+	for _, h := range hosts {
+		h.childSessions.mu.Lock()
+		hasChildren := len(h.childSessions.conns) > 0
+		h.childSessions.mu.Unlock()
+		if hasChildren {
+			childCloseTargets = append(childCloseTargets, h)
+		}
+	}
+	var childClosed chan struct{}
+	if len(childCloseTargets) > 0 {
+		childClosed = make(chan struct{})
+		var childWG sync.WaitGroup
+		for _, h := range childCloseTargets {
+			childWG.Add(1)
+			go func(h *Host) {
+				defer childWG.Done()
+				h.childSessions.closeAll()
+			}(h)
+		}
+		go func() {
+			childWG.Wait()
+			close(childClosed)
+		}()
+	}
 	awaitReaped(reaped, timer, deadline, bound)
+	if childClosed != nil {
+		if rem := time.Until(deadline); rem > 0 {
+			childTimer := time.NewTimer(rem)
+			select {
+			case <-childClosed:
+			case <-childTimer.C:
+			}
+			childTimer.Stop()
+		} else {
+			select {
+			case <-childClosed:
+			default:
+			}
+		}
+	}
 	// The host process ends right after this: a log is kept only for a failure that was reported, and this exit is not one. The
 	// processes are ended, so nothing writes to the files, and no goroutine is left to remove them that the exit would outrun.
 	for _, log := range logs {
@@ -2774,6 +2817,21 @@ type reapedProcess struct {
 	reaper reapedTimeSource // Valid once done is closed: when the process finished ending. The two reaper paths (host.go exitedCh and packed_go.go waitDone) always set reapedAt before closing done; a zero time means the process never ran.
 }
 
+func (h *Host) trackRetiring(me *managedExt) {
+	h.mu.Lock()
+	if h.retiring == nil {
+		h.retiring = make(map[*managedExt]struct{})
+	}
+	h.retiring[me] = struct{}{}
+	h.mu.Unlock()
+}
+
+func (h *Host) untrackRetiring(me *managedExt) {
+	h.mu.Lock()
+	delete(h.retiring, me)
+	h.mu.Unlock()
+}
+
 // killProcesses kills the processes of h and returns the processes to wait for and the stderr logs of the processes it killed.
 func (h *Host) killProcesses() ([]reapedProcess, []*processStderrLog) {
 	h.shuttingDown.Store(true)
@@ -2781,7 +2839,15 @@ func (h *Host) killProcesses() ([]reapedProcess, []*processStderrLog) {
 	processes := make(map[*os.Process]struct{})
 	trees := make(map[*processTree]struct{})
 	var reaped []reapedProcess
-	for _, me := range h.exts {
+	seenExts := make(map[*managedExt]struct{}, len(h.exts)+len(h.lingering)+len(h.retiring))
+	collectExt := func(me *managedExt) {
+		if me == nil {
+			return
+		}
+		if _, dup := seenExts[me]; dup {
+			return
+		}
+		seenExts[me] = struct{}{}
 		if conn := me.connection(); conn != nil {
 			conn.terminating.Store(true)
 		}
@@ -2793,6 +2859,15 @@ func (h *Host) killProcesses() ([]reapedProcess, []*processStderrLog) {
 		if exited := me.exited(); exited != nil {
 			reaped = append(reaped, reapedProcess{done: exited, reaper: me})
 		}
+	}
+	for _, me := range h.exts {
+		collectExt(me)
+	}
+	for me := range h.lingering {
+		collectExt(me)
+	}
+	for me := range h.retiring {
+		collectExt(me)
 	}
 	logs := make(map[*processStderrLog]struct{})
 	// A cell that is still starting is in packedProcesses only, a started one also in watchedPacked, and a replaced one in watchedPacked only.
@@ -3438,9 +3513,12 @@ func (h *Host) commitStaged(staged []stagedManagedExt, removed []*managedExt, re
 	}
 	var stoppedNow []*managedExt
 	for _, old := range replaced {
+		h.trackRetiring(old)
 		if !h.retireGeneration(old, func() {
+			defer h.untrackRetiring(old)
 			h.stopManagedSkippingProviders(old, replaceReason, replacementProviders[old.config.Name])
 		}) {
+			h.untrackRetiring(old)
 			stoppedNow = append(stoppedNow, old)
 		}
 	}
@@ -3448,7 +3526,12 @@ func (h *Host) commitStaged(staged []stagedManagedExt, removed []*managedExt, re
 		if lingered[old] {
 			continue
 		}
-		if !h.retireGeneration(old, func() { h.stopManaged(old, "reload removed") }) {
+		h.trackRetiring(old)
+		if !h.retireGeneration(old, func() {
+			defer h.untrackRetiring(old)
+			h.stopManaged(old, "reload removed")
+		}) {
+			h.untrackRetiring(old)
 			stoppedNow = append(stoppedNow, old)
 		}
 	}
@@ -5730,12 +5813,17 @@ func (h *Host) awaitClosedProcess(me *managedExt) {
 	// process may outlive its closed connection.
 	timer := time.NewTimer(defaultHeartbeatTimeout)
 	defer timer.Stop()
+	var recoveryDone <-chan struct{}
+	if h.recoveryContext != nil {
+		recoveryDone = h.recoveryContext.Done()
+	}
 	select {
 	case <-exited:
+	case <-recoveryDone:
+		me.killProcess()
+		<-exited
 	case <-timer.C:
-		if proc, _ := me.processHandle(); proc != nil {
-			_ = proc.Kill()
-		}
+		me.killProcess()
 		<-exited
 	}
 }

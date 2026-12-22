@@ -143,6 +143,24 @@ type RoleSpec struct {
 	Tools           []string `json:"tools,omitempty"`
 }
 
+// BuiltinRoleNames lists all built-in subagent role names in canonical display order.
+var BuiltinRoleNames = []string{
+	"research",
+	"architect",
+	"implementer",
+	"challenger",
+	"verifier",
+	"auditor",
+	"orchestrator",
+	"sentinel",
+	"self",
+}
+
+// BuiltinRoleList returns BuiltinRoleNames joined as a comma-separated string.
+func BuiltinRoleList() string {
+	return strings.Join(BuiltinRoleNames, ", ")
+}
+
 // BuiltinRoles returns microPi's built-in Antigravity-inspired role roster.
 func BuiltinRoles() map[string]RoleSpec {
 	return map[string]RoleSpec{
@@ -162,7 +180,7 @@ Responsibilities:
 		},
 		"orchestrator": {
 			Name:            "orchestrator",
-			Description:     "Teamwork orchestrator. Decomposes goals into the shared task board, delegates work to specialized workers (research, architect, implementer, challenger, verifier), coordinates dependencies, and integrates worktrees.",
+			Description:     "Teamwork orchestrator. Decomposes goals into the shared task board, delegates work to specialized workers (research, architect, implementer, challenger, verifier, auditor), coordinates dependencies, and integrates worktrees.",
 			Model:           "inherit",
 			ThinkingLevel:   "high",
 			EnableSubagents: true,
@@ -170,10 +188,10 @@ Responsibilities:
 			SystemPrompt: strings.TrimSpace(`You are the Teamwork Orchestrator.
 Responsibilities:
 - Decompose the objective into concrete, non-overlapping tasks with clear dependencies on the shared team task board.
-- Delegate exploration to research, design to architect, coding to implementer (use workspace: "worktree" for parallel code edits), adversarial review to challenger, and test verification to verifier.
-- Never write production code directly unless explicitly instructed; delegate to implementer workers.
-- Before merging any worker worktree, ensure verifier (and challenger for non-trivial changes) passes, then squash-merge cleanly.
-- Communicate concisely with workers via send_message and report status milestones back to "root" (the sentinel).`),
+- Delegate exploration to research, design to architect, coding to implementer (use workspace: "worktree" for parallel code edits), adversarial review to challenger, test verification to verifier, and forensic/diff auditing to auditor.
+- Never write production code or mutate git state directly; delegate edits to implementer workers and integrate worktrees using team_merge_worktree (in /teamwork) or your workflow's merge tool.
+- Before integrating any worker worktree, ensure verifier, challenger, and auditor checks pass as required by the active workflow.
+- Communicate concisely with workers via send_message and report status milestones back to your parent recipient.`),
 		},
 		"research": {
 			Name:          "research",

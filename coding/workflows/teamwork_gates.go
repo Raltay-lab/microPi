@@ -470,16 +470,24 @@ Finish by calling the verdict tool: decision "pass" only when victory is confirm
 				c.mu.Unlock()
 				// µPi: conclude /teamwork cleanly on verified victory, matching goal_complete.
 				c.stopTeamworkWatchdog()
+				var orchID string
 				c.mu.Lock()
 				if !c.disposed && c.teamwork == twPtr && c.teamwork != nil && c.teamwork.snap.Active {
+					orchID = c.teamwork.snap.OrchestratorID
 					c.teamwork.victoryConfirmed = true
+					c.teamwork.snap.VictoryConfirmed = true
 					c.teamwork.snap.Active = false
+					c.teamwork.snap.Paused = false
+					c.teamwork.snap.OrchestratorID = ""
 					c.persistTeamworkLocked()
 				}
 				if c.activeMode == "teamwork" && c.teamwork == twPtr {
 					c.activeMode = ""
 				}
 				c.mu.Unlock()
+				if orchID != "" {
+					mgr.Kill(orchID)
+				}
 				c.syncActiveWorkflowTools()
 				c.notify()
 				status = "VICTORY CONFIRMED — /teamwork concluded cleanly; you may now deliver the final summary to the user."

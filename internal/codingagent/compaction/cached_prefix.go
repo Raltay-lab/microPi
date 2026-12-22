@@ -34,22 +34,41 @@ func DescribeKeptMessage(message agent.AgentMessage) string {
 	return text
 }
 
+// cachedPrefixUpdatePrompt adapts UPDATE_SUMMARIZATION_PROMPT for cached-prefix follow-up
+// compactions where the prior summary already appears in the conversation prefix rather than
+// inside <previous-summary> tags.
+var cachedPrefixUpdatePrompt = strings.Replace(
+	UPDATE_SUMMARIZATION_PROMPT,
+	"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.",
+	"The conversation above starts with an existing summary followed by NEW conversation messages to incorporate into it.",
+	1,
+)
+
 // cachedPrefixInstruction is the summary instruction that ends the request (compaction.ts cachedPrefixInstruction).
-func cachedPrefixInstruction(keptQuote string, isSplitTurn, hasPreviousSummary bool, customInstructions string) string {
-	parts := []string{"The conversation above is being compacted to free context: your summary replaces all of it."}
-	if keptQuote != "" {
-		parts[0] = "The conversation above is being compacted to free context: your summary replaces everything above up to the message quoted below, and the conversation then continues from that message on, unchanged."
+func cachedPrefixInstruction(keptQuote string, hasKept, isSplitTurn, hasPreviousSummary bool, customInstructions string) string {
+	var parts []string
+	switch {
+	case hasKept && keptQuote != "":
+		parts = append(parts, "The conversation above is being compacted to free context: your summary replaces everything above up to the message quoted below, and the conversation then continues from that message on, unchanged.")
+	case hasKept:
+		parts = append(parts, "The conversation above is being compacted to free context: your summary replaces everything above up to the first kept message (which has no text to quote, e.g., image-only), and the conversation then continues from that message on, unchanged.")
+	default:
+		parts = append(parts, "The conversation above is being compacted to free context: your summary replaces all of it.")
 	}
 	if hasPreviousSummary {
-		parts = append(parts, "It begins with a summary of earlier history: carry that content forward into yours.")
+		parts = append(parts, "It begins with a summary of earlier history: update that summary with everything new since it was written, moving completed items from \"In Progress\" to \"Done\", removing resolved blockers, and letting newer messages supersede contradictory earlier facts. Do NOT copy synthetic XML checkpoint blocks (<active-background-jobs>, <subagents>, <restored-active-files>, <compaction-archive>).")
 	}
-	if keptQuote != "" && isSplitTurn {
+	if hasKept && isSplitTurn {
 		parts = append(parts, "That message is in the middle of a turn: include what that turn was doing up to it.")
 	}
-	if keptQuote != "" {
+	if hasKept && keptQuote != "" {
 		parts = append(parts, "First message kept:\n<kept>\n"+keptQuote+"\n</kept>")
 	}
-	parts = append(parts, "Do not call any tool. Answer with the summary only, in the format below.", SUMMARIZATION_PROMPT)
+	formatPrompt := SUMMARIZATION_PROMPT
+	if hasPreviousSummary {
+		formatPrompt = cachedPrefixUpdatePrompt
+	}
+	parts = append(parts, "Do not call any tool. Answer with the summary only, in the format below.", formatPrompt)
 	if customInstructions != "" {
 		parts = append(parts, "Additional focus: "+customInstructions)
 	}
@@ -70,6 +89,27 @@ type CachedPrefixRequest struct {
 	Callbacks ai.RetryCallbacks
 }
 
+// isCachedPrefixFallbackError reports whether a StopReasonError from the cached-prefix summary
+// request reflects a payload, image, or client 4xx issue that standalone text-only compaction may
+// avoid (as opposed to quota, auth, rate-limit, or transport failures).
+func isCachedPrefixFallbackError(errMsg string) bool {
+	if errMsg == "" {
+		return false
+	}
+	lower := strings.ToLower(errMsg)
+	for _, fatal := range []string{"quota", "rate limit", "rate_limit", "429", "401", "403", "unauthorized", "forbidden", "connection refused", "no such host", "timed out", "timeout"} {
+		if strings.Contains(lower, fatal) {
+			return false
+		}
+	}
+	for _, marker := range []string{"400", "413", "415", "422", "bad request", "invalid_request", "invalid request", "payload too large", "request entity too large", "too many images", "image", "vision", "multimodal", "unsupported_value", "unsupported_content", "content type"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // CompactOnCachedPrefix is compaction as a continuation of the session's cached prefix: the session's next request with the summary
 // instruction as its last message, so the provider reads all of it from its prompt cache and only the instruction and the summary are new
 // (compaction.ts compactOnCachedPrefix). keptQuote is [DescribeKeptMessage] of the first kept message, "" when there is none.
@@ -83,7 +123,7 @@ func CompactOnCachedPrefix(ctx context.Context, prep CompactionPreparation, requ
 		return nil, nil
 	}
 	instruction := ai.UserMessage{
-		Content:   ai.UserContentBlocks{ai.TextContent{Text: cachedPrefixInstruction(keptQuote, prep.IsSplitTurn, prep.PreviousSummary != "", customInstructions)}},
+		Content:   ai.UserContentBlocks{ai.TextContent{Text: cachedPrefixInstruction(keptQuote, prep.FirstKeptEntryID != "", prep.IsSplitTurn, prep.PreviousSummary != "", customInstructions)}},
 		Timestamp: time.Now().UnixMilli(),
 	}
 	transcript := ai.NormalizeContext(ai.Context{Messages: append(slices.Clip(request.Messages), instruction)})
@@ -114,7 +154,7 @@ func CompactOnCachedPrefix(ctx context.Context, prep CompactionPreparation, requ
 	}
 	reasoning := options.Thinking != ""
 	switch {
-	case response.StopReason == ai.StopReasonError && !ai.IsContextOverflow(response, 0):
+	case response.StopReason == ai.StopReasonError && !ai.IsContextOverflow(response, 0) && !isCachedPrefixFallbackError(response.ErrorMessage):
 		detail := response.ErrorMessage
 		if detail == "" {
 			detail = "Unknown error"

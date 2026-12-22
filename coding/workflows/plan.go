@@ -204,7 +204,7 @@ func (c *Controller) checkPlanToolCall(toolName string, input map[string]any) (b
 		return false, ""
 	}
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "edit", "write", "powershell":
+	case "edit", "write", "powershell", "write_stdin":
 		return true, fmt.Sprintf("Tool %q is blocked while /plan read-only mode is active. Finalize your plan with plan_update and wait for user approval.", toolName)
 	case "define_subagent":
 		// µPi: allow defining strictly read-only ad-hoc subagent roles during /plan (and /plan + /deep);
@@ -228,6 +228,9 @@ func (c *Controller) checkPlanToolCall(toolName string, input map[string]any) (b
 			}
 		}
 	case "bash":
+		if tty, _ := input["tty"].(bool); tty {
+			return true, "Interactive PTY sessions (bash tty:true) are blocked while /plan read-only mode is active. Only read-only inspection commands are allowed."
+		}
 		cmd, _ := input["command"].(string)
 		if !subagents.IsSafeReadOnlyBash(cmd) {
 			return true, fmt.Sprintf("Mutating bash command %q is blocked in /plan read-only mode. Only read-only inspection commands are allowed.", cmd)

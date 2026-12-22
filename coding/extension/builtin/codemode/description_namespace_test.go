@@ -53,7 +53,7 @@ func TestCodemodePromptContributionAndSchemaAreTheLeanerOnes(t *testing.T) {
 	if want := "Run JavaScript that calls other tools"; definition.PromptSnippet != want {
 		t.Errorf("PromptSnippet = %q, want %q", definition.PromptSnippet, want)
 	}
-	if want := []string{"Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls."}; !reflect.DeepEqual(definition.PromptGuidelines, want) {
+	if want := []string{"Use codemode for chaining tool calls, filtering large output, or batching many calls (Promise.allSettled); direct multi-call responses are fine for a few simple edits or checks."}; !reflect.DeepEqual(definition.PromptGuidelines, want) {
 		t.Errorf("PromptGuidelines = %q, want %q", definition.PromptGuidelines, want)
 	}
 	var schema struct {

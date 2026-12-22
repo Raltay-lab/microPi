@@ -114,6 +114,7 @@ type Library struct {
 	defaultPool  int
 
 	mu         sync.Mutex
+	closed     bool
 	engine     *docsearch.Engine
 	citesMtime time.Time
 	cites      *Citations
@@ -147,6 +148,7 @@ func (l *Library) StatePath() string { return filepath.Join(l.dataDir, "state.js
 // Close releases the underlying docsearch.Engine if it was started.
 func (l *Library) Close() error {
 	l.mu.Lock()
+	l.closed = true
 	eng := l.engine
 	l.engine = nil
 	l.mu.Unlock()
@@ -159,6 +161,9 @@ func (l *Library) Close() error {
 func (l *Library) ensureEngine() *docsearch.Engine {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
 	if l.engine == nil {
 		_ = os.MkdirAll(l.corpusDir, 0o755)
 		l.engine = docsearch.NewEngineWithOptions(docsearch.EngineOptions{
@@ -185,7 +190,9 @@ func (l *Library) ReloadCitations() *Citations {
 
 // Rebuild triggers an asynchronous full index rebuild (folding in harvested papers).
 func (l *Library) Rebuild() {
-	l.ensureEngine().Rebuild()
+	if eng := l.ensureEngine(); eng != nil {
+		eng.Rebuild()
+	}
 }
 
 // Stats returns docsearch engine stats if the engine is loaded.
@@ -236,6 +243,9 @@ func (l *Library) Search(ctx context.Context, q Query) (Answer, error) {
 		q.K = 10
 	}
 	eng := l.ensureEngine()
+	if eng == nil {
+		return Answer{}, fmt.Errorf("arXiv library is closed")
+	}
 	cites := l.ReloadCitations()
 	prior := l.defaultPrior
 	if q.Prior != nil {

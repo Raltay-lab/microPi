@@ -52,6 +52,24 @@ const (
 	ReportedMessage ReportedBy = "message"
 )
 
+// KillOrigin identifies what initiated termination of a background job.
+type KillOrigin string
+
+const (
+	KillOriginHarnessTimeout  KillOrigin = "harness_timeout"
+	KillOriginManualKill      KillOrigin = "manual_kill"
+	KillOriginSessionDispose  KillOrigin = "session_dispose"
+	KillOriginHarnessShutdown KillOrigin = "harness_shutdown"
+	KillOriginExternalSignal  KillOrigin = "external_signal"
+)
+
+// EndDetails carries optional structured termination metadata for an ended job.
+type EndDetails struct {
+	KillOrigin KillOrigin
+	Signal     string
+	Error      string
+}
+
 const (
 	// BackgroundJobMessageType is the customType of the message reporting ended jobs.
 	BackgroundJobMessageType = "background-job"
@@ -106,6 +124,9 @@ type Job struct {
 	EndedAt        *time.Time
 	Tail           string
 	ReportedBy     ReportedBy
+	KillOrigin     KillOrigin `json:"killOrigin,omitempty"`
+	Signal         string     `json:"signal,omitempty"`
+	Error          string     `json:"error,omitempty"`
 	// PendingAddressed holds hub messages addressed to this agent that no scoped take has claimed yet.
 	// µPi: 'Hardened wait' D6: an addressed SendMessage records the message here so the recipient's
 	// next scoped wait can claim it; inbox delivery is separate and unchanged.
@@ -155,7 +176,15 @@ func (h *JobHandle) End(status JobStatus, exitCode *int, tail string) {
 	if h == nil || h.mgr == nil || h.Job == nil {
 		return
 	}
-	h.mgr.endJob(h.Job.ID, status, exitCode, tail)
+	h.mgr.endJob(h.Job.ID, status, exitCode, tail, EndDetails{})
+}
+
+// EndWithDetails marks the job as finished with the given status, exit code, tail, and structured metadata.
+func (h *JobHandle) EndWithDetails(status JobStatus, exitCode *int, tail string, details EndDetails) {
+	if h == nil || h.mgr == nil || h.Job == nil {
+		return
+	}
+	h.mgr.endJob(h.Job.ID, status, exitCode, tail, details)
 }
 
 // Event is emitted on job start, update, end, or hub message delivery.
@@ -201,7 +230,8 @@ type Manager struct {
 	mu           sync.Mutex
 	jobs         []*Job
 	specs        map[string]JobSpec
-	killing      map[string]bool
+	killing      map[string]KillOrigin
+	endChs       map[string]chan struct{}
 	listeners    map[int]func(Event)
 	nextLisID    int
 	waiters      map[*waiterEntry]struct{}
@@ -226,7 +256,8 @@ func (m *Manager) settleDuration() time.Duration {
 func NewManager() *Manager {
 	return &Manager{
 		specs:        make(map[string]JobSpec),
-		killing:      make(map[string]bool),
+		killing:      make(map[string]KillOrigin),
+		endChs:       make(map[string]chan struct{}),
 		listeners:    make(map[int]func(Event)),
 		waiters:      make(map[*waiterEntry]struct{}),
 		lastActivity: make(map[string]ActivitySample),
@@ -288,6 +319,10 @@ func (m *Manager) Add(spec JobSpec, backgroundedAt time.Time) *JobHandle {
 	}
 	m.jobs = append(m.jobs, job)
 	m.specs[id] = spec
+	if m.endChs == nil {
+		m.endChs = make(map[string]chan struct{})
+	}
+	m.endChs[id] = make(chan struct{})
 	if hasInitActivity {
 		if m.lastActivity == nil {
 			m.lastActivity = make(map[string]ActivitySample)
@@ -304,7 +339,32 @@ func (m *Manager) Add(spec JobSpec, backgroundedAt time.Time) *JobHandle {
 	return &JobHandle{Job: job, mgr: m}
 }
 
-func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string) {
+func signalNameFromExitCode(code int) string {
+	switch code {
+	case 129:
+		return "SIGHUP"
+	case 130:
+		return "SIGINT"
+	case 131:
+		return "SIGQUIT"
+	case 134:
+		return "SIGABRT"
+	case 137:
+		return "SIGKILL"
+	case 139:
+		return "SIGSEGV"
+	case 141:
+		return "SIGPIPE"
+	case 142:
+		return "SIGALRM"
+	case 143:
+		return "SIGTERM"
+	default:
+		return ""
+	}
+}
+
+func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string, details EndDetails) {
 	m.mu.Lock()
 	var target *Job
 	for _, j := range m.jobs {
@@ -317,9 +377,18 @@ func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string
 		m.mu.Unlock()
 		return
 	}
-	if m.killing[id] {
+	if origin, killed := m.killing[id]; killed {
 		delete(m.killing, id)
 		status = StatusKilled
+		if details.KillOrigin == "" {
+			details.KillOrigin = origin
+		}
+	}
+	if status == StatusTimedOut && details.KillOrigin == "" {
+		details.KillOrigin = KillOriginHarnessTimeout
+	}
+	if details.Signal == "" && status != StatusDone && exitCode != nil {
+		details.Signal = signalNameFromExitCode(*exitCode)
 	}
 	now := time.Now()
 	target.Status = status
@@ -327,8 +396,16 @@ func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string
 	target.EndedAt = &now
 	target.Tail = tail
 	target.PendingReport = ""
+	target.KillOrigin = details.KillOrigin
+	target.Signal = details.Signal
+	target.Error = details.Error
 	delete(m.specs, id)
 	delete(m.lastActivity, id)
+	var endCh chan struct{}
+	if ch, ok := m.endChs[id]; ok {
+		endCh = ch
+		delete(m.endChs, id)
+	}
 	m.pruneLocked()
 	lis := m.copyListenersLocked()
 	snap := *target
@@ -337,6 +414,9 @@ func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string
 	waiters := m.waitersForJobLocked(target)
 	m.mu.Unlock()
 
+	if endCh != nil {
+		close(endCh)
+	}
 	for _, fn := range lis {
 		fn(Event{Type: "end", Job: snap})
 	}
@@ -439,15 +519,40 @@ func (m *Manager) Output(id string) string {
 	return tail
 }
 
-// Kill stops a running or idle job/subagent by ID.
+// SetPID updates the recorded PID for an active job (for example, when OnSpawn fires after auto-backgrounding).
+func (m *Manager) SetPID(id string, pid int) {
+	if pid <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		if j.ID == id {
+			j.PID = pid
+			break
+		}
+	}
+}
+
+// Kill stops a running or idle job/subagent by ID with manual_kill attribution.
 func (m *Manager) Kill(id string) bool {
+	return m.KillWithOrigin(id, KillOriginManualKill)
+}
+
+// KillWithOrigin stops a running or idle job/subagent by ID and records the kill origin.
+func (m *Manager) KillWithOrigin(id string, origin KillOrigin) bool {
 	m.mu.Lock()
 	spec, ok := m.specs[id]
 	if !ok {
 		m.mu.Unlock()
 		return false
 	}
-	m.killing[id] = true
+	if origin == "" {
+		origin = KillOriginManualKill
+	}
+	if _, already := m.killing[id]; !already {
+		m.killing[id] = origin
+	}
 	m.mu.Unlock()
 	if spec.Kill != nil {
 		spec.Kill()
@@ -455,18 +560,45 @@ func (m *Manager) Kill(id string) bool {
 	return true
 }
 
-// KillAll stops every non-terminal job and subagent.
+const killAllWaitTimeout = 2 * time.Second
+
+// KillAll stops every non-terminal job and subagent with session_dispose attribution,
+// waiting briefly for killed jobs to finish cleanup.
 func (m *Manager) KillAll() {
+	m.KillAllWithOrigin(KillOriginSessionDispose)
+}
+
+// KillAllWithOrigin stops every non-terminal job and subagent with the given origin
+// and waits briefly for killed jobs with a Kill callback to reach a terminal state.
+func (m *Manager) KillAllWithOrigin(origin KillOrigin) {
 	m.mu.Lock()
-	ids := make([]string, 0, len(m.specs))
+	var ids []string
+	var waitChs []chan struct{}
 	for _, j := range m.jobs {
 		if !j.Status.IsTerminal() {
 			ids = append(ids, j.ID)
+			if spec, ok := m.specs[j.ID]; ok && spec.Kill != nil {
+				if ch, has := m.endChs[j.ID]; has {
+					waitChs = append(waitChs, ch)
+				}
+			}
 		}
 	}
 	m.mu.Unlock()
 	for _, id := range ids {
-		m.Kill(id)
+		m.KillWithOrigin(id, origin)
+	}
+	if len(waitChs) == 0 {
+		return
+	}
+	timer := time.NewTimer(killAllWaitTimeout)
+	defer timer.Stop()
+	for _, ch := range waitChs {
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		}
 	}
 }
 
@@ -882,14 +1014,41 @@ func describeEnd(job Job) string {
 	after := formatSeconds(end.Sub(job.StartedAt))
 	switch job.Status {
 	case StatusKilled:
+		var meta []string
+		if job.KillOrigin != "" {
+			meta = append(meta, "origin: "+string(job.KillOrigin))
+		}
+		if job.Signal != "" {
+			meta = append(meta, job.Signal)
+		}
+		if len(meta) > 0 {
+			return "was stopped (" + strings.Join(meta, ", ") + ") after " + after
+		}
 		return "was stopped after " + after
 	case StatusTimedOut:
 		return "was stopped by its timeout after " + after
 	default:
 		if job.ExitCode == nil {
+			if job.Error != "" {
+				return "failed (" + job.Error + ") after " + after
+			}
 			return "ended without an exit code after " + after
 		}
-		return fmt.Sprintf("ended with exit code %d after %s", *job.ExitCode, after)
+		base := fmt.Sprintf("ended with exit code %d", *job.ExitCode)
+		var meta []string
+		if job.Signal != "" {
+			meta = append(meta, job.Signal)
+		}
+		if job.KillOrigin != "" {
+			meta = append(meta, "origin: "+string(job.KillOrigin))
+		}
+		if len(meta) > 0 {
+			base += " (" + strings.Join(meta, ", ") + ")"
+		}
+		if job.Error != "" {
+			base += " (" + job.Error + ")"
+		}
+		return base + " after " + after
 	}
 }
 

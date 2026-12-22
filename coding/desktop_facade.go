@@ -268,6 +268,7 @@ type TeamTaskSnapshot struct {
 type TeamworkSnapshot struct {
 	Active            bool               `json:"active"`
 	Paused            bool               `json:"paused,omitempty"`
+	VictoryConfirmed  bool               `json:"victoryConfirmed,omitempty"`
 	OriginalObjective string             `json:"originalObjective,omitempty"`
 	Objective         string             `json:"objective,omitempty"`
 	OrchestratorID    string             `json:"orchestratorId,omitempty"`

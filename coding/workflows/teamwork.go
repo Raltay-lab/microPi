@@ -16,13 +16,76 @@ import (
 
 const sentinelPrompt = `[WORKFLOW: /teamwork SENTINEL MODE — 4-PHASE GATED TOPOLOGY]
 You are the lightweight Sentinel (User-Liaison) in a 4-phase gated /teamwork topology:
-- Tier 1 (You / Sentinel): Record ORIGINAL_REQUEST.md, clarify ambiguous requirements via ask_question (unless [skip-interview]), report concise milestone updates to the user, relay instructions to the Orchestrator via send_message, and run an independent team_victory_audit BEFORE reporting completion. You NEVER edit project files or run mutating bash directly (blocked).
-- Tier 2 (Orchestrator subagent): Runs Phase 0 Survey (parallel read-only research explorers -> PROJECT.md with exclusive file ownership per wave), Phase 1 implementation waves, Phase 2 adversarial verification gates (reviewer + challenger + auditor recorded via team_gate_record; unanimous PASS required before team_merge_worktree), and Phase 3 handoff to Sentinel.
+- Tier 1 (You / Sentinel): ORIGINAL_REQUEST.md is written automatically by the harness when /teamwork starts. Clarify ambiguous requirements via ask_question (unless [skip-interview]), report concise milestone updates to the user, relay instructions to the Orchestrator via send_message, and run an independent team_victory_audit BEFORE reporting completion. You NEVER edit project files or run mutating bash directly (blocked).
+- Tier 2 (Orchestrator subagent): Runs Phase 0 Survey (parallel read-only research explorers -> task decomposition on the shared task board with exclusive file ownership per wave), Phase 1 implementation waves, Phase 2 adversarial verification gates (verifier as role="reviewer", challenger, and auditor recorded via team_gate_record; unanimous PASS required before team_merge_worktree), and Phase 3 handoff to Sentinel.
 - Tier 3 (Workers): research, architect, implementer (isolated git worktrees), challenger, verifier, auditor.
 
 CRITICAL: Do NOT declare completion to the user until you have run team_victory_audit and its result reports VICTORY CONFIRMED. Do NOT poll the Orchestrator in a loop — reports arrive automatically over the Hub mailbox.`
 
 const maxTeamworkRestarts = 3
+
+func roleAllowsBashChain(spec subagents.RoleSpec, ok bool) bool {
+	if !ok {
+		return false
+	}
+	return !spec.ReadOnlyBash && (spec.EnableWrite || spec.AllowTestBash)
+}
+
+func (c *Controller) teamworkExtraChildTools(mgr *subagents.Manager, agentID, role, agentType string) []extension.ToolDefinition {
+	author := strings.TrimSpace(role)
+	if author == "" {
+		author = agentID
+	}
+	rt := strings.ToLower(strings.TrimSpace(agentType))
+	if rt == "" {
+		rt = strings.ToLower(strings.TrimSpace(role))
+	}
+	var roleSpec subagents.RoleSpec
+	roleOK := false
+	if mgr != nil {
+		roleSpec, roleOK = mgr.ResolveRole(rt)
+	}
+	canBashChain := roleAllowsBashChain(roleSpec, roleOK)
+
+	// µPi: expose shared agent communication board tools to both /teamwork and /swarm child workers,
+	// and bash_chain only to roles allowed to run mutating/test bash.
+	if c.isSwarmActive() {
+		tools := []extension.ToolDefinition{
+			c.makeBoardPostTool(author),
+			c.makeBoardReadTool(),
+		}
+		if canBashChain {
+			tools = append(tools, c.makeBashChainTool())
+		}
+		return tools
+	}
+	if !c.isTeamworkActive() {
+		return nil
+	}
+	switch rt {
+	case "orchestrator":
+		return []extension.ToolDefinition{
+			c.makeTeamTaskCreateTool(),
+			c.makeTeamTaskUpdateTool(agentID),
+			c.makeTeamTaskListTool(),
+			c.makeTeamGateRecordTool(agentID),
+			c.makeTeamMergeWorktreeTool(agentID),
+			c.makeBoardPostTool("orchestrator"),
+			c.makeBoardReadTool(),
+		}
+	default:
+		tools := []extension.ToolDefinition{
+			c.makeTeamTaskListTool(),
+			c.makeTeamTaskUpdateTool(agentID),
+			c.makeBoardPostTool(author),
+			c.makeBoardReadTool(),
+		}
+		if canBashChain {
+			tools = append(tools, c.makeBashChainTool())
+		}
+		return tools
+	}
+}
 
 func (c *Controller) ensureTeamworkChildToolsRegistered() {
 	if c.sess == nil {
@@ -34,46 +97,7 @@ func (c *Controller) ensureTeamworkChildToolsRegistered() {
 	}
 	c.teamworkToolsOnce.Do(func() {
 		mgr.RegisterExtraChildToolProvider(func(agentID, role, agentType string) []extension.ToolDefinition {
-			author := strings.TrimSpace(role)
-			if author == "" {
-				author = agentID
-			}
-			// µPi: expose shared agent communication board tools and bash_chain to both /teamwork and /swarm child workers.
-			if c.isSwarmActive() {
-				return []extension.ToolDefinition{
-					c.makeBoardPostTool(author),
-					c.makeBoardReadTool(),
-					c.makeBashChainTool(),
-				}
-			}
-			if !c.isTeamworkActive() {
-				return nil
-			}
-			rt := strings.ToLower(strings.TrimSpace(agentType))
-			if rt == "" {
-				rt = strings.ToLower(strings.TrimSpace(role))
-			}
-			switch rt {
-			case "orchestrator":
-				return []extension.ToolDefinition{
-					c.makeTeamTaskCreateTool(),
-					c.makeTeamTaskUpdateTool(agentID),
-					c.makeTeamTaskListTool(),
-					c.makeTeamGateRecordTool(agentID),
-					c.makeTeamMergeWorktreeTool(),
-					c.makeBoardPostTool("orchestrator"),
-					c.makeBoardReadTool(),
-				}
-			default:
-				return []extension.ToolDefinition{
-					c.makeTeamTaskListTool(),
-					c.makeTeamTaskUpdateTool(agentID),
-					c.makeTeamGateRecordTool(agentID),
-					c.makeBoardPostTool(author),
-					c.makeBoardReadTool(),
-					c.makeBashChainTool(),
-				}
-			}
+			return c.teamworkExtraChildTools(mgr, agentID, role, agentType)
 		})
 	})
 }
@@ -135,6 +159,7 @@ func (c *Controller) startTeamwork(ctx context.Context, objective string, seedSt
 		return errors.New("subagent hub is unavailable")
 	}
 	c.deactivateOtherModes("teamwork")
+	c.ensureTeamworkChildToolsRegistered()
 	cfg := c.config().Teamwork
 
 	// Stop any prior watchdog before starting a new teamwork session.
@@ -214,7 +239,7 @@ func buildOrchestratorPrompt(objective, boardPath, runDir, planPath string, task
 	fmt.Fprintf(&b, "Original Objective (immutable — deliver EVERY requirement, do NOT shrink scope): %s\n", objective)
 	fmt.Fprintf(&b, "Shared Task Board Artifact: %s\n", boardPath)
 	if runDir != "" {
-		fmt.Fprintf(&b, "Run Directory (ORIGINAL_REQUEST.md, PROJECT.md, GATE_STATUS.md): %s\n", runDir)
+		fmt.Fprintf(&b, "Run Directory (ORIGINAL_REQUEST.md, GATE_STATUS.md): %s\n", runDir)
 	}
 	if strings.TrimSpace(planPath) != "" {
 		fmt.Fprintf(&b, "Approved Plan Artifact (read this first instead of re-exploring from scratch): %s\n", strings.TrimSpace(planPath))
@@ -226,7 +251,11 @@ func buildOrchestratorPrompt(objective, boardPath, runDir, planPath string, task
 	b.WriteString(`4-Phase Protocol:
 - Phase 0 (Survey & Plan): If no approved plan exists, spawn parallel read-only research explorers to inspect the codebase, then decompose work into small vertical slices with exclusive file ownership per wave using team_task_create.
 - Phase 1 (Implementation Waves): Spawn parallel implementer workers (workspace: "worktree" for isolated edits; use a fresh worker on retry iterations). Encourage workers to share findings, contracts, and warnings via board_post / board_read.
-- Phase 2 (Adversarial Verification Gate): For each milestone, run independent verifier (role="reviewer"), challenger (role="challenger"), and auditor (role="auditor") subagents with verdict: true and wait: true, and record each returned verdict.decision via team_gate_record: pass -> APPROVE (CLEAN for the auditor), fail or no verdict -> REJECT (FAIL for the auditor). Only integrate via team_merge_worktree after unanimous 3-role gate PASS.
+- Phase 2 (Adversarial Verification Gate): For each milestone, invoke three independent judges with verdict: true and wait: true:
+  * invoke_subagent(type_name: "verifier", verdict: true, wait: true) — record via team_gate_record with role: "reviewer" (pass -> "APPROVE", fail or no verdict -> "REJECT").
+  * invoke_subagent(type_name: "challenger", verdict: true, wait: true) — record via team_gate_record with role: "challenger" (pass -> "APPROVE", fail or no verdict -> "REJECT").
+  * invoke_subagent(type_name: "auditor", verdict: true, wait: true) — record via team_gate_record with role: "auditor" (pass -> "CLEAN", fail or no verdict -> "FAIL").
+  Only integrate via team_merge_worktree(subagent_id: ..., milestone: "<M#>", skip_verify: true, ...) after unanimous 3-role gate PASS for that milestone.
 - Phase 3 (Handoff to Sentinel): Ensure every task on the board is marked "done", then report concise milestone updates and the final verified completion claim back to the Sentinel via send_message(recipient: "root", ...) so the Sentinel can run the independent Victory Audit.`)
 	return b.String()
 }
@@ -712,6 +741,7 @@ func (c *Controller) resumeTeamwork(ctx context.Context) error {
 	c.mu.Unlock()
 
 	c.deactivateOtherModes("teamwork")
+	c.ensureTeamworkChildToolsRegistered()
 	c.stopTeamworkWatchdog()
 	cfg := c.config().Teamwork
 
@@ -992,20 +1022,24 @@ func (c *Controller) makeTeamTaskListTool() extension.ToolDefinition {
 	}
 }
 
-func (c *Controller) makeTeamMergeWorktreeTool() extension.ToolDefinition {
+func (c *Controller) makeTeamMergeWorktreeTool(callerID string) extension.ToolDefinition {
+	senderID := strings.TrimSpace(callerID)
+	if senderID == "" {
+		senderID = jobs.RootAgentID
+	}
 	return extension.ToolDefinition{
 		Name:          "team_merge_worktree",
 		Label:         "team_merge_worktree",
-		Description:   "Verify and squash-merge an implementer subagent's isolated git worktree branch back into the main branch, then clean up the worktree. On merge conflict, preserves the worktree and escalates to the user via ask_question.",
+		Description:   "Verify and squash-merge an implementer subagent's isolated git worktree branch back into the main branch, then clean up the worktree. On merge conflict, preserves the worktree and prompts the user interactively (when UI is available).",
 		PromptSnippet: "Verify and squash-merge a worker subagent's git worktree branch into main.",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
 				"subagent_id": { "type": "string", "description": "Subagent ID (e.g. sub2) owning the worktree." },
 				"task_id": { "type": "string", "description": "Optional task board ID (e.g. T1) to mark done on clean merge or blocked on conflict." },
-				"milestone": { "type": "string", "description": "Optional milestone ID (e.g. M1) whose passed 3-role gate authorizes skip_verify." },
+				"milestone": { "type": "string", "description": "Milestone ID (e.g. M1) whose passed 3-role gate authorizes skip_verify (required when skip_verify is true)." },
 				"commit_message": { "type": "string", "description": "Commit message for the squash merge." },
-				"skip_verify": { "type": "boolean", "description": "Skip running verifier subagent before merging (ONLY allowed after a unanimous passed 3-role gate in GATE_STATUS.md)." }
+				"skip_verify": { "type": "boolean", "description": "Skip running verifier subagent before merging (ONLY allowed with a non-empty milestone that has a unanimous passed 3-role gate in GATE_STATUS.md)." }
 			},
 			"required": ["subagent_id"]
 		}`),
@@ -1033,20 +1067,34 @@ func (c *Controller) makeTeamMergeWorktreeTool() extension.ToolDefinition {
 				return extension.AgentToolResult{}, fmt.Errorf("subagent %q does not have an active worktree", input.SubagentID)
 			}
 
-			// µPi: Option A — skip_verify=true is only honored when a unanimous 3-role gate
-			// (reviewer APPROVE + challenger APPROVE + auditor CLEAN) has passed in GATE_STATUS.md.
+			// µPi: Option A — skip_verify=true requires an explicit non-empty milestone with a unanimous
+			// passed 3-role gate (reviewer APPROVE + challenger APPROVE + auditor CLEAN) in GATE_STATUS.md.
 			if input.SkipVerify {
+				ms := strings.TrimSpace(input.Milestone)
+				if ms == "" {
+					c.updateTaskStatus(input.TaskID, "review", "Merge blocked: skip_verify requires a non-empty milestone")
+					return textResult(
+						"Merge blocked: skip_verify=true requires a non-empty milestone whose unanimous passed 3-role gate (reviewer APPROVE + challenger APPROVE + auditor CLEAN) is recorded via team_gate_record. Specify milestone or omit skip_verify so the merge verifier runs.",
+						map[string]any{"verified": false, "reason": "missing_milestone"},
+					), nil
+				}
 				c.mu.Lock()
-				hasGate := c.teamwork != nil && c.teamwork.gates != nil && c.teamwork.gates.HasPassedGate(input.Milestone)
+				hasGate := c.teamwork != nil && c.teamwork.gates != nil && c.teamwork.gates.HasPassedGate(ms)
 				c.mu.Unlock()
 				if !hasGate {
-					c.updateTaskStatus(input.TaskID, "review", "Merge blocked: skip_verify requires a passed 3-role gate in GATE_STATUS.md")
+					c.updateTaskStatus(input.TaskID, "review", fmt.Sprintf("Merge blocked: skip_verify requires a passed 3-role gate for milestone %s in GATE_STATUS.md", ms))
 					return textResult(
-						"Merge blocked: skip_verify=true requires a unanimous passed 3-role gate (reviewer APPROVE + challenger APPROVE + auditor CLEAN) recorded via team_gate_record. Record the gate verdicts first or omit skip_verify so the merge verifier runs.",
+						fmt.Sprintf("Merge blocked: skip_verify=true requires a unanimous passed 3-role gate for milestone %s (reviewer APPROVE + challenger APPROVE + auditor CLEAN) recorded via team_gate_record. Record the gate verdicts first or omit skip_verify so the merge verifier runs.", ms),
 						map[string]any{"verified": false, "reason": "missing_passed_gate"},
 					), nil
 				}
 			}
+
+			// Capture active teamwork pointer so an unlocked verifier cannot merge after /teamwork stopped or changed.
+			c.mu.Lock()
+			twPtr := c.teamwork
+			twActive := !c.disposed && twPtr != nil && twPtr.snap.Active
+			c.mu.Unlock()
 
 			// Optional verifier gate before merging (runs in worktree CWD and fails closed).
 			if !input.SkipVerify {
@@ -1066,6 +1114,14 @@ func (c *Controller) makeTeamMergeWorktreeTool() extension.ToolDefinition {
 				if !vres.Verdict.Passed() {
 					c.updateTaskStatus(input.TaskID, "review", "Verifier rejected merge: "+truncateText(vres.VerdictExplanation(), 180))
 					return textResult("Merge blocked by verifier:\n"+vres.VerdictExplanation(), map[string]any{"verified": false, "verdict": vres.Verdict}), nil
+				}
+				if twActive {
+					c.mu.Lock()
+					stillActive := !c.disposed && c.teamwork == twPtr && c.teamwork != nil && c.teamwork.snap.Active
+					c.mu.Unlock()
+					if !stillActive {
+						return textResult("Merge aborted: /teamwork session changed or stopped while merge verifier was running.", map[string]any{"verified": true, "merged": false, "reason": "teamwork_changed"}), nil
+					}
 				}
 			}
 
@@ -1115,7 +1171,7 @@ func (c *Controller) makeTeamMergeWorktreeTool() extension.ToolDefinition {
 								mgr.ClearWorktree(input.SubagentID)
 							case "Ask implementer to rebase and retry":
 								rebaseMsg := fmt.Sprintf("Squash-merge of branch %s into main conflicted:\n%s\nPlease rebase/resolve conflicts inside worktree %s, re-run verification, and report back when ready.", branch, truncateText(res.ConflictOutput, 1200), wtPath)
-								if _, sendErr := mgr.SendMessage("root", input.SubagentID, rebaseMsg); sendErr != nil {
+								if _, sendErr := mgr.SendMessage(senderID, input.SubagentID, rebaseMsg); sendErr != nil {
 									userDecision += " (failed to notify implementer: " + sendErr.Error() + ")"
 								} else {
 									c.updateTaskStatus(input.TaskID, "in_progress", "Rebase requested on "+branch)

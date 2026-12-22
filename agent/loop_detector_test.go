@@ -379,7 +379,7 @@ func TestAgentLoop_LoopDetectorNudgeRecovery(t *testing.T) {
 			if um, ok := m.(ai.UserMessage); ok {
 				if blocks, ok := um.Content.(ai.UserContentBlocks); ok {
 					for _, b := range blocks {
-						if tc, ok := b.(ai.TextContent); ok && strings.Contains(tc.Text, "[Automatic µPi message: loop warning.") {
+						if tc, ok := b.(ai.TextContent); ok && strings.Contains(tc.Text, "[Automatic µPi message: loop warning]") {
 							hasWarning = true
 							sawLoopWarningHeader = true
 						}
@@ -423,7 +423,7 @@ func TestAgentLoop_LoopDetectorNudgeRecovery(t *testing.T) {
 		t.Fatalf("Send returned unexpected error: %v", err)
 	}
 	if !sawLoopWarningHeader {
-		t.Fatal("provider did not receive [Automatic µPi message: loop warning.] header")
+		t.Fatal("provider did not receive [Automatic µPi message: loop warning] header")
 	}
 	if requestCount != 5 {
 		t.Fatalf("requestCount = %d, want 5 (3 failing edits + 1 recovery read + 1 final answer; saves 45 turns vs MaxTurns=50)", requestCount)

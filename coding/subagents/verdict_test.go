@@ -432,3 +432,124 @@ func TestManagerLastVerdict(t *testing.T) {
 		t.Fatalf("mgr.LastVerdict(%q) = (%+v, %v), want pass/'All citations verified.'", res.ID, got, ok)
 	}
 }
+
+// µPi: C3 regression — InvokeAndWait must hold *subagentInstance directly so fast OneShot judges
+// that exit and delete themselves from m.instances never lose their Verdict, Output, or Error.
+func TestInvokeAndWaitFastOneShotRetainsVerdict(t *testing.T) {
+	script := &verdictScript{handler: func(transcript ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		return verdictCall("v1", "pass", "fast one-shot verified")
+	}}
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	mgr := ForSession(rootSess)
+	for i := 0; i < 15; i++ {
+		res, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+			TypeName:     "auditor",
+			Role:         "Fast Judge",
+			Prompt:       "quick check",
+			OneShot:      true,
+			SilentParent: true,
+			Verdict:      true,
+		})
+		if err != nil {
+			t.Fatalf("iter %d: InvokeAndWait: %v", i, err)
+		}
+		if !res.Verdict.Passed() || res.Output != "[verdict: pass] fast one-shot verified" {
+			t.Fatalf("iter %d: lost verdict/output: %+v", i, res)
+		}
+	}
+}
+
+// µPi: H5 regression — verdict batched with other tool calls must still end the judge turn
+// with zero additional model calls, and block further tool calls once the verdict is recorded.
+func TestVerdictToolBatchedWithOtherToolEndsTurn(t *testing.T) {
+	cases := []struct {
+		name         string
+		verdictFirst bool
+	}{
+		{name: "read then verdict", verdictFirst: false},
+		{name: "verdict then read", verdictFirst: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var modelCalls atomic.Int32
+			script := &verdictScript{handler: func(transcript ai.TranscriptContext, callNum int) []ai.AssistantContentBlock {
+				modelCalls.Add(1)
+				if callNum > 1 {
+					return []ai.AssistantContentBlock{ai.TextContent{Text: "must not be called after verdict"}}
+				}
+				readCall := ai.ToolCall{ID: "r1", Name: "send_message", Arguments: map[string]any{"recipient": "root", "message": "side note"}}
+				vCall := ai.ToolCall{ID: "v1", Name: "verdict", Arguments: map[string]any{"decision": "pass", "summary": "batched pass"}}
+				if tc.verdictFirst {
+					return []ai.AssistantContentBlock{vCall, readCall}
+				}
+				return []ai.AssistantContentBlock{readCall, vCall}
+			}}
+			rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+			res, err := ForSession(rootSess).InvokeAndWait(context.Background(), InvokeSpec{
+				TypeName:     "auditor",
+				Role:         "Batched Judge",
+				Prompt:       "audit with batch",
+				OneShot:      true,
+				SilentParent: true,
+				Verdict:      true,
+			})
+			if err != nil {
+				t.Fatalf("InvokeAndWait: %v", err)
+			}
+			if !res.Verdict.Passed() {
+				t.Fatalf("expected pass verdict, got %+v", res)
+			}
+			if got := modelCalls.Load(); got != 1 {
+				t.Fatalf("model called %d times, want 1 (verdict must end turn even when batched)", got)
+			}
+		})
+	}
+}
+
+// µPi: H5 regression — custom roles with explicit tools: [...] still get send_message and
+// (when spec.Verdict is true) verdict in both normal and fork mode.
+func TestVerdictToolCustomRoleAllowlist(t *testing.T) {
+	script := &verdictScript{handler: func(transcript ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		if strings.Contains(ai.GetCurrentSystemPrompt(transcript.Messages()), "Judge mode:") || strings.Contains(lastUserText(transcript), "<subagent-fork-context>") {
+			return verdictCall("v1", "pass", "custom role verdict ok")
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "parent turn complete"}}
+	}}
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	if _, err := rootSess.Send(context.Background(), "seed parent turn"); err != nil {
+		t.Fatalf("parent turn: %v", err)
+	}
+	mgr := ForSession(rootSess)
+	if err := mgr.DefineRole(RoleSpec{
+		Name:         "custom-narrow-judge",
+		Description:  "Narrow judge",
+		SystemPrompt: "Judge strictly.",
+		Tools:        []string{"read"},
+		ReadOnlyBash: true,
+	}); err != nil {
+		t.Fatalf("DefineRole: %v", err)
+	}
+	for _, fork := range []bool{false, true} {
+		mode := "non-fork"
+		if fork {
+			mode = "fork"
+		}
+		t.Run(mode, func(t *testing.T) {
+			res, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+				TypeName:     "custom-narrow-judge",
+				Role:         "Narrow Judge",
+				Prompt:       "audit with narrow allowlist",
+				Fork:         fork,
+				OneShot:      true,
+				SilentParent: true,
+				Verdict:      true,
+			})
+			if err != nil {
+				t.Fatalf("InvokeAndWait (%s): %v", mode, err)
+			}
+			if !res.Verdict.Passed() {
+				t.Fatalf("%s: expected pass verdict with explicit tools allowlist, got %+v", mode, res)
+			}
+		})
+	}
+}

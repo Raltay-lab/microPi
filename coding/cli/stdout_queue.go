@@ -4,19 +4,31 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 // pig additive (D112): maxRetainedStdoutBatch bounds the buffer the writer keeps between batches (golang/go#23199).
 const maxRetainedStdoutBatch = 256 << 10
 
+// maxStdoutQueueBytes bounds pending queued output bytes per stdoutQueue so a stalled non-reading client cannot OOM the server.
+const maxStdoutQueueBytes = 64 << 20
+
+// errStdoutQueueOverflow is reported once when queued output exceeds maxStdoutQueueBytes.
+var errStdoutQueueOverflow = errors.New("stdout queue exceeded maximum buffered bytes")
+
+// stdoutConnWriteTimeout bounds each socket write on transports supporting SetWriteDeadline.
+var stdoutConnWriteTimeout = 30 * time.Second
+
 // stdoutQueue is output-guard.ts's raw stdout tail: writeRawStdout appends a serialized chunk and returns at once, one writer drains the chunks in order, and waitForRawStdoutBackpressure resolves when the tail is empty. A Session listener therefore never blocks on a slow or stopped stdout reader. A failed write stops output and reports once, as the tail's catch calls process.exit(1).
 //
 // The chunks pending when the writer takes its turn are one write of their concatenation, the byte stream that one write per chunk produces. The writer is one goroutine that lives from the first chunk until Close, not one per burst of chunks.
 type stdoutQueue struct {
-	w       io.Writer
-	onError func(error)
+	w          io.Writer
+	onError    func(error)
+	maxPending int
 
 	mu sync.Mutex
 	// wake parks the writer while no chunk is pending.
@@ -32,10 +44,26 @@ type stdoutQueue struct {
 	changed chan struct{}
 }
 
+type writeDeadliner interface {
+	SetWriteDeadline(time.Time) error
+}
+
 func newStdoutQueue(w io.Writer, onError func(error)) *stdoutQueue {
-	q := &stdoutQueue{w: w, onError: onError}
+	q := &stdoutQueue{w: w, onError: onError, maxPending: maxStdoutQueueBytes}
 	q.wake = sync.NewCond(&q.mu)
 	return q
+}
+
+func (q *stdoutQueue) failLocked() bool {
+	if q.failed {
+		return false
+	}
+	q.failed = true
+	q.pending = nil
+	if !q.writing {
+		q.signalLocked()
+	}
+	return true
 }
 
 // Write enqueues a copy of p. It never blocks on the underlying writer.
@@ -44,8 +72,24 @@ func (q *stdoutQueue) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.failed {
+		q.mu.Unlock()
+		return len(p), nil
+	}
+	limit := q.maxPending
+	if limit <= 0 {
+		limit = maxStdoutQueueBytes
+	}
+	if len(q.pending)+len(p) > limit {
+		report := q.failLocked()
+		q.mu.Unlock()
+		// Wake a writer blocked in a socket write so the stalled connection unwinds promptly.
+		if conn, ok := q.w.(writeDeadliner); ok {
+			_ = conn.SetWriteDeadline(time.Now()) //portlint:allow clock a socket write deadline is a wall-clock bound on the peer, not session time
+		}
+		if report && q.onError != nil {
+			q.onError(errStdoutQueueOverflow)
+		}
 		return len(p), nil
 	}
 	if q.pending == nil && q.spare != nil {
@@ -59,11 +103,13 @@ func (q *stdoutQueue) Write(p []byte) (int, error) {
 	} else if q.parked {
 		q.wake.Signal()
 	}
+	q.mu.Unlock()
 	return len(p), nil
 }
 
 // drain is the writer goroutine: it writes everything pending in one call, and parks when nothing is. It returns after Close once the tail is empty.
 func (q *stdoutQueue) drain() {
+	conn, hasDeadline := q.w.(writeDeadliner)
 	q.mu.Lock()
 	for {
 		for len(q.pending) == 0 && !q.closing {
@@ -84,18 +130,17 @@ func (q *stdoutQueue) drain() {
 		}
 		q.writing = true
 		q.mu.Unlock()
+		if hasDeadline {
+			_ = conn.SetWriteDeadline(time.Now().Add(stdoutConnWriteTimeout)) //portlint:allow clock a socket write deadline is a wall-clock bound on the peer, not session time
+		}
 		_, err := q.w.Write(batch)
-		if err != nil {
-			q.mu.Lock()
-			q.failed = true
-			q.mu.Unlock()
-			if q.onError != nil {
-				q.onError(err)
-			}
+		if hasDeadline && err == nil {
+			_ = conn.SetWriteDeadline(time.Time{})
 		}
 		q.mu.Lock()
+		report := false
 		if err != nil {
-			q.pending = nil
+			report = q.failLocked()
 		}
 		if cap(batch) <= maxRetainedStdoutBatch {
 			q.spare = batch[:0]
@@ -104,6 +149,11 @@ func (q *stdoutQueue) drain() {
 			q.writing = false
 			q.signalLocked()
 		}
+		q.mu.Unlock()
+		if report && q.onError != nil {
+			q.onError(err)
+		}
+		q.mu.Lock()
 	}
 }
 

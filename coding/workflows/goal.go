@@ -227,10 +227,32 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 	c.mu.Unlock()
 	c.notify()
 
+	orig := strings.TrimSpace(snapCopy.OriginalObjective)
+	if orig == "" {
+		orig = strings.TrimSpace(snapCopy.Objective)
+	}
+	doneCount := 0
+	var openItems []string
+	for _, cr := range snapCopy.Criteria {
+		if cr.Done {
+			doneCount++
+		} else {
+			openItems = append(openItems, fmt.Sprintf("- [ ] (%s) %s", cr.ID, cr.Text))
+		}
+	}
 	var msg strings.Builder
-	fmt.Fprintf(&msg, "[/goal continuation — %s]\nThe goal is NOT complete yet because goal_complete has not passed independent verification.\n\n", formatGoalRound(snapCopy.Round, snapCopy.MaxRounds))
-	msg.WriteString(formatGoalPrompt(snapCopy))
-	msg.WriteString("\n\nContinue working autonomously toward the full Original User Request. Do NOT stop early, narrow scope, or defer remaining parts as follow-ups. Implement and verify every requirement, update progress via goal_update, mark every criterion done: true, and call goal_complete once genuinely complete.")
+	fmt.Fprintf(&msg, "[/goal continuation — %s]\nThe goal is NOT complete yet (goal_complete has not passed independent verification).\nOriginal Objective (immutable): %s\n", formatGoalRound(snapCopy.Round, snapCopy.MaxRounds), orig)
+	if len(snapCopy.Criteria) == 0 {
+		msg.WriteString("Status: 0 acceptance criteria registered. Define criteria and verify_commands via goal_update first.\n")
+	} else if len(openItems) > 0 {
+		fmt.Fprintf(&msg, "Progress: %d/%d criteria done. Remaining:\n%s\n", doneCount, len(snapCopy.Criteria), strings.Join(openItems, "\n"))
+	} else {
+		fmt.Fprintf(&msg, "Progress: all %d criteria marked done. Run goal_complete to verify and finish.\n", doneCount)
+	}
+	if len(snapCopy.VerifyCommands) > 0 {
+		fmt.Fprintf(&msg, "Verify Commands: %s\n", strings.Join(snapCopy.VerifyCommands, " ; "))
+	}
+	msg.WriteString("Continue autonomously without narrowing scope or deferring remaining work; update progress via goal_update and call goal_complete once verified (or emit [GOAL_BLOCKED] on its own line only for a genuine external blocker).")
 
 	cont := true
 	drafts := append([]extension.SessionBoundaryDraft(nil), evt.Entries...)
@@ -409,8 +431,8 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 	return extension.ToolDefinition{
 		Name:          "goal_complete",
 		Label:         "goal_complete",
-		Description:   "Attempt to finalize the active /goal. Runs all configured verification commands and invokes an independent read-only verifier subagent before marking the goal achieved.",
-		PromptSnippet: "Verify and finalize the active /goal (runs verify commands + independent verifier subagent).",
+		Description:   "Attempt to finalize the active /goal. Runs all configured verification commands and invokes an independent auditor subagent before marking the goal achieved.",
+		PromptSnippet: "Verify and finalize the active /goal (runs verify commands + independent auditor subagent).",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
@@ -438,9 +460,13 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 			}
 
 			ctrl.mu.Lock()
-			if ctrl.goal == nil || !ctrl.goal.snap.Active {
+			if ctrl.disposed || ctrl.goal == nil || !ctrl.goal.snap.Active {
 				ctrl.mu.Unlock()
 				return textResult("No active /goal to complete.", nil), nil
+			}
+			goalPtr := ctrl.goal
+			goalStillActiveLocked := func() bool {
+				return !ctrl.disposed && ctrl.goal == goalPtr && ctrl.goal != nil && ctrl.goal.snap.Active
 			}
 			objective := ctrl.goal.snap.Objective
 			origObjective := strings.TrimSpace(ctrl.goal.snap.OriginalObjective)
@@ -505,9 +531,11 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				status := fmt.Sprintf("Running verification command (%d/%d): %s", i+1, len(verifyCmds), cmdStr)
 				emitUpdate(status)
 				ctrl.mu.Lock()
-				if ctrl.goal != nil {
-					ctrl.goal.snap.VerifierSummary = truncateText(status, 240)
+				if !goalStillActiveLocked() {
+					ctrl.mu.Unlock()
+					return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 				}
+				ctrl.goal.snap.VerifierSummary = truncateText(status, 240)
 				ctrl.mu.Unlock()
 				ctrl.notify()
 
@@ -525,11 +553,13 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				if runErr != nil {
 					failMsg := fmt.Sprintf("Verification command failed: %s\nError: %v\nOutput:\n%s", cmdStr, runErr, trimmedOut)
 					ctrl.mu.Lock()
-					if ctrl.goal != nil {
-						ctrl.goal.snap.VerifierStatus = "failed"
-						ctrl.goal.snap.VerifierSummary = fmt.Sprintf("Command failed: %s", cmdStr)
-						ctrl.persistGoalLocked()
+					if !goalStillActiveLocked() {
+						ctrl.mu.Unlock()
+						return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 					}
+					ctrl.goal.snap.VerifierStatus = "failed"
+					ctrl.goal.snap.VerifierSummary = fmt.Sprintf("Command failed: %s", cmdStr)
+					ctrl.persistGoalLocked()
 					ctrl.mu.Unlock()
 					ctrl.notify()
 					return textResult("goal_complete REJECTED.\n"+failMsg+"\nFix the failure and retry goal_complete.", map[string]any{"passed": false, "failedCommand": cmdStr}), nil
@@ -545,11 +575,13 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				if mgr == nil {
 					const errMsg = "Independent verifier subagent is enabled but subagents manager is unavailable"
 					ctrl.mu.Lock()
-					if ctrl.goal != nil {
-						ctrl.goal.snap.VerifierStatus = "failed"
-						ctrl.goal.snap.VerifierSummary = errMsg
-						ctrl.persistGoalLocked()
+					if !goalStillActiveLocked() {
+						ctrl.mu.Unlock()
+						return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 					}
+					ctrl.goal.snap.VerifierStatus = "failed"
+					ctrl.goal.snap.VerifierSummary = errMsg
+					ctrl.persistGoalLocked()
 					ctrl.mu.Unlock()
 					ctrl.notify()
 					return textResult("goal_complete REJECTED: "+errMsg+"\nEnsure subagents are available or disable workflows.goal.runVerifierAgent.", map[string]any{"passed": false, "verifierError": errMsg}), nil
@@ -557,9 +589,11 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				const verifierMsg = "Running independent adversarial goal auditor..."
 				emitUpdate(verifierMsg)
 				ctrl.mu.Lock()
-				if ctrl.goal != nil {
-					ctrl.goal.snap.VerifierSummary = verifierMsg
+				if !goalStillActiveLocked() {
+					ctrl.mu.Unlock()
+					return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 				}
+				ctrl.goal.snap.VerifierSummary = verifierMsg
 				ctrl.mu.Unlock()
 				ctrl.notify()
 
@@ -597,11 +631,13 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				if vErr != nil {
 					errMsg := fmt.Sprintf("Independent verifier failed to run: %v", vErr)
 					ctrl.mu.Lock()
-					if ctrl.goal != nil {
-						ctrl.goal.snap.VerifierStatus = "failed"
-						ctrl.goal.snap.VerifierSummary = truncateText(errMsg, 240)
-						ctrl.persistGoalLocked()
+					if !goalStillActiveLocked() {
+						ctrl.mu.Unlock()
+						return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 					}
+					ctrl.goal.snap.VerifierStatus = "failed"
+					ctrl.goal.snap.VerifierSummary = truncateText(errMsg, 240)
+					ctrl.persistGoalLocked()
 					ctrl.mu.Unlock()
 					ctrl.notify()
 					return textResult("goal_complete REJECTED: "+errMsg+"\nRetry goal_complete once the verifier can execute.", map[string]any{"passed": false, "verifierError": vErr.Error()}), nil
@@ -609,11 +645,13 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				if !res.Verdict.Passed() {
 					explanation := res.VerdictExplanation()
 					ctrl.mu.Lock()
-					if ctrl.goal != nil {
-						ctrl.goal.snap.VerifierStatus = "failed"
-						ctrl.goal.snap.VerifierSummary = truncateText(explanation, 240)
-						ctrl.persistGoalLocked()
+					if !goalStillActiveLocked() {
+						ctrl.mu.Unlock()
+						return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 					}
+					ctrl.goal.snap.VerifierStatus = "failed"
+					ctrl.goal.snap.VerifierSummary = truncateText(explanation, 240)
+					ctrl.persistGoalLocked()
 					ctrl.mu.Unlock()
 					ctrl.notify()
 					return textResult("goal_complete REJECTED by independent verifier:\n"+explanation+"\nAddress every finding above and retry goal_complete.", map[string]any{"passed": false, "verdict": res.Verdict, "verifierOutput": strings.TrimSpace(res.Output)}), nil
@@ -623,13 +661,15 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 
 			// Passed all gates!
 			ctrl.mu.Lock()
-			if ctrl.goal != nil {
-				ctrl.goal.snap.Active = false
-				ctrl.goal.snap.VerifierStatus = "passed"
-				ctrl.goal.snap.VerifierSummary = truncateText(verifierNote, 240)
-				ctrl.syncPlanProgressFromGoalLocked()
-				ctrl.persistGoalLocked()
+			if !goalStillActiveLocked() {
+				ctrl.mu.Unlock()
+				return textResult("goal_complete aborted: /goal changed or was stopped while verification was running.", map[string]any{"passed": false, "reason": "goal_changed"}), nil
 			}
+			ctrl.goal.snap.Active = false
+			ctrl.goal.snap.VerifierStatus = "passed"
+			ctrl.goal.snap.VerifierSummary = truncateText(verifierNote, 240)
+			ctrl.syncPlanProgressFromGoalLocked()
+			ctrl.persistGoalLocked()
 			if ctrl.activeMode == "goal" {
 				ctrl.activeMode = ""
 			}

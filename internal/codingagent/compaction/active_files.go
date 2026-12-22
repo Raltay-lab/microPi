@@ -28,9 +28,9 @@ const (
 	restoredFilesCloseTag = "</restored-active-files>"
 )
 
-// ExtractRecentActiveFiles walks messages newest-first (and parallel tool calls in reverse),
-// skipping tool calls whose corresponding ToolResultMessage had IsError == true, and returns
-// up to maxFiles unique file paths from read/edit/write tool calls.
+// ExtractRecentActiveFiles walks messages newest-first (and parallel or nested tool calls in reverse),
+// skipping tool calls whose corresponding ToolResultMessage had IsError == true (or nested calls whose
+// status is not OK), and returns up to maxFiles unique file paths from read/edit/write tool calls.
 func ExtractRecentActiveFiles(messages []agent.AgentMessage, maxFiles int) []string {
 	if maxFiles <= 0 || len(messages) == 0 {
 		return nil
@@ -44,7 +44,37 @@ func ExtractRecentActiveFiles(messages []agent.AgentMessage, maxFiles int) []str
 
 	seen := make(map[string]struct{}, maxFiles)
 	out := make([]string, 0, maxFiles)
+	record := func(toolName string, args map[string]any) {
+		if toolName != "read" && toolName != "edit" && toolName != "write" {
+			return
+		}
+		raw := args["path"]
+		if raw == nil {
+			raw = args["file_path"]
+		}
+		rawPath, _ := raw.(string)
+		rawPath = strings.TrimSpace(rawPath)
+		if rawPath == "" {
+			return
+		}
+		cleaned := filepath.Clean(rawPath)
+		if _, dup := seen[cleaned]; dup {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
 	for i := len(messages) - 1; i >= 0 && len(out) < maxFiles; i-- {
+		if tr := messages[i].ToolResult; tr != nil && tr.NestedCalls != nil {
+			for j := len(tr.NestedCalls.Calls) - 1; j >= 0 && len(out) < maxFiles; j-- {
+				call := tr.NestedCalls.Calls[j]
+				if call.Status != "" && call.Status != ai.NestedToolCallOK {
+					continue
+				}
+				record(call.Name, call.Arguments)
+			}
+			continue
+		}
 		asst := messages[i].Assistant
 		if asst == nil {
 			continue
@@ -62,25 +92,12 @@ func ExtractRecentActiveFiles(messages []agent.AgentMessage, maxFiles int) []str
 			default:
 				continue
 			}
-			if call.Name != "read" && call.Name != "edit" && call.Name != "write" {
-				continue
-			}
 			if call.ID != "" {
 				if _, failed := failedCallIDs[call.ID]; failed {
 					continue
 				}
 			}
-			rawPath, _ := call.Arguments["path"].(string)
-			rawPath = strings.TrimSpace(rawPath)
-			if rawPath == "" {
-				continue
-			}
-			cleaned := filepath.Clean(rawPath)
-			if _, dup := seen[cleaned]; dup {
-				continue
-			}
-			seen[cleaned] = struct{}{}
-			out = append(out, cleaned)
+			record(call.Name, call.Arguments)
 		}
 	}
 	return out

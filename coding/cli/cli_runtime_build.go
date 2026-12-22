@@ -494,11 +494,6 @@ func (b *cliRuntimeBuilder) buildResources(ctx context.Context, in cliBuildInput
 		}
 	}
 	registrationDiagnostics := flushExtensionHostRegistrations(build.Host, registry)
-	// Pi createAgentSessionServices awaits a local refresh after it flushes extension provider registrations, before model resolution and --list-models (agent-session-services.ts:158-182). The registrations only queued their refresh, and this call yields to it (model-runtime.ts:744-750). Later host registrations start their own refresh.
-	if in.Startup {
-		startupRegistrationRefreshReady.Store(true)
-	}
-	services.ModelRuntime().Refresh(ctx, ai.ModelsRefreshOptions{AllowNetwork: new(false)})
 	if b.mode == appModeInteractive {
 		// Upstream /reload rediscovers extensions even when none loaded at
 		// startup, so interactive mode keeps a reload-capable host.
@@ -551,9 +546,13 @@ func (b *cliRuntimeBuilder) buildResources(ctx context.Context, in cliBuildInput
 	builtinExtensions, builtinErrs, replacementWarnings := loadBuiltins(preTrustInline)
 	builtinErrs = append(inlineErrs, builtinErrs...)
 	// µPi: flush provider registrations queued by built-in/program extensions (e.g. builtin:ollama-cloud)
-	// even when no subprocess host was started, and refresh local availability before --list-models / model selection.
+	// even when no subprocess host was started, and run a single local refresh covering both subprocess
+	// and built-in registrations before --list-models / model selection.
 	if builtinRegDiags := flushExtensionRuntimeRegistrations(build.Runtime, registry); len(builtinRegDiags) > 0 {
 		registrationDiagnostics = append(registrationDiagnostics, builtinRegDiags...)
+	}
+	if in.Startup {
+		startupRegistrationRefreshReady.Store(true)
 	}
 	services.ModelRuntime().Refresh(ctx, ai.ModelsRefreshOptions{AllowNetwork: new(false)})
 	owner := pigletToolOwner(func() []extension.Extension { return build.Extensions })

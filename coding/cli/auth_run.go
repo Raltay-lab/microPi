@@ -18,9 +18,52 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/coding/ollamacloudext"
 	"github.com/MichaelKinsy/PiG/coding/radianceext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 )
+
+// builtinNativeLoginProviders returns µPi's built-in native login-capable providers
+// (radiance, ollama-cloud, and llama.cpp unless stripped).
+func builtinNativeLoginProviders() []*ai.ModelsProvider {
+	providers := []*ai.ModelsProvider{
+		radianceext.NewController().ModelsProvider(),
+		ollamacloudext.NewModelsProvider(ollamacloudext.Options{}),
+	}
+	if llamaProvider := llamaNativeProvider(); llamaProvider != nil {
+		providers = append(providers, llamaProvider)
+	}
+	return providers
+}
+
+// matchBuiltinNativeLoginProvider returns the canonical provider ID if id matches
+// one of µPi's built-in native login-capable providers (case-insensitively).
+func matchBuiltinNativeLoginProvider(id string) (string, bool) {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return "", false
+	}
+	for _, provider := range builtinNativeLoginProviders() {
+		if strings.EqualFold(trimmed, provider.ID) {
+			return provider.ID, true
+		}
+	}
+	return "", false
+}
+
+func registerBuiltinNativeModelProviders(modelRuntime interface {
+	RegisterNativeProvider(*ai.ModelsProvider) error
+}) {
+	for _, provider := range builtinNativeLoginProviders() {
+		_ = modelRuntime.RegisterNativeProvider(provider)
+	}
+}
+
+func registerBuiltinNativeRequestAuthProviders(runtime *codingagent.RequestAuthRuntime) {
+	for _, provider := range builtinNativeLoginProviders() {
+		runtime.RegisterNativeProvider(provider)
+	}
+}
 
 const credentialPrintTimeout = 15 * time.Second // upstream: coding-agent/src/main.ts:resolveCredentialForPrint
 
@@ -146,7 +189,7 @@ func runAuthLoginSession(signals *commandSignals, args []string, env authRunEnv)
 		return 1
 	}
 	defer modelRuntime.Close()
-	_ = modelRuntime.RegisterNativeProvider(radianceext.NewController().ModelsProvider())
+	registerBuiltinNativeModelProviders(modelRuntime)
 
 	ctx := signals.ctx
 	return RunAuthLogin(ctx, args, AuthLoginOptions{
@@ -168,6 +211,7 @@ func runAuthLogoutCommand(args []string, env authRunEnv) int {
 		return 1
 	}
 	defer modelRuntime.Close()
+	registerBuiltinNativeModelProviders(modelRuntime)
 	return RunAuthLogout(ctx, args, AuthLogoutOptions{ModelRuntime: modelRuntime, Terminal: authOutput{stdout: env.stdout, stderr: env.stderr}})
 }
 

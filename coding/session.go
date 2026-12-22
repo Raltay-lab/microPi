@@ -119,6 +119,7 @@ type Session struct {
 	// and Close end it; only Close ends the Session's runs.
 	eventsDone     chan struct{}
 	eventsDoneOnce sync.Once
+	forwardDone    chan struct{}
 	// execMu is held by the goroutine that executes Session events in FIFO order: the executor goroutine (forwardAgentEvents), or a producer that executes its own event inline because nothing is queued ahead of it (inlineReadyLocked).
 	execMu execLock
 	// queued counts the events sent on rawEvents that the executor has not finished. A producer executes inline only while it is zero.
@@ -243,9 +244,12 @@ type Session struct {
 	// Mirrors upstream _overflowRecoveryAttempted (agent-session.ts).
 	overflowRecoveryAttempted atomic.Bool
 	// µPi (Pi-Bolt 1.4.0): set when automatic threshold compaction fails (non-aborted) so
-	// subsequent turns do not blindly retry the failing summarizer before every turn.
-	// Cleared on manual /compact, model switch, session replace, tree navigation, or success.
-	thresholdCompactionFailed atomic.Bool
+	// subsequent turns enter a bounded cooldown instead of blindly retrying before every turn.
+	// Cleared on manual /compact, model switch, session replace, tree navigation, success, or
+	// after thresholdCompactionCooldownTurns suppressed checks.
+	thresholdCompactionFailed     atomic.Bool
+	thresholdCompactionCooldown   atomic.Int32
+	thresholdCompactionCooldownOn atomic.Bool
 	// failedResponse is the response a retry or overflow recovery replays; the next request routes as a retry. upstream: agent-session.ts:396 (_failedResponse).
 	failedResponse atomic.Pointer[agent.AssistantMessage]
 
@@ -735,13 +739,14 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 					sess.fileTracker.InvalidateHistoryResidency()
 				}
 			}
-			// µPi: Item 9a — quarter-block hysteresis image eviction enforcing model.InputLimits.
+			// µPi: Item 9a — quarter-block hysteresis image eviction enforcing model.InputLimits
+			// capped to the working-set image budget (using limitsModel for virtual routing).
 			if sess != nil {
 				var inputLimits *ai.ModelInputLimits
-				if m := sess.Model(); m != nil {
+				if m := sess.limitsModel(); m != nil {
 					inputLimits = m.InputLimits
 				}
-				messages = compaction.EvictImagesBlockCutLLM(messages, inputLimits)
+				messages = compaction.EvictImagesBlockCutLLM(messages, compaction.EffectiveImageLimits(inputLimits))
 			}
 			if !blocksImages || !svcs.SettingsManager().GetBlockImages() {
 				return messages
@@ -805,7 +810,7 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 			Transport:                  transport,
 			PreparePrompt:              preparePrompt,
 			PrepareToolResult:          prepareToolResult,
-			DefaultStreamFn:            cacheWarmingStreamFn(func() *Session { return sess }),
+			DefaultStreamFn:            learnedThinkingStreamFn(cacheWarmingStreamFn(func() *Session { return sess }), func() *Session { return sess }),
 			PrepareNextTurnWithContext: prepareNextTurn,
 			PrepareRequest:             prepareRequest,
 			// Read per request so a mid-session change applies (sdk.ts convertToLlmWithBlockImages).
@@ -962,6 +967,7 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 		events:                  eventCh,
 		closeDone:               closeDone,
 		eventsDone:              make(chan struct{}),
+		forwardDone:             make(chan struct{}),
 		execMu:                  execLock{handoff: make(chan struct{}, 1)},
 		callerHooks: callerHooks{
 			beforeToolCall:  slices.Clone(opts.BeforeToolCall),
@@ -1035,6 +1041,9 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 	for _, tool := range sess.tools {
 		if bash, ok := tool.(*tools.BashTool); ok && bash.EditToolActive == nil {
 			bash.EditToolActive = func() bool { return slices.Contains(sess.ActiveToolNames(), "edit") }
+		}
+		if read, ok := tool.(*tools.ReadTool); ok && read.InspectImage == nil {
+			read.InspectImage = sess.inspectImageSidecall
 		}
 	}
 	sess.inner.Store(inner)
@@ -1693,7 +1702,7 @@ func (s *Session) beginModelChangeState(ctx context.Context, m *ai.Model, source
 		s.agent.SetModel(m)
 	}
 	s.modelChangeMu.Unlock()
-	s.thresholdCompactionFailed.Store(false)
+	s.resetThresholdCompactionFailure()
 	if in := s.inner.Load(); in != nil {
 		if _, err := in.AppendModelChange(providerID(m), m.ID); err != nil {
 			return nil, fmt.Errorf("coding: SetModel: persist audit: %w", err)
@@ -1789,7 +1798,7 @@ func (s *Session) ReplaceInner(sess *icodingagent.Session) {
 	// to the startup project.
 	s.AbortCompaction()
 	s.AbortBranchSummary()
-	s.thresholdCompactionFailed.Store(false)
+	s.resetThresholdCompactionFailure()
 	s.installCacheWarmer(sess, nil)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1879,6 +1888,36 @@ func (s *Session) EmitSessionShutdownTransition(reason, targetSessionFile string
 // Upstream runs these steps synchronously, so the aborted run cannot observe
 // a partial dispose. The Agent runs on its own goroutine here, so the Session
 // disconnects and invalidates before it aborts the Agent.
+// closeOwnedResources tears down µPi-owned background subsystems. Shared by Dispose and Close so
+// signal/RPC fast-exit paths calling Dispose do not leak workflows, jobs, PTYs, checks, or SSH.
+func (s *Session) closeOwnedResources() {
+	// µPi: dispose workflow controller (e.g. /teamwork watchdog) before killing background jobs
+	// so a watchdog tick cannot observe a killed orchestrator and spawn a replacement.
+	s.disposeWorkflowController()
+	s.closeResourcesOnce.Do(func() {
+		// µPi: cancel in-flight job report turns before waiting on jobReporter.Dispose so teardown
+		// cannot block on a SendCustomMessage(TriggerTurn: true) call.
+		if s.jobReporterCancel != nil {
+			s.jobReporterCancel()
+		}
+		if s.jobReporter != nil {
+			s.jobReporter.Dispose()
+		}
+		if s.backgroundJobs != nil && !s.sharedBackgroundJobs {
+			s.backgroundJobs.KillAll()
+		}
+		if s.ptyManager != nil {
+			s.ptyManager.CloseAll()
+		}
+		if s.backgroundChecks != nil {
+			s.backgroundChecks.Dispose()
+		}
+		if s.remoteMgr != nil && !s.sharedRemote {
+			s.remoteMgr.Disconnect()
+		}
+	})
+}
+
 func (s *Session) Dispose() {
 	if s.detachAgentEvents != nil {
 		s.detachAgentEvents()
@@ -1902,6 +1941,7 @@ func (s *Session) Dispose() {
 		s.jobReporterCancel()
 	}
 	s.RequestAbort()
+	s.closeOwnedResources()
 	s.closeCacheWarming()
 	_ = ai.CleanupSessionResources(s.ID())
 }
@@ -2323,43 +2363,7 @@ var compactionAheadCloseTimeout = 5 * time.Second
 
 // Close invalidates the extension runner this Session owns and releases the Session's resources without deleting its persisted JSONL. A runner borrowed from its Runtime or Clone source stays active; Runtime.Close invalidates the Runtime runner. Further Send calls fail; repeated Close calls are safe.
 func (s *Session) Close() error {
-	// µPi: dispose workflow controller (e.g. /teamwork watchdog) before killing background jobs
-	// so a watchdog tick cannot observe a killed orchestrator and spawn a replacement.
-	s.disposeWorkflowController()
-	s.closeResourcesOnce.Do(func() {
-		// µPi: cancel in-flight job report turns before waiting on jobReporter.Dispose so Close cannot
-		// block on a SendCustomMessage(TriggerTurn: true) call.
-		if s.jobReporterCancel != nil {
-			s.jobReporterCancel()
-		}
-		if s.jobReporter != nil {
-			s.RequestAbort()
-			s.jobReporter.Dispose()
-		}
-		if s.backgroundJobs != nil && !s.sharedBackgroundJobs {
-			s.backgroundJobs.KillAll()
-		}
-		if s.ptyManager != nil {
-			s.ptyManager.CloseAll()
-		}
-		if s.backgroundChecks != nil {
-			s.backgroundChecks.Dispose()
-		}
-		if s.remoteMgr != nil && !s.sharedRemote {
-			s.remoteMgr.Disconnect()
-		}
-	})
-	s.AbortRetry()
-	s.AbortBash()
-	s.AbortCompaction()
-	// The summary made ahead is work the Session owns: it is cancelled and drained, and a run still in flight starts no other (Close).
-	s.compactionAhead.Close()
-	// µPi: bound teardown wait so a stalled compaction provider cannot hang /new or session close.
-	compactionWaitCtx, compactionWaitCancel := context.WithTimeout(context.Background(), compactionAheadCloseTimeout)
-	s.compactionAhead.Wait(compactionWaitCtx)
-	compactionWaitCancel()
-	s.AbortBranchSummary()
-	s.closeCacheWarming()
+	// Close shutdown signals and cancel all in-flight work before waiting on jobReporter or compactionAhead.
 	s.closeOnce.Do(func() {
 		if s.detachModelObserver != nil {
 			s.detachModelObserver()
@@ -2367,11 +2371,24 @@ func (s *Session) Close() error {
 		close(s.closeDone)
 	})
 	s.endEvents()
+	s.RequestAbort()
+	if s.jobReporterCancel != nil {
+		s.jobReporterCancel()
+	}
+	s.compactionAhead.Close()
+	s.AbortRetry()
+	s.AbortBash()
+	s.AbortCompaction()
+	s.AbortBranchSummary()
+	s.closeCacheWarming()
+	s.closeOwnedResources()
+	// µPi: bound teardown wait so a stalled compaction provider cannot hang /new or session close.
+	compactionWaitCtx, compactionWaitCancel := context.WithTimeout(context.Background(), compactionAheadCloseTimeout)
+	s.compactionAhead.Wait(compactionWaitCtx)
+	compactionWaitCancel()
 	if s.detachExtensionHost != nil {
 		s.detachExtensionHost()
 	}
-	// Upstream dispose aborts the active run and drains work the Session owns.
-	s.RequestAbort()
 	// upstream: packages/coding-agent/src/core/agent-session.ts:dispose invalidates the runner the session built; a borrowed Runtime or Clone-source runner stays live for its owner.
 	if runner := s.currentRunner(); runner != nil && runner != s.sharedRunner {
 		runner.Invalidate("")
@@ -2381,6 +2398,10 @@ func (s *Session) Close() error {
 	s.shutdownRuns()
 	if s.detachAgentEvents != nil {
 		s.detachAgentEvents()
+	}
+	// Join forwardAgentEvents before releasing resourceLoader/ownedServices so no late listener runs against torn-down services.
+	if s.forwardDone != nil {
+		<-s.forwardDone
 	}
 	// Drain refreshes after closeDone, which releases a refresh blocked on
 	// reporting its usage entry.
@@ -3194,6 +3215,62 @@ func (s *Session) resolveCompleter() compaction.SimpleCompleter {
 	return compaction.ProviderCompleter{StreamFn: s.agent.EffectiveStreamFunction()}
 }
 
+// inspectImageSidecall runs an isolated single-turn vision inspection on the active model so
+// repeated screenshot/render checks return concise text without inflating the main transcript.
+func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.ImageContent, question string) (string, error) {
+	model := s.Model()
+	if model == nil {
+		return "", errors.New("no active model configured")
+	}
+	supportsImages := model.Capabilities.SupportsImages
+	if model.Input != nil {
+		supportsImages = slices.Contains(model.Input, "image")
+	}
+	if !supportsImages {
+		return "", fmt.Errorf("active model %s does not support image input", model.ID)
+	}
+	streamFn := s.agent.EffectiveStreamFunction()
+	if streamFn == nil {
+		return "", errors.New("no stream function configured")
+	}
+	req := ai.NormalizeContext(ai.Context{
+		SystemPrompt: "You are a concise visual inspector. Answer the user's question about the image accurately and concisely, noting exact visual defects, positions, or text.",
+		Messages: []ai.Message{
+			ai.UserMessage{
+				Content: ai.UserContentBlocks{
+					img,
+					ai.TextContent{Text: question},
+				},
+				Timestamp: time.Now().UnixMilli(),
+			},
+		},
+	})
+	stream, err := streamFn(ctx, model, req, ai.StreamOptions{MaxTokens: 512})
+	if err != nil {
+		return "", err
+	}
+	msg := stream.Result()
+	if msg == nil {
+		return "", errors.New("empty response from vision sidecall")
+	}
+	if msg.StopReason == ai.StopReasonError || msg.StopReason == ai.StopReasonAborted {
+		if msg.ErrorMessage != "" {
+			return "", errors.New(msg.ErrorMessage)
+		}
+		return "", fmt.Errorf("vision sidecall stopped with reason %s", msg.StopReason)
+	}
+	var parts []string
+	for _, block := range msg.Content {
+		if tc, ok := block.(ai.TextContent); ok && strings.TrimSpace(tc.Text) != "" {
+			parts = append(parts, strings.TrimSpace(tc.Text))
+		}
+	}
+	if len(parts) == 0 {
+		return "", errors.New("vision sidecall returned no text")
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
 // AgentSessionEventListener is a Session event listener (agent-session.ts:240 `(event: AgentSessionEvent) => void`).
 type AgentSessionEventListener func(agent.AgentEvent)
 
@@ -3424,6 +3501,9 @@ func (s *Session) forwardAgentEvents() {
 		close(s.events)
 		s.eventsMu.Unlock()
 		s.execMu.Unlock()
+		if s.forwardDone != nil {
+			close(s.forwardDone)
+		}
 	}()
 	for {
 		// An overflow executes once rawEvents is empty. Every event sent before the overflow began has executed by then, the in-flight one included, whichever goroutine executed the overflowing callback; a producer that sees the overflow joins it, so only one that sent concurrently with its start can still precede it. It is taken under execMu, so no producer executes inline between taking an event and executing it.
@@ -3666,6 +3746,9 @@ func (s *Session) sendEvent(ev agent.AgentEvent) bool {
 // _willRetryAfterAgentEnd). It must run before post-run handling commits the
 // next retry attempt.
 func (s *Session) willRetryAfterAgentEnd(message *agent.AssistantMessage) bool {
+	if s.canRecoverUnsupportedThinking(message) {
+		return true
+	}
 	if s.services == nil || s.SettingsManager() == nil {
 		return false
 	}
@@ -3696,7 +3779,7 @@ type CompactionResult = icodingagent.CompactionResult
 func (s *Session) Compact(ctx context.Context, customInstructions string) (*CompactionResult, error) {
 	// µPi: a manual compaction leaves no use for the summary made ahead and re-arms threshold auto-compaction.
 	s.compactionAhead.Cancel()
-	s.thresholdCompactionFailed.Store(false)
+	s.resetThresholdCompactionFailure()
 	return s.compact(ctx, customInstructions)
 }
 
@@ -4032,7 +4115,7 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 	s.branchSumCancel = cancel
 	s.branchSumDone = done
 	s.compactMu.Unlock()
-	s.thresholdCompactionFailed.Store(false)
+	s.resetThresholdCompactionFailure()
 	// Navigation now owns the Session operation. Promise-shaped extension
 	// callers may release their ordered initiation lane while this admitted
 	// operation continues asynchronously.
@@ -4345,13 +4428,49 @@ func (s *Session) checkCompactionDecision(ctx context.Context, assistantMsg *age
 		return false, nil
 	}
 	if compaction.ShouldCompact(contextTokens, contextWindow, settings) {
-		// µPi (Pi-Bolt 1.4.0): do not repeatedly retry a failed automatic threshold compaction before every turn.
-		if s.thresholdCompactionFailed.Load() {
+		// µPi: do not repeatedly retry a failed automatic threshold compaction before every turn.
+		if s.thresholdCompactionSuppressed() {
 			return false, nil
 		}
 		return compact(ctx, "threshold", false)
 	}
 	return false, nil
+}
+
+const thresholdCompactionCooldownTurns = 3
+
+func (s *Session) latchThresholdCompactionFailure() {
+	s.thresholdCompactionCooldown.Store(thresholdCompactionCooldownTurns)
+	s.thresholdCompactionCooldownOn.Store(true)
+	s.thresholdCompactionFailed.Store(true)
+}
+
+func (s *Session) resetThresholdCompactionFailure() {
+	s.thresholdCompactionCooldown.Store(0)
+	s.thresholdCompactionCooldownOn.Store(false)
+	s.thresholdCompactionFailed.Store(false)
+}
+
+// thresholdCompactionSuppressed reports whether automatic threshold compaction is in cooldown after
+// a failure. After thresholdCompactionCooldownTurns suppressed checks it re-arms automatically so a
+// transient failure cannot permanently disable compaction for the rest of the session.
+func (s *Session) thresholdCompactionSuppressed() bool {
+	if !s.thresholdCompactionFailed.Load() {
+		return false
+	}
+	if !s.thresholdCompactionCooldownOn.Load() {
+		return true
+	}
+	for {
+		cur := s.thresholdCompactionCooldown.Load()
+		if cur <= 0 {
+			s.resetThresholdCompactionFailure()
+			return false
+		}
+		if s.thresholdCompactionCooldown.CompareAndSwap(cur, cur-1) {
+			return true
+		}
+	}
 }
 
 // OnCompactionSettingsChanged cancels any pending background compaction-ahead summary
@@ -4363,7 +4482,7 @@ func (s *Session) OnCompactionSettingsChanged() {
 		return
 	}
 	s.compactionAhead.Cancel()
-	s.thresholdCompactionFailed.Store(false)
+	s.resetThresholdCompactionFailure()
 }
 
 // compactAhead makes the summary of what the compaction would cut in the background near the compaction threshold (see
@@ -4571,9 +4690,9 @@ func (s *Session) runAutoCompaction(ctx context.Context, reason string, willRetr
 			case "overflow":
 				errorMessage = "Context overflow recovery failed: " + err.Error()
 			case "threshold":
-				// µPi: cancel any stale compaction-ahead summary alongside latching threshold failure.
+				// µPi: cancel any stale compaction-ahead summary and enter bounded cooldown.
 				s.compactionAhead.Cancel()
-				s.thresholdCompactionFailed.Store(true)
+				s.latchThresholdCompactionFailure()
 			}
 		}
 		s.emitOrderedEventSync(agent.CompactionEndEvent{Reason: reason, Aborted: aborted, ErrorMessage: errorMessage})
@@ -4581,7 +4700,7 @@ func (s *Session) runAutoCompaction(ctx context.Context, reason string, willRetr
 		return false, nil
 	}
 
-	s.thresholdCompactionFailed.Store(false)
+	s.resetThresholdCompactionFailure()
 	s.refreshContext()
 	// µPi: M3↔M4 — auto-compaction drops older file reads and nested instruction reminders from history.
 	if s.fileTracker != nil {

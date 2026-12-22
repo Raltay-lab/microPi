@@ -124,7 +124,7 @@ type ReadonlySession interface {
 const BRANCH_SUMMARY_PREAMBLE = "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n"
 
 // BRANCH_SUMMARY_PROMPT is the instruction prompt for branch summarization.
-// Verbatim from upstream branch-summarization.ts.
+// Based on upstream branch-summarization.ts, hardened with Critical Context, verification, and grounding rules.
 const BRANCH_SUMMARY_PROMPT = `Create a structured summary of this conversation branch for context when returning later.
 
 Use this EXACT format:
@@ -144,7 +144,7 @@ Use this EXACT format:
 - [ ] [Work that was started but not finished]
 
 ### Blocked
-- [Issues preventing progress, if any]
+- [Issues preventing progress, if any, or "(none)"]
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
@@ -152,7 +152,11 @@ Use this EXACT format:
 ## Next Steps
 1. [What should happen next to continue this work]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages.`
+## Critical Context
+- [Workspace state, data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, commands, flags, exit codes, error messages, and explicit verification status (verified / failing / unverified). Only summarize facts explicitly shown above; do not infer outcomes, unshown tool results/errors, or missing details.`
 
 // ─── Entry Collection ─────────────────────────────────────────────────────────
 
@@ -215,6 +219,9 @@ func CollectEntriesForBranchSummary(session ReadonlySession, oldLeafID, targetID
 
 // ─── Entry → AgentMessage conversion ─────────────────────────────────────────
 
+// branchErrorToolResultMaxChars caps error tool results included in branch summaries.
+const branchErrorToolResultMaxChars = 500
+
 // getMessageFromEntryForBranch extracts the context message a branch entry
 // contributes to its summary (branch-summarization.ts getMessageFromEntry).
 // Tool results are skipped because the assistant tool call already carries
@@ -228,8 +235,23 @@ func getMessageFromEntryForBranch(e codingagent.SessionEntry, edit *codingagent.
 	switch e.Base().Type {
 	case "message", "bash_execution", "custom_message":
 		messages := codingagent.SessionEntryToContextMessages(e)
-		if len(messages) != 1 || messages[0].ToolResult != nil {
+		if len(messages) != 1 {
 			return agent.AgentMessage{}, false
+		}
+		if messages[0].ToolResult != nil {
+			if !messages[0].ToolResult.IsError {
+				return agent.AgentMessage{}, false
+			}
+			// Include error tool results cleanly capped so branch summaries reflect real failures without inferring them.
+			cp := *messages[0].ToolResult
+			errText := strings.TrimSpace(ai.ContentText(cp.Content, ""))
+			if errText == "" {
+				errText = "(no error output)"
+			}
+			cp.Content = []ai.ToolResultMessageContent{
+				ai.TextContent{Text: "[ERROR " + cp.ToolName + "]: " + truncateForSummary(errText, branchErrorToolResultMaxChars)},
+			}
+			return agent.AgentMessage{ToolResult: &cp}, true
 		}
 		if edit != nil {
 			messages = codingagent.ProjectContextEntry(e, messages, edit)
@@ -256,7 +278,7 @@ func getMessageFromEntryForBranch(e codingagent.SessionEntry, edit *codingagent.
 		}
 		return agent.AgentMessage{Custom: map[string]any{
 			"role":         agent.RoleCompactionSummary,
-			"summary":      ce.Summary,
+			"summary":      stripSyntheticCheckpoints(ce.Summary),
 			"tokensBefore": ce.TokensBefore,
 			"timestamp":    entryTimestampMs(ce.Timestamp),
 		}}, true

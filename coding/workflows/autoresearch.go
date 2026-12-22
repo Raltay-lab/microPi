@@ -928,7 +928,7 @@ func (c *Controller) startAutoresearch(goal string) error {
 		return errors.New("workflow controller disposed")
 	}
 	recheck := c.autoresearchStateLocked()
-	if recheck.SessionOpened || recheck.TeamworkActive || recheck.SwarmActive {
+	if (c.activeMode != "" && c.activeMode != "autoresearch") || recheck.SessionOpened || recheck.TeamworkActive || recheck.SwarmActive {
 		c.mu.Unlock()
 		return errors.New("/autoresearch start re-check failed: another workflow mode took over")
 	}

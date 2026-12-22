@@ -297,6 +297,30 @@ func TestListenAdmissionLeaksNoSlotAcrossManyConnectionsAtTheCap(t *testing.T) {
 	}
 }
 
+func TestListenAdmissionRecoversPanicAndFreesSlot(t *testing.T) {
+	dir := listenTempDir(t)
+	var wg sync.WaitGroup
+	a := newListenAdmission(1, func(int) {})
+	s1, c1 := capPair(t, dir)
+	a.serve(&wg, s1, func() { panic("boom") })
+	wg.Wait()
+	if got := a.liveCount(); got != 0 {
+		t.Fatalf("live = %d after panicked connection, want 0", got)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(testbudget.Wait(t)))
+	if _, err := c1.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("panicked connection was not closed: %v", err)
+	}
+	// Subsequent connection still succeeds using the freed slot.
+	var served atomic.Bool
+	s2, _ := capPair(t, dir)
+	a.serve(&wg, s2, func() { served.Store(true) })
+	wg.Wait()
+	if !served.Load() {
+		t.Fatal("slot freed after panic did not admit a new connection")
+	}
+}
+
 // The real server: a connection past listenMaxConnections is refused with the line, one stderr line says so, the first connection is still served, and a closed connection frees its slot.
 func TestListenRefusesTheConnectionPastTheCap(t *testing.T) {
 	if testing.Short() {

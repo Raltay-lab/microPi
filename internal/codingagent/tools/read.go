@@ -29,9 +29,10 @@ import (
 // ─── Read Tool ────────────────────────────────────────────────────────────────
 
 type readParams struct {
-	Path   string   `json:"path"`
-	Offset *float64 `json:"offset,omitempty"`
-	Limit  *float64 `json:"limit,omitempty"`
+	Path     string   `json:"path"`
+	Offset   *float64 `json:"offset,omitempty"`
+	Limit    *float64 `json:"limit,omitempty"`
+	Question string   `json:"question,omitempty"`
 }
 
 // ReadTool reads file contents.
@@ -43,6 +44,8 @@ type ReadTool struct {
 	Operations *ReadOperations
 	Tracker    *filetracking.Tracker
 	Checks     *checks.BackgroundChecks
+	// InspectImage handles isolated single-turn vision checks when question is supplied.
+	InspectImage func(ctx context.Context, path string, img ai.ImageContent, question string) (string, error)
 }
 
 // ReadOperations is upstream's ReadOperations: pluggable file reads, for example over SSH.
@@ -110,7 +113,8 @@ func (t *ReadTool) schema(borrow bool) ai.ToolSchema {
 	}, `{"type":"object","required":["path"],"properties":{
 		"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},
 		"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},
-		"limit":{"type":"number","description":"Maximum number of lines to read"}
+		"limit":{"type":"number","description":"Maximum number of lines to read"},
+		"question":{"type":"string","description":"Optional question for an isolated single-turn vision check of an image file. Returns only the text answer so repeated screenshot/render checks do not inflate the main context or prompt cache. Omit to attach the image directly."}
 	}}`, borrow)
 }
 
@@ -453,7 +457,7 @@ func (t *ReadTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 	}
 	data, mime := src.data, src.mime
 	if mime != "" {
-		result := t.readImage(ctx, data, mime)
+		result := t.readImage(ctx, p.Path, data, mime, strings.TrimSpace(p.Question))
 		result.StructuredContent = readStructuredContent(result.Content)
 		return result, nil
 	}
@@ -912,7 +916,7 @@ var processReadImage = imageprocessing.ProcessImage
 
 // readImage uses the execution model profile before the standalone fallback,
 // matching createReadToolDefinition's ctx.model.inputLimits precedence.
-func (t *ReadTool) readImage(ctx context.Context, data []byte, mime string) agent.AgentToolResult {
+func (t *ReadTool) readImage(ctx context.Context, displayPath string, data []byte, mime, question string) agent.AgentToolResult {
 	env, _ := agent.ToolEnvironmentFrom(ctx)
 	options := t.ResizeOptions
 	if env.InputLimits != nil && env.InputLimits.Images != nil && env.InputLimits.Images.Resize != nil {
@@ -923,21 +927,37 @@ func (t *ReadTool) readImage(ctx context.Context, data []byte, mime string) agen
 	var text string
 	if err != nil {
 		text = fmt.Sprintf("Read image file [%s]\n%s", mime, err)
-	} else {
-		text = fmt.Sprintf("Read image file [%s]", processedMIME)
-		if hints != "" {
-			text += "\n" + hints
+		return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}}}
+	}
+	img := ai.ImageContent{MimeType: processedMIME, Data: base64Encode(processed)}
+	text = fmt.Sprintf("Read image file [%s]", processedMIME)
+	if hints != "" {
+		text += "\n" + hints
+	}
+	if question != "" {
+		if t.InspectImage != nil {
+			answer, inspectErr := t.InspectImage(ctx, displayPath, img, question)
+			if inspectErr == nil {
+				body := fmt.Sprintf("Image inspection [%s, %s]\nQuestion: %s\n\n%s", displayPath, processedMIME, question, strings.TrimSpace(answer))
+				if hints != "" {
+					body = fmt.Sprintf("Image inspection [%s, %s]\n%s\nQuestion: %s\n\n%s", displayPath, processedMIME, hints, question, strings.TrimSpace(answer))
+				}
+				return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: body}}}
+			}
+			if ctx.Err() != nil {
+				return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Operation aborted"}}, Details: map[string]any{}, IsError: true, Thrown: true}
+			}
+			text += fmt.Sprintf("\n(Vision sidecall failed: %s; attached image directly.)", inspectErr.Error())
+		} else {
+			text += "\n(Vision sidecall unavailable; attached image directly.)"
 		}
 	}
-	result := agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}}}
-	if err == nil {
-		result.Content = append(result.Content, ai.ImageContent{MimeType: processedMIME, Data: base64Encode(processed)})
-		// read.ts: `if (ctx?.model && !ctx.model.input.includes("image")) details = { imageUnsupportedByModel: ctx.model.id }`. The text
-		// says nothing of the model's image support: it is replayed after a switch to a vision model.
-		if env.SupportsImages != nil && !*env.SupportsImages {
-			model := env.Model
-			result.Details = &ReadDetails{ImageUnsupportedByModel: &model}
-		}
+	result := agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}, img}}
+	// read.ts: `if (ctx?.model && !ctx.model.input.includes("image")) details = { imageUnsupportedByModel: ctx.model.id }`. The text
+	// says nothing of the model's image support: it is replayed after a switch to a vision model.
+	if env.SupportsImages != nil && !*env.SupportsImages {
+		model := env.Model
+		result.Details = &ReadDetails{ImageUnsupportedByModel: &model}
 	}
 	return result
 }

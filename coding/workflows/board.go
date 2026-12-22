@@ -230,54 +230,27 @@ func (c *Controller) makeBoardReadTool() extension.ToolDefinition {
 }
 
 func boardPostRootTool(pi extension.API) extension.ToolDefinition {
-	return extension.ToolDefinition{
-		Name:          "board_post",
-		Label:         "board_post",
-		Description:   "Post a structured note to the shared /teamwork or /swarm agent communication board.",
-		PromptSnippet: "Post a note to the shared /teamwork or /swarm agent board.",
-		Parameters: json.RawMessage(`{
-			"type": "object",
-			"properties": {
-				"kind": { "type": "string", "enum": ["finding", "interface", "warning", "decision", "handoff"], "description": "Category of the board note." },
-				"topic": { "type": "string", "description": "Short topic or component name." },
-				"body": { "type": "string", "description": "Concise note content." }
-			},
-			"required": ["topic", "body"]
-		}`),
-		ExecutionMode: "sequential",
-		DefaultActive: new(false),
-		Execute: func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
-			ctrl, err := controllerFromCtx(ctx, pi)
-			if err != nil {
-				return extension.AgentToolResult{}, err
-			}
-			return ctrl.makeBoardPostTool("root").Execute(ctx, id, args, upd)
-		},
+	def := (&Controller{}).makeBoardPostTool("root")
+	def.DefaultActive = new(false)
+	def.Execute = func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+		ctrl, err := controllerFromCtx(ctx, pi)
+		if err != nil {
+			return extension.AgentToolResult{}, err
+		}
+		return ctrl.makeBoardPostTool("root").Execute(ctx, id, args, upd)
 	}
+	return def
 }
 
 func boardReadRootTool(pi extension.API) extension.ToolDefinition {
-	return extension.ToolDefinition{
-		Name:          "board_read",
-		Label:         "board_read",
-		Description:   "Read notes posted by agents or the user on the shared /teamwork or /swarm communication board.",
-		PromptSnippet: "Read notes from the shared /teamwork or /swarm agent board.",
-		Parameters: json.RawMessage(`{
-			"type": "object",
-			"properties": {
-				"kind": { "type": "string", "enum": ["finding", "interface", "warning", "decision", "handoff", "user"] },
-				"topic": { "type": "string" },
-				"limit": { "type": "integer", "minimum": 1 }
-			}
-		}`),
-		ExecutionMode: "parallel",
-		DefaultActive: new(false),
-		Execute: func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
-			ctrl, err := controllerFromCtx(ctx, pi)
-			if err != nil {
-				return extension.AgentToolResult{}, err
-			}
-			return ctrl.makeBoardReadTool().Execute(ctx, id, args, upd)
-		},
+	def := (&Controller{}).makeBoardReadTool()
+	def.DefaultActive = new(false)
+	def.Execute = func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+		ctrl, err := controllerFromCtx(ctx, pi)
+		if err != nil {
+			return extension.AgentToolResult{}, err
+		}
+		return ctrl.makeBoardReadTool().Execute(ctx, id, args, upd)
 	}
+	return def
 }

@@ -150,7 +150,7 @@ func (t *LsTool) FileLockAccess(ctx context.Context, rawParams json.RawMessage) 
 // Execute mirrors upstream ls.ts execute.
 func (t *LsTool) Execute(ctx context.Context, _ string, rawParams json.RawMessage, _ agent.ToolUpdateCallback) (agent.AgentToolResult, error) {
 	var p lsParams
-	if err := json.Unmarshal(rawParams, &p); err != nil {
+	if err := json.Unmarshal(NormalizeToolArguments(rawParams, lsPrepareAliases), &p); err != nil {
 		return agent.AgentToolResult{}, fmt.Errorf("ls: invalid params: %w", err)
 	}
 	if ctx.Err() != nil {

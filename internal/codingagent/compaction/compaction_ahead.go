@@ -63,10 +63,13 @@ func (p *pendingSummary) isDone() bool {
 // CompactionAhead holds the summary being made or made, until a compaction takes it or it no longer fits (compaction-ahead.ts
 // CompactionAhead). The zero value is ready to use.
 type CompactionAhead struct {
-	mu      sync.Mutex
-	pending *pendingSummary
+	mu       sync.Mutex
+	pending  *pendingSummary
+	inFlight map[*pendingSummary]struct{}
+	wg       sync.WaitGroup
 	// closed is set by Close: no summary starts after it.
 	closed bool
+	idle   chan struct{}
 }
 
 // AheadUpdate is what [CompactionAhead.Update] is told after a response.
@@ -159,8 +162,27 @@ func (c *CompactionAhead) Update(update AheadUpdate) bool {
 		done:             make(chan struct{}),
 		displaced:        displaced,
 	}
+	if c.inFlight == nil {
+		c.inFlight = make(map[*pendingSummary]struct{})
+	}
+	c.inFlight[pending] = struct{}{}
+	c.wg.Add(1)
 	go func() {
-		defer close(pending.done)
+		defer func() {
+			close(pending.done)
+			c.mu.Lock()
+			delete(c.inFlight, pending)
+			var idle chan struct{}
+			if len(c.inFlight) == 0 && c.idle != nil {
+				idle = c.idle
+				c.idle = nil
+			}
+			c.mu.Unlock()
+			if idle != nil {
+				close(idle)
+			}
+			c.wg.Done()
+		}()
 		if result, err := job(ctx); err == nil {
 			pending.result = &result
 		}
@@ -203,12 +225,21 @@ func (c *CompactionAhead) TakeWithMessages(ctx context.Context, session *codinga
 	return pending.result, pending.displaced
 }
 
-// Close stops the summary being made and starts no other: for a session that closes while a run may still reach Update.
+// Close stops all summaries being made (including any taken or replaced) and starts no other: for a session that closes while a run may still reach Update.
 func (c *CompactionAhead) Close() {
 	c.mu.Lock()
 	c.closed = true
+	cancels := make([]context.CancelFunc, 0, len(c.inFlight)+1)
+	if c.pending != nil {
+		cancels = append(cancels, c.pending.cancel)
+	}
+	for p := range c.inFlight {
+		cancels = append(cancels, p.cancel)
+	}
 	c.mu.Unlock()
-	c.Cancel()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // Cancel stops the summary being made.
@@ -221,16 +252,20 @@ func (c *CompactionAhead) Cancel() {
 	}
 }
 
-// Wait waits until the summary being made, if any, is made, failed or cancelled; ctx ends the wait.
+// Wait waits until all compaction-ahead goroutines started by Update have exited; ctx ends the wait.
 func (c *CompactionAhead) Wait(ctx context.Context) {
 	c.mu.Lock()
-	pending := c.pending
-	c.mu.Unlock()
-	if pending == nil {
+	if len(c.inFlight) == 0 {
+		c.mu.Unlock()
 		return
 	}
+	if c.idle == nil {
+		c.idle = make(chan struct{})
+	}
+	idle := c.idle
+	c.mu.Unlock()
 	select {
-	case <-pending.done:
+	case <-idle:
 	case <-ctx.Done():
 	}
 }

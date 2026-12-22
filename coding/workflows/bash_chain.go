@@ -392,20 +392,14 @@ func (c *Controller) makeBashChainTool() extension.ToolDefinition {
 }
 
 func bashChainRootTool(pi extension.API) extension.ToolDefinition {
-	return extension.ToolDefinition{
-		Name:          "bash_chain",
-		Label:         "bash_chain",
-		Description:   "Run a guarded chain of sequential shell commands (e.g. build -> test -> lint) through the native bash executor without extra LLM turns between passing steps.",
-		PromptSnippet: "Run a guarded multi-step bash chain (e.g. build -> test -> lint) in one turn.",
-		Parameters:    (&Controller{}).makeBashChainTool().Parameters,
-		ExecutionMode: "sequential",
-		DefaultActive: new(false),
-		Execute: func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
-			ctrl, err := controllerFromCtx(ctx, pi)
-			if err != nil {
-				return extension.AgentToolResult{}, err
-			}
-			return ctrl.makeBashChainTool().Execute(ctx, id, args, upd)
-		},
+	def := (&Controller{}).makeBashChainTool()
+	def.DefaultActive = new(false)
+	def.Execute = func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+		ctrl, err := controllerFromCtx(ctx, pi)
+		if err != nil {
+			return extension.AgentToolResult{}, err
+		}
+		return ctrl.makeBashChainTool().Execute(ctx, id, args, upd)
 	}
+	return def
 }

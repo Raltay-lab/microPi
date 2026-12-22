@@ -6,6 +6,7 @@ package tools
 // (JobSpec.ParentID), so wait (S3) can scope jobs per agent. The root session keeps ParentID == "".
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
@@ -15,7 +16,13 @@ func TestBashBackgroundJobRecordsOwnerAgentIDAsParentID(t *testing.T) {
 	mgr := jobs.NewManager()
 	defer mgr.KillAll()
 	bt := &BashTool{CWD: t.TempDir(), BackgroundJobs: mgr, OwnerAgentID: "sub-7"}
-	runBash(t, bt, map[string]any{"command": "sleep 30", "background": true})
+	text, _ := runBash(t, bt, map[string]any{"command": "sleep 30", "background": true})
+	if strings.Contains(text, "An automatic message will report") {
+		t.Fatalf("subagent moveToBackground falsely promised auto-report: %s", text)
+	}
+	if want := "This job belongs to your subagent session. Call wait(on: [bg1]) before finishing your turn if you need its result."; !strings.Contains(text, want) {
+		t.Fatalf("subagent moveToBackground text = %q, want substring %q", text, want)
+	}
 	job, ok := mgr.Get("bg1")
 	if !ok {
 		t.Fatal("no background job recorded")

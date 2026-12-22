@@ -54,21 +54,105 @@ func TestCutOffStepDownRespectsModelSupportedLevels(t *testing.T) {
 func TestUnsupportedThinkingErrorRecoveryLearnsLevels(t *testing.T) {
 	model := &ai.Model{
 		ID:           "qwen4-live",
-		ProviderMeta: ai.ProviderMetadata{Reasoning: true},
+		ProviderMeta: ai.ProviderMetadata{ProviderID: "radiance", Reasoning: true},
 	}
 	var c cutOffResponses
 	msg := &agent.AssistantMessage{
 		StopReason:   ai.StopReasonError,
 		ErrorMessage: `400 unsupported_value: reasoning_effort="medium" not allowed; supported values are: 'low', 'high', 'xhigh'`,
 	}
-	notice := c.answerForModel(msg, 32768, model)
-	if notice == nil {
-		t.Fatalf("expected recovery notice on unsupported_value thinking error")
+	// answerForModel no longer emits a user-role notice on StopReasonError and does not reset cut-off counters.
+	c.inARow.Store(1)
+	if notice := c.answerForModel(msg, 32768, model); notice != nil {
+		t.Fatalf("expected no user-role notice from answerForModel on StopReasonError, got %+v", notice)
 	}
-	if got := ai.ClampThinkingLevel(model, ai.ThinkingMedium); got == ai.ThinkingMedium {
-		t.Fatalf("expected medium to be clamped away after learning supported levels, got %q", got)
+	if c.inARow.Load() != 1 {
+		t.Fatalf("unrelated or unsupported StopReasonError must not reset inARow, got %d", c.inARow.Load())
 	}
-	if got := c.thinkingLevelForModel(ai.ThinkingMedium, model); got == ai.ThinkingMedium {
-		t.Fatalf("expected thinkingLevelForModel to avoid unsupported medium, got %q", got)
+	c.inARow.Store(0)
+
+	if !c.learnUnsupportedThinking(msg, model) {
+		t.Fatalf("expected learnUnsupportedThinking to succeed")
+	}
+	// Shared *ai.Model must NEVER be mutated in place.
+	if model.ThinkingLevelMap != nil {
+		t.Fatalf("shared model.ThinkingLevelMap was mutated: %+v", model.ThinkingLevelMap)
+	}
+	// Cloned model carries learned ThinkingLevelMap.
+	cloned := c.applyLearnedThinking(model)
+	if cloned == model {
+		t.Fatalf("expected shallow clone from applyLearnedThinking")
+	}
+	if got := ai.ClampThinkingLevel(cloned, ai.ThinkingMedium); got == ai.ThinkingMedium {
+		t.Fatalf("expected medium to be clamped away on cloned model, got %q", got)
+	}
+	// nearestSupportedThinking steps DOWN from medium -> low rather than clamping UP to high.
+	if got := c.thinkingLevelForModel(ai.ThinkingMedium, model); got != ai.ThinkingLow {
+		t.Fatalf("thinkingLevelForModel(medium) = %q, want %q (step down)", got, ai.ThinkingLow)
+	}
+}
+
+func TestParseSupportedThinkingLevels_PreservesNoneAndRejectsUnrelatedUnsupportedValue(t *testing.T) {
+	nemoErr := `400 unsupported_value: invalid reasoning_effort. expected one of ["none", "minimal", "low", "high", "max"]`
+	wire := parseSupportedThinkingLevelWire(nemoErr)
+	if wire[ai.ThinkingOff] != "none" {
+		t.Fatalf("wire[ThinkingOff] = %q, want %q", wire[ai.ThinkingOff], "none")
+	}
+	model := &ai.Model{
+		ID:           "nemo",
+		ProviderMeta: ai.ProviderMetadata{ProviderID: "radiance", Reasoning: true},
+	}
+	var c cutOffResponses
+	msg := &agent.AssistantMessage{StopReason: ai.StopReasonError, ErrorMessage: nemoErr}
+	if !c.learnUnsupportedThinking(msg, model) {
+		t.Fatal("expected learnUnsupportedThinking to record nemo levels")
+	}
+	cloned := c.applyLearnedThinking(model)
+	if got := cloned.ThinkingLevelMap[ai.ThinkingOff]; got == nil || *got != "none" {
+		t.Fatalf("cloned ThinkingLevelMap[off] = %v, want \"none\"", got)
+	}
+
+	// Unrelated unsupported_value errors must NEVER match or poison thinking levels.
+	unrelated := []string{
+		`400 unsupported_value: tool_choice="foo" is not supported. Supported values are: 'none', 'auto'`,
+		`400 unsupported_value: image_detail="ultra" is not supported. Supported values are: 'low', 'high', 'auto'`,
+		`400 unsupported_value: verbosity="extreme" is not supported. Supported values are: 'low', 'medium', 'high'`,
+	}
+	for _, errMsg := range unrelated {
+		if got := parseSupportedThinkingLevels(errMsg); got != nil {
+			t.Fatalf("parseSupportedThinkingLevels(%q) = %v, want nil", errMsg, got)
+		}
+	}
+}
+
+func TestUnsupportedThinkingRecoveryInSessionRecovery(t *testing.T) {
+	errMsg := `400 unsupported_value: reasoning_effort="medium" is not supported. Supported values are: 'low', 'high', 'xhigh'`
+	h := newRecoveryHarness(t, harnessOptions{maxTokens: 32768, reasoning: true},
+		func([]ai.Message) *ai.AssistantMessage {
+			return &ai.AssistantMessage{
+				StopReason:   ai.StopReasonError,
+				ErrorMessage: errMsg,
+				Provider:     "faux",
+				Model:        "faux-1",
+			}
+		},
+		fauxReply("Recovered!", ai.StopReasonStop, 0),
+	)
+	if err := h.session.SetThinkingLevel(ai.ThinkingMedium); err != nil {
+		t.Fatal(err)
+	}
+	levels := recordThinkingLevels(h)
+	promptHarness(t, h, "hello")
+	if got := h.provider.callCount(); got != 2 {
+		t.Fatalf("provider calls = %d, want 2", got)
+	}
+	if got := cutOffNotices(h); got != 0 {
+		t.Fatalf("expected 0 user-role cut-off notices, got %d", got)
+	}
+	if got, want := levels(), []string{"medium", "low"}; !slices.Equal(got, want) {
+		t.Fatalf("levels = %v, want %v", got, want)
+	}
+	if last := lastAssistant(h); last == nil || last.StopReason != ai.StopReasonStop {
+		t.Fatalf("last assistant = %+v, want normal stop", last)
 	}
 }

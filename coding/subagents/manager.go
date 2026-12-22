@@ -48,7 +48,9 @@ type InvokeSpec struct {
 	CWD          string `json:"-"` // optional explicit working directory override (e.g. verifier auditing a worktree)
 	// Verdict makes the subagent a judge: it gets the verdict tool, its turn ends with a recorded pass/fail
 	// decision, and InvokeAndWait returns that decision as InvokeResult.Verdict.
-	Verdict bool `json:"verdict,omitempty"`
+	Verdict             bool   `json:"verdict,omitempty"`
+	reuseWorktreePath   string // internal: reuse an existing preserved worktree on local Migrate
+	reuseWorktreeBranch string // internal: branch paired with reuseWorktreePath
 }
 
 // InvokeResult is returned when a subagent is launched (and optionally waited on).
@@ -138,6 +140,7 @@ type subagentInstance struct {
 
 	mu               sync.Mutex
 	running          bool
+	migrating        bool
 	closed           bool
 	killed           bool
 	inFlightTools    int  // µPi: #96 active tool executions; 0 means safe to interrupt model generation
@@ -372,9 +375,12 @@ func (m *Manager) tryCloseOnIdle(inst *subagentInstance) bool {
 	}
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
-	if inst.closed {
-		delete(m.instances, inst.id)
-		return true
+	if inst.closed || inst.migrating {
+		if inst.closed {
+			delete(m.instances, inst.id)
+			return true
+		}
+		return false
 	}
 	if len(inst.inbox) > 0 {
 		return false
@@ -421,11 +427,16 @@ func (m *Manager) AvailableRoles() []RoleSpec {
 
 // Invoke starts a new background subagent registered on the root hub and returns immediately.
 func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, error) {
+	res, _, err := m.invoke(ctx, spec)
+	return res, err
+}
+
+func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *subagentInstance, error) {
 	if m == nil || m.rootSess == nil || m.hub == nil {
-		return InvokeResult{}, errors.New("subagent manager is not initialized")
+		return InvokeResult{}, nil, errors.New("subagent manager is not initialized")
 	}
 	if strings.TrimSpace(spec.Prompt) == "" {
-		return InvokeResult{}, errors.New("subagent prompt is required")
+		return InvokeResult{}, nil, errors.New("subagent prompt is required")
 	}
 	cfg := m.Config()
 	nextDepth := spec.Depth
@@ -433,14 +444,14 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		nextDepth = 1
 	}
 	if nextDepth > cfg.MaxDepth {
-		return InvokeResult{}, fmt.Errorf("subagent depth limit reached (depth %d > maxDepth %d)", nextDepth, cfg.MaxDepth)
+		return InvokeResult{}, nil, fmt.Errorf("subagent depth limit reached (depth %d > maxDepth %d)", nextDepth, cfg.MaxDepth)
 	}
 
 	// Atomically check disposal, resolve host capacity, and reserve global + per-host concurrency slots under m.mu.
 	m.mu.Lock()
 	if m.disposed {
 		m.mu.Unlock()
-		return InvokeResult{}, errors.New("subagent manager is disposed")
+		return InvokeResult{}, nil, errors.New("subagent manager is disposed")
 	}
 	runningCount := m.inFlight
 	for _, inst := range m.instances {
@@ -452,12 +463,12 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 	}
 	if runningCount >= cfg.MaxConcurrent {
 		m.mu.Unlock()
-		return InvokeResult{}, fmt.Errorf("subagent concurrency limit reached (%d/%d running)", runningCount, cfg.MaxConcurrent)
+		return InvokeResult{}, nil, fmt.Errorf("subagent concurrency limit reached (%d/%d running)", runningCount, cfg.MaxConcurrent)
 	}
 	chosenHost, hostErr := m.resolveHostLocked(cfg, spec.Host)
 	if hostErr != nil {
 		m.mu.Unlock()
-		return InvokeResult{}, hostErr
+		return InvokeResult{}, nil, hostErr
 	}
 	hostKey := strings.ToLower(strings.TrimSpace(chosenHost.name))
 	if hostKey == "" {
@@ -497,7 +508,7 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 	// µPi: Item 10 — check subagent cache-reuse setting/kill-switch and default omitted type_name to "self".
 	if spec.Fork {
 		if !SubagentCacheReuseEnabled() || !cfg.CacheReuseEnabled() {
-			return InvokeResult{}, errors.New("subagent cache reuse is disabled (subagents.cacheReuse=false or MICROPI_SUBAGENT_CACHE_REUSE=0)")
+			return InvokeResult{}, nil, errors.New("subagent cache reuse is disabled (subagents.cacheReuse=false or MICROPI_SUBAGENT_CACHE_REUSE=0)")
 		}
 		if strings.TrimSpace(spec.TypeName) == "" {
 			spec.TypeName = "self"
@@ -506,7 +517,7 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 
 	roleSpec, ok := m.ResolveRole(spec.TypeName)
 	if !ok {
-		return InvokeResult{}, fmt.Errorf("unknown subagent type %q (define it with define_subagent or use a built-in role: research, architect, implementer, challenger, verifier, orchestrator, sentinel, self)", spec.TypeName)
+		return InvokeResult{}, nil, fmt.Errorf("unknown subagent type %q (define it with define_subagent or use a built-in role: %s)", spec.TypeName, BuiltinRoleList())
 	}
 	roleLabel := strings.TrimSpace(spec.Role)
 	if roleLabel == "" {
@@ -515,7 +526,7 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 
 	rootSvcs := m.rootSess.Services()
 	if rootSvcs == nil {
-		return InvokeResult{}, errors.New("root session services unavailable")
+		return InvokeResult{}, nil, errors.New("root session services unavailable")
 	}
 
 	parentSess := m.rootSess
@@ -616,12 +627,25 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		remoteMgr, connErr = m.getOrConnectRemote(ctx, chosenHost.target)
 		if connErr != nil {
 			m.cleanupFailedStart(inst, connErr)
-			return InvokeResult{}, connErr
+			return InvokeResult{}, nil, connErr
 		}
 		inst.hostName = chosenHost.name
 	}
 	remoteTarget, remoteActive := remoteMgr.Target()
-	if !remoteActive && strings.EqualFold(strings.TrimSpace(spec.Workspace), "worktree") {
+	if !remoteActive && spec.reuseWorktreePath != "" {
+		wtPath, wtBranch = spec.reuseWorktreePath, spec.reuseWorktreeBranch
+		childCWD = wtPath
+		workspaceMode = "worktree"
+		inst.mu.Lock()
+		inst.worktreePath = wtPath
+		inst.worktreeBranch = wtBranch
+		inst.mu.Unlock()
+		handle.Update(func(j *jobs.Job) {
+			j.CWD = childCWD
+			j.WorktreePath = wtPath
+			j.WorktreeBranch = wtBranch
+		})
+	} else if !remoteActive && strings.EqualFold(strings.TrimSpace(spec.Workspace), "worktree") {
 		wtBase := ""
 		if agentDir := rootSvcs.AgentDir(); agentDir != "" {
 			sessKey := sanitizeBranchSegment(m.rootSess.ID())
@@ -633,9 +657,9 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 			// instead of silently degrading to shared-checkout edits (BugLedger finding d).
 			m.cleanupFailedStart(inst, wtErr)
 			if errors.Is(wtErr, ErrNotGitRepo) {
-				return InvokeResult{}, fmt.Errorf("create worktree for subagent %s: workspace=worktree requires a git repository (CWD %q is not a git repo); use workspace=inherit or launch from inside the git repository", inst.id, m.rootSess.CWD())
+				return InvokeResult{}, nil, fmt.Errorf("create worktree for subagent %s: workspace=worktree requires a git repository (CWD %q is not a git repo); use workspace=inherit or launch from inside the git repository", inst.id, m.rootSess.CWD())
 			}
-			return InvokeResult{}, fmt.Errorf("create worktree for subagent %s: %w", inst.id, wtErr)
+			return InvokeResult{}, nil, fmt.Errorf("create worktree for subagent %s: %w", inst.id, wtErr)
 		} else {
 			wtPath, wtBranch = p, br
 			childCWD = wtPath
@@ -675,7 +699,7 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		sm, smErr := coding.NewInMemorySessionManager(childCWD)
 		if smErr != nil {
 			m.cleanupFailedStart(inst, smErr)
-			return InvokeResult{}, smErr
+			return InvokeResult{}, nil, smErr
 		}
 		childSM = sm
 	}
@@ -712,6 +736,42 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 								Block:  true,
 								Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash command blocked (%s).", roleSpec.Name, oneLineSummary(cmd, 80)),
 							}, nil
+						}
+					}
+					if evt.ToolName == "bash_chain" {
+						rawSteps, ok := evt.Input["steps"].([]any)
+						if !ok || len(rawSteps) == 0 {
+							return extension.ToolCallEventResult{
+								Block:  true,
+								Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain steps could not be validated.", roleSpec.Name),
+							}, nil
+						}
+						for _, raw := range rawSteps {
+							m, ok := raw.(map[string]any)
+							if !ok {
+								return extension.ToolCallEventResult{
+									Block:  true,
+									Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain step could not be validated.", roleSpec.Name),
+								}, nil
+							}
+							if rawCmd, exists := m["command"]; exists {
+								cmd, ok := rawCmd.(string)
+								if !ok || !IsSafeReadOnlyBash(cmd) {
+									return extension.ToolCallEventResult{
+										Block:  true,
+										Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash_chain command blocked (%s).", roleSpec.Name, oneLineSummary(fmt.Sprint(rawCmd), 80)),
+									}, nil
+								}
+							}
+							if rawOnFail, exists := m["on_fail"]; exists && rawOnFail != nil {
+								onFail, ok := rawOnFail.(string)
+								if !ok || (strings.TrimSpace(onFail) != "" && !IsSafeReadOnlyBash(onFail)) {
+									return extension.ToolCallEventResult{
+										Block:  true,
+										Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash_chain on_fail command blocked (%s).", roleSpec.Name, oneLineSummary(fmt.Sprint(rawOnFail), 80)),
+									}, nil
+								}
+							}
 						}
 					}
 					return extension.ToolCallEventResult{}, nil
@@ -767,10 +827,28 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 							Reason: fmt.Sprintf("Subagent role %q cannot use %s (subagents disabled or max depth reached).", roleSpec.Name, evt.ToolName),
 						}, nil
 					}
-					if len(allowedTools) > 0 && evt.ToolName != "send_message" && !slices.Contains(allowedTools, evt.ToolName) {
+					if len(allowedTools) > 0 && evt.ToolName != "send_message" && !(spec.Verdict && evt.ToolName == "verdict") && !slices.Contains(allowedTools, evt.ToolName) {
 						return extension.ToolCallEventResult{
 							Block:  true,
 							Reason: fmt.Sprintf("Subagent role %q does not allow tool %q.", roleSpec.Name, evt.ToolName),
+						}, nil
+					}
+					return extension.ToolCallEventResult{}, nil
+				})
+				return nil
+			},
+		})
+	}
+	if spec.Verdict {
+		// Block further tool calls in the same turn once a judge has recorded a verdict.
+		inlineExts = append(inlineExts, extension.NamedInlineExtension{
+			Name: "subagent-verdict-guard",
+			Factory: func(pi extension.API) error {
+				extension.OnReadOnlyTransparentToolCall(pi, func(_ context.Context, _ extension.ToolCallEvent) (extension.ToolCallEventResult, error) {
+					if inst.hasVerdict() {
+						return extension.ToolCallEventResult{
+							Block:  true,
+							Reason: "Verdict already recorded; judge turn has ended.",
 						}, nil
 					}
 					return extension.ToolCallEventResult{}, nil
@@ -857,11 +935,17 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 	})
 	if err != nil {
 		m.cleanupFailedStart(inst, err)
-		return InvokeResult{}, fmt.Errorf("create subagent services: %w", err)
+		return InvokeResult{}, nil, fmt.Errorf("create subagent services: %w", err)
 	}
 
 	// Assemble child custom tools: always send_message, plus subagent tools if allowed (or present in parent for fork KV-cache parity).
-	customTools := []extension.ToolDefinition{m.makeSendMessageTool(inst.id)}
+	var sendTool extension.ToolDefinition
+	if spec.Fork {
+		sendTool = m.makeForkSendMessageTool(inst.id)
+	} else {
+		sendTool = m.makeSendMessageTool(inst.id, spec.ParentID)
+	}
+	customTools := []extension.ToolDefinition{sendTool}
 	if spec.Verdict {
 		customTools = append(customTools, m.makeVerdictTool(inst))
 	}
@@ -906,7 +990,14 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		}
 	} else {
 		if len(roleSpec.Tools) > 0 {
-			createOpts.Tools = slices.Clone(roleSpec.Tools)
+			tools := slices.Clone(roleSpec.Tools)
+			if !slices.Contains(tools, "send_message") {
+				tools = append(tools, "send_message")
+			}
+			if spec.Verdict && !slices.Contains(tools, "verdict") {
+				tools = append(tools, "verdict")
+			}
+			createOpts.Tools = tools
 		} else if !roleSpec.EnableWrite {
 			createOpts.ExcludeTools = []string{"edit", "write", "powershell"}
 		}
@@ -922,11 +1013,25 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 	if err != nil {
 		childSvcs.Close()
 		m.cleanupFailedStart(inst, err)
-		return InvokeResult{}, fmt.Errorf("create subagent session: %w", err)
+		return InvokeResult{}, nil, fmt.Errorf("create subagent session: %w", err)
 	}
 	_ = created.Session.BindExtensions(context.Background(), coding.ExtensionBindings{
 		Mode: extension.ModePrint,
 	})
+	if spec.Verdict {
+		// End the judge's turn immediately once verdict is recorded, even when verdict was batched
+		// with other tool calls whose own Terminate flag is false.
+		prevFinish := created.Session.Agent().FinishTurnHook()
+		created.Session.Agent().SetFinishTurn(func(ctx context.Context, turn agent.AgentTurnContext) (*agent.AgentTurnDecision, error) {
+			if inst.hasVerdict() {
+				return &agent.AgentTurnDecision{Action: agent.AgentTurnEnd}, nil
+			}
+			if prevFinish != nil {
+				return prevFinish(ctx, turn)
+			}
+			return nil, nil
+		})
+	}
 
 	if spec.Fork && len(forkPrefix) > 0 {
 		if len(created.Session.Messages()) == 0 {
@@ -973,7 +1078,7 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 			errMsg = fmt.Sprintf("parent subagent %s is no longer active", spec.ParentID)
 		}
 		m.cleanupFailedStart(inst, errors.New(errMsg))
-		return InvokeResult{}, errors.New(errMsg)
+		return InvokeResult{}, nil, errors.New(errMsg)
 	}
 	unsub := created.Session.Subscribe(inst.onAgentEvent)
 	m.instances[inst.id] = inst
@@ -1001,16 +1106,15 @@ func (m *Manager) Invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, er
 		Status:               string(jobs.StatusRunning),
 		CachePrefixShared:    cachePrefixShared,
 		ForkedPrefixMessages: len(forkPrefix),
-	}, nil
+	}, inst, nil
 }
 
 // InvokeAndWait launches a subagent and blocks until its first turn settles (idle/done/failed/killed) or ctx cancels.
 func (m *Manager) InvokeAndWait(ctx context.Context, spec InvokeSpec) (InvokeResult, error) {
-	res, err := m.Invoke(ctx, spec)
+	res, inst, err := m.invoke(ctx, spec)
 	if err != nil {
 		return res, err
 	}
-	inst := m.lookup(res.ID)
 	if inst == nil {
 		return res, nil
 	}
@@ -1188,7 +1292,6 @@ func (m *Manager) KillAll() {
 		return
 	}
 	for _, sub := range active {
-		fmt.Fprintf(os.Stderr, "[subagents] killing %s (origin=session_dispose)\n", sub.ID)
 		m.hub.Kill(sub.ID)
 	}
 }
@@ -1364,6 +1467,10 @@ func (inst *subagentInstance) deliver(msg jobs.HubMessage) error {
 		inst.mu.Unlock()
 		return fmt.Errorf("subagent %s is closed", inst.id)
 	}
+	if inst.migrating {
+		inst.mu.Unlock()
+		return fmt.Errorf("subagent %s is migrating", inst.id)
+	}
 	isRunning := inst.running
 	inFlightTools := inst.inFlightTools
 	sess := inst.sess
@@ -1480,6 +1587,52 @@ func extractTurnOutcome(sess *coding.Session, prevMsgCount int, sendErr error) (
 	return reply, turnErr
 }
 
+// runTurnWithSteer runs one turn and pivots cleanly if deliver() aborted an active
+// model-generation stream to deliver a steering message. Shared by runPrompt and nudgeForVerdict.
+func (inst *subagentInstance) runTurnWithSteer(ctx context.Context, promptText string, resetVerdictOnSteer bool) (prevCount int, sendErr error) {
+	currentPrompt := promptText
+	for {
+		inst.appendTranscript(jobs.TranscriptEntry{Role: "user", Text: currentPrompt})
+
+		prevCount = 0
+		if inst.sess != nil {
+			prevCount = len(inst.sess.Messages())
+		}
+		sendErr = inst.sendTurn(ctx, currentPrompt)
+
+		// µPi: #96 if deliver() intentionally aborted an active model-generation stream
+		// to deliver a steering message, pivot immediately to the queued steering message
+		// without reporting a spurious abort error or flickering idle.
+		inst.mu.Lock()
+		wasSteerInterrupted := inst.steerInterrupted
+		inst.steerInterrupted = false
+		inst.inFlightTools = 0
+		inst.mu.Unlock()
+
+		if wasSteerInterrupted && ctx.Err() == nil {
+			select {
+			case nextMsg := <-inst.inbox:
+				if resetVerdictOnSteer {
+					inst.mu.Lock()
+					inst.verdict = nil
+					inst.mu.Unlock()
+				}
+				currentPrompt = hubMessageText(nextMsg)
+				sendErr = nil
+				inst.handle.Update(func(j *jobs.Job) {
+					j.Status = jobs.StatusRunning
+					j.StateDetail = "steered"
+				})
+				continue
+			default:
+			}
+		}
+
+		break
+	}
+	return prevCount, sendErr
+}
+
 func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string, unsub func()) {
 	defer func() {
 		if unsub != nil {
@@ -1555,43 +1708,7 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			j.StateDetail = "thinking"
 		})
 
-		currentPrompt := promptText
-		var prevCount int
-		var sendErr error
-		for {
-			inst.appendTranscript(jobs.TranscriptEntry{Role: "user", Text: currentPrompt})
-
-			prevCount = 0
-			if inst.sess != nil {
-				prevCount = len(inst.sess.Messages())
-			}
-			sendErr = inst.sendTurn(ctx, currentPrompt)
-
-			// µPi: #96 if deliver() intentionally aborted an active model-generation stream
-			// to deliver a steering message, pivot immediately to the queued steering message
-			// without reporting a spurious abort error or flickering idle.
-			inst.mu.Lock()
-			wasSteerInterrupted := inst.steerInterrupted
-			inst.steerInterrupted = false
-			inst.inFlightTools = 0
-			inst.mu.Unlock()
-
-			if wasSteerInterrupted && ctx.Err() == nil {
-				select {
-				case nextMsg := <-inst.inbox:
-					currentPrompt = hubMessageText(nextMsg)
-					sendErr = nil
-					inst.handle.Update(func(j *jobs.Job) {
-						j.Status = jobs.StatusRunning
-						j.StateDetail = "steered"
-					})
-					continue
-				default:
-				}
-			}
-
-			break
-		}
+		prevCount, sendErr := inst.runTurnWithSteer(ctx, promptText, true)
 		reply, turnErr := extractTurnOutcome(inst.sess, prevCount, sendErr)
 
 		// µPi: a judge that ended without a verdict is asked for it before its turn counts as verdict-less.
@@ -1647,6 +1764,9 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			}
 			if reportBody == "" {
 				reportBody = "(subagent finished turn with no text output)"
+			}
+			if inst.verdictTool && inst.verdict == nil {
+				reportBody = "[verdict: none] " + reportBody
 			}
 			if inst.parentID == "" || inst.parentID == jobs.RootAgentID {
 				inst.handle.NotifyParent(reportBody)

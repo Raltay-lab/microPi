@@ -13,7 +13,9 @@ import (
 
 // µPi: zero-dependency pure-Go Linux PTY allocation using /dev/ptmx and TIOCGPTN.
 func startPTYCommand(cmd *exec.Cmd, cols, rows uint16) (*os.File, error) {
-	masterFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	// Open non-blocking so Go's netpoller manages the master FD and Close() immediately wakes readLoop(),
+	// even if a background descendant still holds the slave PTY open.
+	masterFD, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open /dev/ptmx: %w", err)
 	}

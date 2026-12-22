@@ -201,8 +201,10 @@ func (c *listenControls) each(stop bool, fn func(rpcSessionControls)) {
 
 // listenHosts is the set of extension Hosts of live connections. pig additive (D232).
 type listenHosts struct {
-	mu sync.Mutex
-	m  map[*subprocess.Host]struct{}
+	mu          sync.Mutex
+	m           map[*subprocess.Host]struct{}
+	nextTermID  int
+	terminators map[int]func()
 }
 
 // add tracks the build's Host and returns the function that forgets it.
@@ -224,21 +226,48 @@ func (h *listenHosts) add(build *cliBuild) (remove func()) {
 	}
 }
 
+// addTerminator tracks a connection's TerminateProcesses callback so replacement hosts created by builder.rebuild are also killed on forced signal exit.
+func (h *listenHosts) addTerminator(fn func()) (remove func()) {
+	if fn == nil {
+		return func() {}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.terminators == nil {
+		h.terminators = map[int]func(){}
+	}
+	id := h.nextTermID
+	h.nextTermID++
+	h.terminators[id] = fn
+	return func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		delete(h.terminators, id)
+	}
+}
+
 func (h *listenHosts) len() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.m)
 }
 
-// terminate kills the extension processes of every live Host.
+// terminate kills the extension processes of every live Host and registered session factory.
 func (h *listenHosts) terminate() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	hosts := make([]*subprocess.Host, 0, len(h.m))
 	for host := range h.m {
 		hosts = append(hosts, host)
 	}
+	terminators := make([]func(), 0, len(h.terminators))
+	for _, fn := range h.terminators {
+		terminators = append(terminators, fn)
+	}
+	h.mu.Unlock()
 	subprocess.TerminateHostProcesses(hosts...)
+	for _, fn := range terminators {
+		fn()
+	}
 }
 
 // netErrorCause is the cause inside a *net.OpError, whose address is the private bind path of listenPrivateUnixSocket, a directory that no longer exists once the socket is linked into place. pig additive (D232).
@@ -389,8 +418,9 @@ func runRPCListen(ctx context.Context, flags Args, activePiglet *piglet.Piglet, 
 				connResources.Build = build
 				connResources.Transport = &rpcTransport{
 					in: conn, out: conn,
-					exit:     func(int) { _ = conn.Close() },
-					register: controls.add,
+					exit:               func(int) { _ = conn.Close() },
+					register:           controls.add,
+					registerTerminator: hosts.addTerminator,
 				}
 				code := runRPCMode(ctx, flags, activePiglet, connResources)
 				slog.Debug("rpc connection ended", "exit", code)

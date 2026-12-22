@@ -48,21 +48,34 @@ func Squash(s string) string {
 // "https://arxiv.org/abs/2405.12345", "https://www.alphaxiv.org/abs/2405.1234",
 // "cs/0601001") into a bare version-free ID.
 func NormalizeID(raw string) (string, bool) {
+	return normalizeIDKeepVersion(raw, false)
+}
+
+func normalizeIDKeepVersion(raw string, keepVersion bool) (string, bool) {
 	s := strings.TrimSpace(raw)
-	for _, marker := range []string{"/abs/", "/pdf/", "/html/", "/overview/"} {
+	if s == "" || strings.ContainsAny(s, " \t\r\n\\") {
+		return "", false
+	}
+	for _, marker := range []string{"/abs/", "/pdf/", "/html/", "/e-print/", "/overview/"} {
 		if idx := strings.Index(s, marker); idx >= 0 {
 			s = s[idx+len(marker):]
 			break
 		}
 	}
-	s = strings.TrimPrefix(s, "arXiv:")
-	s = strings.TrimPrefix(s, "arxiv:")
+	if len(s) >= 6 && strings.EqualFold(s[:6], "arxiv:") {
+		s = strings.TrimSpace(s[6:])
+	}
 	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
 		s = s[:idx]
 	}
 	s = strings.TrimSuffix(s, "/")
 	s = strings.TrimSuffix(s, ".pdf")
+	if strings.Contains(s, "..") {
+		return "", false
+	}
+	version := ""
 	if v := strings.LastIndexByte(s, 'v'); v > 0 && v+1 < len(s) && isASCIIDigits(s[v+1:]) {
+		version = s[v:]
 		s = s[:v]
 	}
 	if archive, number, ok := strings.Cut(s, "/"); ok {
@@ -76,12 +89,18 @@ func NormalizeID(raw string) (string, bool) {
 				return "", false
 			}
 		}
+		if keepVersion {
+			return s + version, true
+		}
 		return s, true
 	}
 	// New style: YYMM.NNNN or YYMM.NNNNN.
 	a, b, ok := strings.Cut(s, ".")
 	if !ok || len(a) != 4 || len(b) < 4 || len(b) > 5 || !isASCIIDigits(a) || !isASCIIDigits(b) {
 		return "", false
+	}
+	if keepVersion {
+		return s + version, true
 	}
 	return s, true
 }

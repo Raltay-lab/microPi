@@ -55,8 +55,8 @@ func (t *WaitTool) Label() string { return "wait" }
 func (t *WaitTool) Schema() ai.ToolSchema {
 	return toolSchemaWithParameters(ai.ToolSchema{
 		Name:        "wait",
-		Description: "Wait for one of your background jobs to end and get its report. Optional: pass on with hub job IDs and/or subagent IDs to wait on in addition to your own jobs; watching a subagent also waits on its own background jobs.",
-	}, `{"type":"object","properties":{"on":{"type":"array","items":{"type":"string"},"description":"Hub job IDs and/or subagent IDs to wait on, in addition to your own background jobs. Watching a subagent also covers its own background jobs. An ID that names no known hub job is an error."}}}`, false)
+		Description: "Wait for your own background bash jobs to end and get their report. Pass background job IDs (e.g., bg1) and/or subagent IDs (e.g., sub1) in on to wait on them too; root wait() without on only covers root's own bash jobs, and watching a subagent also covers its own background jobs.",
+	}, `{"type":"object","properties":{"on":{"type":"array","items":{"type":"string"},"description":"Background job IDs (e.g., bg1) and/or subagent IDs (e.g., sub1) to wait on in addition to your own jobs. Watching a subagent also covers its own background jobs. An unknown ID is an error."}}}`, false)
 }
 
 func (t *WaitTool) ExecutionMode() agent.ToolExecutionMode { return agent.ToolModeParallel }
@@ -122,7 +122,7 @@ func (t *WaitTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 			// µPi: 'Hardened wait' D6: hub messages addressed to this session and claimed
 			// with the take are part of the report, not only the inbox delivery.
 			for _, msg := range j.PendingAddressed {
-				msgBlocks = append(msgBlocks, fmt.Sprintf("Message from %s (hub):\n%s", msg.From, msg.Body))
+				msgBlocks = append(msgBlocks, fmt.Sprintf("[Message from agent %s]:\n%s", msg.From, msg.Body))
 			}
 			// µPi: 'Hardened wait' M3 MAJOR-1: only jobs whose report this take actually
 			// claimed render a report block. An addressed-only claim on a job whose report is
@@ -208,7 +208,7 @@ func (t *WaitTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 	}
 
 	if len(unknown) > 0 {
-		return waitToolError(fmt.Sprintf("wait: unknown job or subagent ID %s. Wait only knows the IDs the hub lists; a watched ID must name a background job or a subagent.", strings.Join(unknown, ", "))), nil
+		return waitToolError(fmt.Sprintf("wait: unknown job or subagent ID %s. Pass a known background job ID (e.g., bg1) or subagent ID (e.g., sub1).", strings.Join(unknown, ", "))), nil
 	}
 
 	// µPi: 'Hardened wait' P1: never park on an empty event set. With nothing live in the
@@ -293,7 +293,7 @@ func (t *WaitTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 			// woken by user input or by a hub message another parallel waiter of the same
 			// session already claimed; the text must not misattribute it to the user alone.
 			return agent.AgentToolResult{
-				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Wait ended for an incoming message (user input or a hub message)."}},
+				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Wait ended for an incoming message (user input or an agent message)."}},
 				Details: map[string]any{"jobs": []string{}},
 			}, nil
 		case jobs.OutcomeEnded:

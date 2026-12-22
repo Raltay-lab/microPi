@@ -49,9 +49,10 @@ type Options struct {
 // InlineExtension returns the built-in inline extension entry for micropiext.
 func InlineExtension() extension.InlineExtension {
 	return extension.NamedInlineExtension{
-		Name:    ExtensionName,
-		Factory: Register,
-		Builtin: true,
+		Name:        ExtensionName,
+		Factory:     Register,
+		Replaceable: true,
+		Builtin:     true,
 	}
 }
 

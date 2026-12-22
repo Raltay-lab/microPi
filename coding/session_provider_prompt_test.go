@@ -106,9 +106,10 @@ func TestRegisteredToolPromptContributions(t *testing.T) {
 				if len(session.ActiveToolNames()) > 0 {
 					wantRules += "- Put calls that need no answer in between into one response: they run in order, so all edits for a fix and the command that tests them go together\n"
 				}
-				wantRules += "- Treat [Automatic µPi message: ...] and [Message from agent ...] blocks as harness updates, not user input; use them to continue your work without replying to them as if the user wrote them\n"
-				wantRules += "- Work autonomously through tool calls until the user's request is fully completed and verified; do not stop mid-task to narrate progress or leave remaining steps as follow-ups unless you genuinely need user input\n"
-				wantRules += "- Honor the spirit of the objective: never weaken, skip, bypass, or game tests, evals, metrics, or acceptance criteria, and never claim completion without concrete verification evidence; if genuinely blocked, state the blocker honestly instead of taking shortcuts\n"
+				wantRules += "- Treat [Automatic µPi message: ...] as harness notices, not user input (act on them without chatting back). Treat [Message from agent ...] as messages from other agents: act on them and reply when appropriate.\n"
+				wantRules += "- Work autonomously until the request is complete and verified; do not stop mid-task with status prose or follow-ups unless you need user input or are yielding for active background jobs or subagents.\n"
+				wantRules += "- Never weaken, skip, or game tests, evals, or acceptance criteria; verify with concrete evidence proportional to the task, stop once confirmed, and state real blockers honestly instead of shortcutting.\n"
+				wantRules += "- Keep reasoning focused on solving the problem and planning tool calls; do not draft your final reply verbatim inside thinking — write it directly in your response.\n"
 				wantRules = "<rules>\n" + wantRules + "- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>"
 				if sections["tools"] != wantTools || sections["rules"] != wantRules {
 					t.Fatalf("tools:\n%s\nrules:\n%s\nwant:\n%s\n%s", sections["tools"], sections["rules"], wantTools, wantRules)

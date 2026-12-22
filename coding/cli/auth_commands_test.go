@@ -341,6 +341,62 @@ func TestRunAuthCommandNoInputRequiresProvider(t *testing.T) {
 	}
 }
 
+func TestBuiltinNativeLoginProvidersParity(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PIG_HOME", t.TempDir())
+	t.Setenv("PIG_CODING_AGENT_DIR", dir)
+
+	// 1. Appears in login --list --json.
+	stdout, stderr, code := captureWithStdin(t, "", func() int {
+		return runLoginCommand([]string{"login", "--list", "--json"})
+	})
+	if code != 0 || stderr != "" {
+		t.Fatalf("list code=%d stdout=%s stderr=%s", code, stdout, stderr)
+	}
+	var output authTargetListOutput
+	if err := json.Unmarshal([]byte(stdout), &output); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, target := range output.Targets {
+		ids = append(ids, target.ID)
+	}
+	for _, want := range []string{"radiance", "ollama-cloud", "llama.cpp"} {
+		if !slices.Contains(ids, want) {
+			t.Fatalf("login --list missing %q: %v", want, ids)
+		}
+	}
+
+	// 2. Rejects --no-input explicitly before forwarding to interactive login.
+	for _, id := range []string{"radiance", "ollama-cloud", "llama.cpp"} {
+		_, stderr, code := captureWithStdin(t, "should-not-be-read\n", func() int {
+			return runLoginCommand([]string{"login", id, "--no-input"})
+		})
+		if code != 1 || !strings.Contains(stderr, "requires interactive input") {
+			t.Fatalf("login %s --no-input: code=%d stderr=%q", id, code, stderr)
+		}
+	}
+
+	// 3. CreateAuthCheckModelRuntime resolves all three built-in native providers.
+	rt, err := CreateAuthCheckModelRuntime(context.Background(), ai.NewInMemoryAuthStorage(map[string]ai.Credential{
+		"radiance":     {Type: ai.CredentialAPIKey, Key: "rad-key", Env: map[string]string{"RADIANCE_BASE_URL": "http://127.0.0.1:8000"}},
+		"ollama-cloud": {Type: ai.CredentialAPIKey, Key: "ol-key"},
+		"llama.cpp":    {Type: ai.CredentialAPIKey, Key: "ll-key", Env: map[string]string{"LLAMA_BASE_URL": "http://127.0.0.1:8080"}},
+	}), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"radiance", "ollama-cloud", "llama.cpp"} {
+		if rt.GetProvider(id) == nil {
+			t.Fatalf("RequestAuthRuntime missing native provider %q", id)
+		}
+		check, err := rt.CheckAuth(context.Background(), id)
+		if err != nil || check == nil {
+			t.Fatalf("CheckAuth(%q) = %+v, %v; want ready", id, check, err)
+		}
+	}
+}
+
 func TestParseAuthCommand(t *testing.T) {
 	opts, ok := parseLoginCommand([]string{"login", "github-copilot"})
 	if !ok {

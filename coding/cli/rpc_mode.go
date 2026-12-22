@@ -337,6 +337,9 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 		return builder.rpcInputs(processCtx, build, nil), struct{}{}, nil
 	})
 	defer factory.Close()
+	if transport.registerTerminator != nil {
+		defer transport.registerTerminator(factory.TerminateProcesses)()
+	}
 	manager, err := coding.SessionManagerFor(initial.Services, inputs.Start)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "pig --rpc: session: %v\n", err)
@@ -417,6 +420,8 @@ func serveRPCMode(ctx context.Context, rt *coding.Runtime, options rpcModeOption
 	shutdownGate, stdoutClosed, rawStdout, transport := options.shutdownGate, options.stdoutClosed, options.rawStdout, options.transport
 	responses, writeRPC, writeImmediate, rpcUI := options.responses, options.writeRPC, options.writeImmediate, options.rpcUI
 	promptWG, bashWG, commandWG := options.promptWG, options.bashWG, options.commandWG
+	const maxConcurrentRPCBash = 16
+	bashSem := make(chan struct{}, maxConcurrentRPCBash)
 	// Runtime.Close closes the current Session and retires its host. session_shutdown for quit has been emitted by then, by the shutdown below or by Close itself.
 	defer func() { _ = rt.Close() }()
 	sess := func() *coding.Session { return rt.Session() }
@@ -1464,10 +1469,17 @@ commandLoop:
 				writeRPC(rpcError(env.ID, "bash", err.Error()))
 				continue
 			}
+			select {
+			case bashSem <- struct{}{}:
+			default:
+				writeRPC(rpcError(env.ID, "bash", fmt.Sprintf("too many concurrent bash commands (max %d)", maxConcurrentRPCBash)))
+				continue
+			}
 			// Run bash in a goroutine (may block for a long time).
 			bashWG.Add(1)
 			shutdownGate.Begin()
 			go func(id rpcRequestID, command string, excludeFromContext *bool) {
+				defer func() { <-bashSem }()
 				defer shutdownGate.End()
 				defer bashWG.Done()
 				// Upstream rpc-mode awaits emitUserBash first: a result override is

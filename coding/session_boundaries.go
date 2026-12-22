@@ -42,10 +42,14 @@ func (s *Session) installAgentBoundaryHooks() {
 		// µPi: before the other reasons to go on: a run that goes on anyway (a queued job report, an extension) still needs the notice and
 		// the lower thinking level, or the next response thinks to the limit again (agent-session.ts _installAgentBoundaryHooks).
 		var maxTokens int
-		if model := s.agent.Model(); model != nil {
+		model := s.modelForMessage(turn.Message)
+		if model == nil {
+			model = s.agent.Model()
+		}
+		if model != nil {
 			maxTokens = model.Capabilities.MaxOutputTokens
 		}
-		notice := s.cutOffResponses.answerForModel(turn.Message, maxTokens, s.agent.Model())
+		notice := s.cutOffResponses.answerForModel(turn.Message, maxTokens, model)
 		if notice != nil {
 			// Ahead of other queued messages (a job report): steering goes one message a turn, and a notice one turn late lets the next
 			// response think to the limit again.

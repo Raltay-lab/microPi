@@ -147,7 +147,7 @@ func (t *PowerShellTool) schema(borrow bool) ai.ToolSchema {
 	if !t.HideSessionEnvironment {
 		guidelines = []string{sessionGuideline}
 	}
-	return shellToolSchema("powershell", "PowerShell", guidelines, 0, borrow)
+	return shellToolSchemaWithOptions("powershell", "PowerShell", guidelines, 0, false, false, "", borrow)
 }
 
 // µPi: sequential, as microPi's: a response's calls run in order when one of them changes files or runs a command, so an edit and the

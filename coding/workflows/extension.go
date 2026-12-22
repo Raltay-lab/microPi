@@ -22,7 +22,6 @@ func Factory() extension.ExtensionFactory {
 			}
 			ctrl := forSession(sess, pi)
 			ctrl.uiContext(ctx)
-			ctrl.ensureTeamworkChildToolsRegistered()
 			ctrl.syncActiveWorkflowTools()
 			ctrl.notify()
 			return nil
@@ -178,45 +177,26 @@ func Factory() extension.ExtensionFactory {
 		pi.RegisterTool(goalUpdateTool(pi))
 		pi.RegisterTool(goalCompleteTool(pi))
 		// Also register team board & victory audit tools on root so the Sentinel can inspect the board and audit completion.
-		pi.RegisterTool(extension.ToolDefinition{
-			Name:          "team_task_list",
-			Label:         "team_task_list",
-			Description:   "List tasks on the active /teamwork task board.",
-			PromptSnippet: "Inspect tasks on the shared /teamwork task board.",
-			Parameters:    json.RawMessage(`{"type":"object","properties":{}}`),
-			ExecutionMode: "parallel",
-			DefaultActive: new(false),
-			Execute: func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
-				ctrl, err := controllerFromCtx(ctx, pi)
-				if err != nil {
-					return extension.AgentToolResult{}, err
-				}
-				return ctrl.makeTeamTaskListTool().Execute(ctx, id, args, upd)
-			},
-		})
-		pi.RegisterTool(extension.ToolDefinition{
-			Name:          "team_victory_audit",
-			Label:         "team_victory_audit",
-			Description:   "Run an independent Victory Auditor subagent against ORIGINAL_REQUEST.md, GATE_STATUS.md, git status/diff, and build/test checks before declaring /teamwork complete.",
-			PromptSnippet: "Run independent Victory Audit before completing /teamwork.",
-			Parameters: json.RawMessage(`{
-				"type": "object",
-				"properties": {
-					"summary": { "type": "string", "description": "Orchestrator completion summary and verification claims to audit." },
-					"verify_commands": { "type": "array", "items": { "type": "string" } }
-				},
-				"required": ["summary"]
-			}`),
-			ExecutionMode: "sequential",
-			DefaultActive: new(false),
-			Execute: func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
-				ctrl, err := controllerFromCtx(ctx, pi)
-				if err != nil {
-					return extension.AgentToolResult{}, err
-				}
-				return ctrl.makeTeamVictoryAuditTool().Execute(ctx, id, args, upd)
-			},
-		})
+		taskListDef := (&Controller{}).makeTeamTaskListTool()
+		taskListDef.DefaultActive = new(false)
+		taskListDef.Execute = func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+			ctrl, err := controllerFromCtx(ctx, pi)
+			if err != nil {
+				return extension.AgentToolResult{}, err
+			}
+			return ctrl.makeTeamTaskListTool().Execute(ctx, id, args, upd)
+		}
+		pi.RegisterTool(taskListDef)
+		victoryAuditDef := (&Controller{}).makeTeamVictoryAuditTool()
+		victoryAuditDef.DefaultActive = new(false)
+		victoryAuditDef.Execute = func(ctx context.Context, id string, args json.RawMessage, upd extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+			ctrl, err := controllerFromCtx(ctx, pi)
+			if err != nil {
+				return extension.AgentToolResult{}, err
+			}
+			return ctrl.makeTeamVictoryAuditTool().Execute(ctx, id, args, upd)
+		}
+		pi.RegisterTool(victoryAuditDef)
 		pi.RegisterTool(swarmDispatchTool(pi))
 		pi.RegisterTool(swarmStatusTool(pi))
 		pi.RegisterTool(swarmCollectTool(pi))

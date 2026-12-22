@@ -78,6 +78,8 @@ type DescriptionOptions struct {
 	// InlineBudget is the estimated tokens (characters / 4) the tool sections may use; tools that do not fit are
 	// left out like deferred tools. Nil lists every tool that is not deferred.
 	InlineBudget *int
+	// ModeOnly marks codemode-only presentation so un-namespaced inline-budget omissions emit an explicit footer.
+	ModeOnly bool
 }
 
 // toDeclaration is what a script sees of a tool: its description followed by its prompt guidelines, which the system
@@ -251,6 +253,14 @@ func CreateDescription(tools []extension.AgentTool, options DescriptionOptions) 
 		}
 		for _, entry := range visible {
 			toolSections = append(toolSections, entry.section)
+		}
+		if group.namespace == nil && options.ModeOnly && len(visible) < len(group.entries) {
+			omitted := len(group.entries) - len(visible)
+			noun := "tool"
+			if omitted != 1 {
+				noun = "tools"
+			}
+			toolSections = append(toolSections, fmt.Sprintf("(%d additional un-namespaced %s omitted by inline budget; use searchTools() to find them.)", omitted, noun))
 		}
 	}
 	sections = append(sections, strings.Join(toolSections, "\n\n"))

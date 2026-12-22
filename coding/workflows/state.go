@@ -47,16 +47,17 @@ type Controller struct {
 	autoresearchPlanning bool
 	autoresearchPlanGoal string
 
-	swarmTickMu       sync.Mutex
-	teamworkToolsOnce sync.Once
-	pigStop           context.CancelFunc
-	pigDone           chan struct{}
-	pigMeter          *tokMeter
-	lastUI            extension.UIContext
-	lastStatus        string
-	subscribers       map[int]func(coding.WorkflowSnapshot)
-	nextSubID         int
-	disposed          bool
+	swarmTickMu               sync.Mutex
+	teamworkToolsOnce         sync.Once
+	updateStepsDisabledByMode bool
+	pigStop                   context.CancelFunc
+	pigDone                   chan struct{}
+	pigMeter                  *tokMeter
+	lastUI                    extension.UIContext
+	lastStatus                string
+	subscribers               map[int]func(coding.WorkflowSnapshot)
+	nextSubID                 int
+	disposed                  bool
 }
 
 type goalState struct {
@@ -171,10 +172,19 @@ func (c *Controller) loadArtifacts() {
 			if g.StartedAt != nil && !g.StartedAt.IsZero() {
 				startedAt = *g.StartedAt
 			}
+			goalReconciled := false
+			if g.VerifierStatus == "running" {
+				g.VerifierStatus = "failed"
+				g.VerifierSummary = "interrupted: session restarted while verification was running"
+				goalReconciled = true
+			}
 			c.goal = &goalState{
 				snap:        g,
 				startedAt:   startedAt,
 				initialCost: g.InitialCostUSD,
+			}
+			if goalReconciled {
+				c.persistGoalLocked()
 			}
 			if g.Active {
 				c.activeMode = "goal"
@@ -189,14 +199,34 @@ func (c *Controller) loadArtifacts() {
 			if gateRaw, gErr := os.ReadFile(filepath.Join(dir, "teamwork", "gates.json")); gErr == nil {
 				_ = json.Unmarshal(gateRaw, gates)
 			}
-			c.teamwork = &teamworkState{
-				snap:         tw,
-				gates:        gates,
-				nextTaskNum:  maxTaskNum(tw.Tasks),
-				lastProgress: time.Now(),
-			}
+			twReconciled := false
 			// Do not auto-restart orphaned watchdog loops on cold reload without user prompt.
-			c.teamwork.snap.Active = false
+			if tw.Active {
+				tw.Active = false
+				tw.Paused = true
+				twReconciled = true
+			}
+			if tw.OrchestratorID != "" {
+				tw.OrchestratorID = ""
+				twReconciled = true
+			}
+			for i := range tw.Tasks {
+				if tw.Tasks[i].Status == "in_progress" {
+					tw.Tasks[i].Status = "pending"
+					tw.Tasks[i].Assignee = ""
+					twReconciled = true
+				}
+			}
+			c.teamwork = &teamworkState{
+				snap:             tw,
+				gates:            gates,
+				victoryConfirmed: tw.VictoryConfirmed,
+				nextTaskNum:      maxTaskNum(tw.Tasks),
+				lastProgress:     time.Now(),
+			}
+			if twReconciled {
+				c.persistTeamworkLocked()
+			}
 		}
 	}
 	if raw, err := os.ReadFile(filepath.Join(dir, "swarm", "board.json")); err == nil {
@@ -400,6 +430,7 @@ func (c *Controller) syncActiveWorkflowTools() {
 	}
 	c.mu.Lock()
 	mode := c.activeMode
+	restoreSteps := c.updateStepsDisabledByMode
 	c.mu.Unlock()
 
 	want := map[string]bool{}
@@ -433,9 +464,15 @@ func (c *Controller) syncActiveWorkflowTools() {
 	}
 
 	current := c.pi.GetActiveTools()
-	next := make([]string, 0, len(current)+len(want))
+	next := make([]string, 0, len(current)+len(want)+1)
 	present := make(map[string]bool, len(current))
+	disabledSteps := false
 	for _, name := range current {
+		if name == "update_steps" && mode != "" {
+			// Deactivate generic update_steps while a workflow mode with its own progress tool is active.
+			disabledSteps = true
+			continue
+		}
 		if slices.Contains(modeGatedWorkflowTools, name) {
 			if !want[name] {
 				continue
@@ -445,6 +482,19 @@ func (c *Controller) syncActiveWorkflowTools() {
 			present[name] = true
 			next = append(next, name)
 		}
+	}
+	if mode != "" && disabledSteps {
+		c.mu.Lock()
+		c.updateStepsDisabledByMode = true
+		c.mu.Unlock()
+	} else if mode == "" && restoreSteps {
+		if !present["update_steps"] {
+			present["update_steps"] = true
+			next = append(next, "update_steps")
+		}
+		c.mu.Lock()
+		c.updateStepsDisabledByMode = false
+		c.mu.Unlock()
 	}
 	for _, name := range modeGatedWorkflowTools {
 		if want[name] && !present[name] {
@@ -803,19 +853,14 @@ func (c *Controller) Dispose() {
 		swarmDone = c.swarm.schedDone
 		c.swarm.schedStop = nil
 		c.swarm.board.Active = false
-		if reconcileInterruptedSwarmUnits(
-			&c.swarm.board,
-			time.Now().UTC(),
-			"interrupted: session disposed before unit completed",
-		) || swarmStop != nil {
-			c.persistSwarmLocked()
-		}
 	}
 	pigStop = c.pigStop
 	pigDone = c.pigDone
 	c.pigStop = nil
 	c.pigDone = nil
+	sess := c.sess
 	c.mu.Unlock()
+
 	if stop != nil {
 		stop()
 	}
@@ -832,6 +877,59 @@ func (c *Controller) Dispose() {
 			case <-time.After(2 * time.Second):
 			}
 		}
+	}
+
+	// Reconcile and persist orphaned workflow states after background loops have drained.
+	c.mu.Lock()
+	if c.goal != nil && c.goal.snap.VerifierStatus == "running" {
+		c.goal.snap.VerifierStatus = "failed"
+		c.goal.snap.VerifierSummary = "interrupted: session disposed while verification was running"
+		c.persistGoalLocked()
+	}
+	if c.teamwork != nil {
+		twChanged := false
+		if c.teamwork.snap.Active {
+			c.teamwork.snap.Active = false
+			c.teamwork.snap.Paused = true
+			twChanged = true
+		}
+		if c.teamwork.snap.OrchestratorID != "" {
+			c.teamwork.snap.OrchestratorID = ""
+			twChanged = true
+		}
+		if c.teamwork.victoryConfirmed && !c.teamwork.snap.VictoryConfirmed {
+			c.teamwork.snap.VictoryConfirmed = true
+			twChanged = true
+		}
+		for i := range c.teamwork.snap.Tasks {
+			if c.teamwork.snap.Tasks[i].Status == "in_progress" {
+				c.teamwork.snap.Tasks[i].Status = "pending"
+				c.teamwork.snap.Tasks[i].Assignee = ""
+				twChanged = true
+			}
+		}
+		if twChanged {
+			c.persistTeamworkLocked()
+		}
+	}
+	if c.swarm != nil {
+		c.swarm.board.Active = false
+		if reconcileInterruptedSwarmUnits(
+			&c.swarm.board,
+			time.Now().UTC(),
+			"interrupted: session disposed before unit completed",
+		) || swarmStop != nil {
+			c.persistSwarmLocked()
+		}
+	}
+	c.mu.Unlock()
+
+	if sess != nil {
+		ctrlMu.Lock()
+		if controllers[sess] == c {
+			delete(controllers, sess)
+		}
+		ctrlMu.Unlock()
 	}
 }
 
@@ -892,19 +990,23 @@ func controllerFromCtx(ctx context.Context, pi extension.API) (*Controller, erro
 	return forSession(sess, pi), nil
 }
 
-// reconcileInterruptedSwarmUnits marks any units left in "running" state as failed
-// so orphaned swarm boards never report dead workers as running forever.
-func reconcileInterruptedSwarmUnits(sb *SwarmBoard, now time.Time, reason string) bool {
+// reconcileInterruptedSwarmUnits resets any units left in "running" state back to "pending"
+// with stale worker/worktree handles cleared so orphaned swarm boards never report dead workers
+// as running forever and remain cleanly resumable via /swarm resume.
+func reconcileInterruptedSwarmUnits(sb *SwarmBoard, _ time.Time, reason string) bool {
 	if sb == nil {
 		return false
 	}
 	changed := false
 	for i := range sb.Units {
 		if sb.Units[i].Status == "running" {
-			sb.Units[i].Status = "failed"
+			sb.Units[i].Status = "pending"
+			sb.Units[i].WorkerID = ""
+			sb.Units[i].WorktreeBranch = ""
+			sb.Units[i].WorktreePath = ""
+			sb.Units[i].StartedAt = nil
+			sb.Units[i].CompletedAt = nil
 			sb.Units[i].Error = reason
-			ts := now
-			sb.Units[i].CompletedAt = &ts
 			changed = true
 		}
 	}

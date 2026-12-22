@@ -146,7 +146,7 @@ func (t *WriteTool) schema(borrow bool) ai.ToolSchema {
 		Description:         "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
 		ConstrainedSampling: strictToolSampling(),
 		PromptGuidelines: []string{
-			"Use write only for new files or complete rewrites.",
+			"Use write only for new files or complete rewrites. Read an existing file before overwriting it with write (or use edit for targeted changes).",
 		},
 	}, `{"type":"object","required":["path","content"],"properties":{
 		"path":{"type":"string","description":"Path to the file to write (relative or absolute)"},

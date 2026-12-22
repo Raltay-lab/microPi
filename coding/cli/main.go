@@ -1012,14 +1012,20 @@ func Main(args []string, options *MainOptions) {
 	}
 	defer signal.Stop(sigCh)
 	go func() {
-		noteTerminationSignal(<-sigCh)
-		// Give extensions their cleanup event before cancelling: the root
-		// context owns the extension subprocesses, so cancelling it kills the
-		// very processes that would receive session_shutdown. Upstream's
-		// signal-triggered shutdown likewise disposes the runtime first.
-		tools.KillTrackedDetachedChildren()
-		runTerminationShutdownHook()
-		cancel()
+		select {
+		case sig := <-sigCh:
+			noteTerminationSignal(sig)
+			// Give extensions their cleanup event before cancelling: the root
+			// context owns the extension subprocesses, so cancelling it kills the
+			// very processes that would receive session_shutdown. Upstream's
+			// signal-triggered shutdown likewise disposes the runtime first.
+			runTerminationShutdownHook()
+			// Cancel before killing tracked detached children so aborted shell
+			// tools report abort instead of bare exit 137.
+			cancel()
+			tools.KillTrackedDetachedChildren()
+		case <-ctx.Done():
+		}
 	}()
 
 	// A required Piglet environment must own the whole coding-agent process,

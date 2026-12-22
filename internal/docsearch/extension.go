@@ -31,12 +31,12 @@ const (
 	ToolDescription = "Search this project's code and documentation and the configured doc folders. Returns the best-matching " +
 		"sections with path and line range: a doc section under its headings, or a whole function, class or struct " +
 		"under its name. A query naming a function or type returns its definition first. Ranks by terms and by the " +
-		"names the query mentions (identifiers, file names, flags, products). ~1 ms."
+		"names the query mentions (identifiers, file names, flags, products)."
 	ToolPromptSnippet = "Find definitions (functions, classes) and doc sections by name or keywords; returns path:lines"
 	ToolParameters    = `{"type":"object","required":["query"],"properties":{
 	"query":{"type":"string","description":"What to find: a question or keywords; names and identifiers help most"},
 	"k":{"type":"integer","minimum":1,"maximum":20,"description":"Results to return (default 6: the best three with their text, the rest as path:lines)"},
-	"path":{"type":"string","description":"Only files under this path (relative to the project or absolute)"}
+	"path":{"type":"string","description":"Only files under this path (relative to cwd when inside the project root, else project root; or absolute)"}
 }}`
 	ToolOutputSchema = `{"type":"object","properties":{
 	"hits":{"type":"array","items":{"type":"object","properties":{
@@ -52,10 +52,8 @@ const (
 
 // ToolPromptGuidelines are project_search's prompt guidelines.
 var ToolPromptGuidelines = []string{
-	"To find where a function, class or struct is defined, or what the docs, specs, READMEs or notes say about something, use project_search before grep, rg, find or read.",
-	"project_search ranks by words, not meaning: put the names and identifiers you know in the query (function names, flags, file names, error text); a description in other words than the code uses finds little, so then try likely identifiers or use rg.",
-	"Use rg instead for exact-text matches across all files, such as every call site of a function.",
-	"project_search shows the best three results with their text and lists the rest as path:lines: read a listed result's lines only when its heading looks like the answer. For several lookups, run several project_search calls at once rather than one after another.",
+	"Use project_search first for definitions (functions, classes, structs) and docs/READMEs/specs; use exact-text search for call sites. Query with names and identifiers, since ranking is term-based.",
+	"The top three hits include text and the rest are path:lines; read listed ranges only when the heading looks relevant, and batch multiple lookups in parallel.",
 }
 
 // IsDisabled reports whether docsearch is disabled via PI_DOCSEARCH=off: no tool, no recall, no hint.
@@ -297,7 +295,13 @@ func ExecuteTool(ctx context.Context, cwd string, params ToolParams) (agent.Agen
 	for _, c := range p.Settings.ResultChars {
 		maxChars = max(maxChars, c)
 	}
-	r, ready := p.search(ctx, params.Query, k, maxChars, params.Path, 5*time.Second)
+	searchPath := params.Path
+	if searchPath != "" && !filepath.IsAbs(expandHome(searchPath)) && cwd != "" && p.Base != "" {
+		if rel, err := filepath.Rel(p.Base, cwd); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			searchPath = filepath.Join(cwd, searchPath)
+		}
+	}
+	r, ready := p.search(ctx, params.Query, k, maxChars, searchPath, 5*time.Second)
 	if !ready {
 		return agent.AgentToolResult{}, errors.New("The index is still being built; try again in a moment.")
 	}

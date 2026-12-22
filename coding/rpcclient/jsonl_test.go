@@ -1,6 +1,7 @@
 package rpcclient
 
 import (
+	"errors"
 	"io"
 	"slices"
 	"strings"
@@ -65,5 +66,31 @@ func TestRpcClientReadStdoutParsesSplitInvalidBlankAndUnterminatedRecords(t *tes
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("events = %q, want %q", got, want)
+	}
+}
+
+func TestReadJSONLBatchesRejectsOversizedLine(t *testing.T) {
+	// Line at exact limit (including '\n') succeeds.
+	var okLines []string
+	err := readJSONLBatchesLimit(strings.NewReader("1234567\n"), 8, func(batch [][]byte) bool {
+		for _, line := range batch {
+			okLines = append(okLines, string(line))
+		}
+		return true
+	})
+	if err != nil {
+		t.Fatalf("exact-limit line returned error: %v", err)
+	}
+	if !slices.Equal(okLines, []string{"1234567"}) {
+		t.Fatalf("okLines = %q, want [1234567]", okLines)
+	}
+
+	// Unbounded stream without newline fails with ErrLineTooLong.
+	err = readJSONLBatchesLimit(strings.NewReader(strings.Repeat("x", 64)), 16, func([][]byte) bool {
+		t.Fatal("onBatch must not be called for oversized line")
+		return true
+	})
+	if !errors.Is(err, ErrLineTooLong) {
+		t.Fatalf("err = %v, want ErrLineTooLong", err)
 	}
 }

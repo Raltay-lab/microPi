@@ -176,8 +176,14 @@ func TestPTYSchemaParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(bareBash, barePS) {
-		t.Fatalf("bare BashTool schema diverged from PowerShellTool:\nbash=%s\nps=%s", bareBash, barePS)
+	if strings.Contains(string(bareBash), `"tty"`) {
+		t.Fatalf("bare BashTool.Schema() unexpectedly contains tty: %s", bareBash)
+	}
+	if strings.Contains(string(barePS), `"tty"`) || strings.Contains(string(barePS), `"background"`) {
+		t.Fatalf("PowerShellTool.Schema() unexpectedly contains tty or background: %s", barePS)
+	}
+	if !bytes.Contains(barePS, []byte("Seconds to wait before terminating the command")) {
+		t.Fatalf("PowerShellTool.Schema() timeout description unclear: %s", barePS)
 	}
 	if strings.Contains(string((&BashTool{}).ArgumentSchema()), `"tty"`) {
 		t.Fatalf("bare BashTool.ArgumentSchema() unexpectedly contains tty: %s", (&BashTool{}).ArgumentSchema())
@@ -237,5 +243,77 @@ func TestPTYMaxSessionsCapConcurrent(t *testing.T) {
 	mgr.CloseAll()
 	if active := mgr.ActiveCount(); active != 0 {
 		t.Fatalf("ActiveCount after CloseAll = %d, want 0", active)
+	}
+}
+
+// µPi (C5 + H7): guards that when a PTY shell leader exits while a background descendant
+// still holds the slave PTY open, CloseAll() kills the process group, wakes readLoop()
+// immediately via O_NONBLOCK, untracks the child, and never deadlocks.
+func TestPTYCloseAllWithBackgroundChildHoldingSlave(t *testing.T) {
+	mgr := NewPTYManager()
+	shell, err := defaultShellConfig()
+	if err != nil {
+		t.Fatalf("defaultShellConfig: %v", err)
+	}
+
+	pidFile := t.TempDir() + "/bg.pid"
+	cmd := "sh -c 'sleep 60 & echo $! > " + pidFile + "; exit 0'"
+
+	done := make(chan ptyStepResult, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		res, startErr := mgr.Start(context.Background(), shell, cmd, t.TempDir(), nil, 500*time.Millisecond)
+		if startErr != nil {
+			errCh <- startErr
+			return
+		}
+		done <- res
+	}()
+
+	select {
+	case startErr := <-errCh:
+		t.Fatalf("PTY Start failed: %v", startErr)
+	case res := <-done:
+		if !res.Exited {
+			t.Logf("session still active (id=%s), calling CloseAll", res.SessionID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("PTY Start deadlocked when background child held slave open")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		mgr.CloseAll()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("PTY CloseAll deadlocked with background child holding slave open")
+	}
+
+	// Verify active sessions and detached tracking are clean.
+	if active := mgr.ActiveCount(); active != 0 {
+		t.Fatalf("ActiveCount after CloseAll = %d, want 0", active)
+	}
+	// If background child wrote its PID, wait briefly for kernel reap/exit and ensure it was killed.
+	if data, rErr := os.ReadFile(pidFile); rErr == nil {
+		pidStr := strings.TrimSpace(string(data))
+		if pidStr != "" {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, sErr := os.Stat("/proc/" + pidStr); os.IsNotExist(sErr) {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			// Also check zombie state in /proc/<pid>/stat.
+			if stat, sErr := os.ReadFile("/proc/" + pidStr + "/stat"); sErr == nil {
+				if strings.Contains(string(stat), ") Z ") {
+					return
+				}
+				t.Fatalf("background PTY descendant pid %s survived CloseAll: %s", pidStr, stat)
+			}
+		}
 	}
 }

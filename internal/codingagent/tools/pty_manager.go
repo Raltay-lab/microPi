@@ -70,11 +70,9 @@ func (s *ptySession) closeMaster() {
 
 func (s *ptySession) killAndClose() {
 	if s.cmd != nil && s.cmd.Process != nil {
-		select {
-		case <-s.doneCh:
-		default:
-			_ = killProcessGroup(s.cmd.Process)
-		}
+		// Always signal the process group (ignoring ESRCH) even if doneCh is already closed,
+		// so background descendants still holding the slave PTY open are reaped.
+		_ = killProcessGroup(s.cmd.Process)
 	}
 	s.closeMaster()
 	<-s.readerDone
@@ -104,6 +102,9 @@ func (s *ptySession) readLoop() {
 
 func (s *ptySession) waitLoop() {
 	defer close(s.doneCh)
+	if s.cmd != nil && s.cmd.Process != nil {
+		defer UntrackDetachedChild(s.cmd.Process)
+	}
 	_ = s.cmd.Wait()
 	code := shellExitCode(s.cmd.ProcessState)
 	s.mu.Lock()
@@ -277,7 +278,12 @@ func (m *PTYManager) Start(ctx context.Context, shell ShellConfig, command, cwd 
 	cmd.Dir = cwd
 	nodespawn.SetEnv(cmd, env)
 
+	trackedDetachedChildren.spawning.RLock()
 	master, err := startPTYCommand(cmd, defaultPTYCols, defaultPTYRows)
+	if err == nil && cmd.Process != nil {
+		TrackDetachedChild(cmd.Process)
+	}
+	trackedDetachedChildren.spawning.RUnlock()
 	if err != nil {
 		m.mu.Lock()
 		m.pendingStarts--

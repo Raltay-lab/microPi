@@ -52,11 +52,8 @@ func TestSessionSystemPromptOptionsCarryRegistryAndResources(t *testing.T) {
 	}
 	wantGuidelines := map[string][]string{
 		"read":  {"Use read to examine files instead of cat or sed."},
-		"write": {"Use write only for new files or complete rewrites."},
-		"edit": {
-			"Use edit for targeted changes. Batch changes to one file in a single call.",
-			"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
-		},
+		"write": {"Use write only for new files or complete rewrites. Read an existing file before overwriting it with write (or use edit for targeted changes)."},
+		"edit":  {"Use edit for targeted changes; batch same-file edits in one call."},
 	}
 	for name, want := range wantGuidelines {
 		if got := options.ToolGuidelines[name]; !reflect.DeepEqual(got, want) {

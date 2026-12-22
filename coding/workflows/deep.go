@@ -15,8 +15,9 @@ const deepReasoningPrompt = `[WORKFLOW: DEEP REASONING ACTIVE]
 Apply rigorous multi-pass deliberative reasoning:
 1. Break down the problem, hidden assumptions, invariants, and edge cases before committing to an answer or edit.
 2. For non-trivial codebase or architecture questions, launch parallel read-only analysis subagents (e.g. research + architect via invoke_subagent) to cross-check hypotheses against real files.
-3. Verify every critical claim against code, docs, or tests rather than guessing.
-4. Before settling, an independent challenger critic will review your conclusions for flaws or blind spots.`
+3. Verify every critical claim against code, docs, or tests rather than guessing.`
+
+const deepReasoningCriticLine = "\n4. Before settling, an independent challenger critic will review your conclusions for flaws or blind spots."
 
 func (c *Controller) isDeepActive() bool {
 	c.mu.Lock()
@@ -93,6 +94,7 @@ func highestThinkingLevel(levels []ai.ModelThinkingLevel) ai.ModelThinkingLevel 
 func (c *Controller) deepContextMessage() string {
 	c.mu.Lock()
 	active := c.deepReasoning
+	inActiveGoal := c.activeMode == "goal" && c.goal != nil && c.goal.snap.Active
 	if active {
 		c.deepCriticDone = false
 		c.deepPhase = "analyzing"
@@ -102,6 +104,9 @@ func (c *Controller) deepContextMessage() string {
 		return ""
 	}
 	c.notify()
+	if c.config().Deep.CriticEnabled() && !inActiveGoal {
+		return deepReasoningPrompt + deepReasoningCriticLine
+	}
 	return deepReasoningPrompt
 }
 
@@ -188,8 +193,14 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 				})
 				if err == nil && res.Verdict.Failed() {
 					c.mu.Lock()
-					c.deepPhase = "refining"
+					stillDeep := !c.disposed && c.deepReasoning && !(c.activeMode == "goal" && c.goal != nil && c.goal.snap.Active)
+					if stillDeep {
+						c.deepPhase = "refining"
+					}
 					c.mu.Unlock()
+					if !stillDeep {
+						return extension.AgentBeforeSettleEventResult{}, false
+					}
 					c.notify()
 
 					cont := true
@@ -209,13 +220,20 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 		}
 	}
 
-	if singleShot {
-		c.setDeepMode(false, false)
-	} else {
-		c.mu.Lock()
+	c.mu.Lock()
+	stillActive := !c.disposed && c.deepReasoning
+	currentSingleShot := c.deepSingleShot
+	if stillActive && !currentSingleShot {
 		c.deepPhase = ""
 		c.deepCriticDone = false
-		c.mu.Unlock()
+	}
+	c.mu.Unlock()
+	if !stillActive {
+		return extension.AgentBeforeSettleEventResult{}, false
+	}
+	if currentSingleShot {
+		c.setDeepMode(false, false)
+	} else {
 		c.notify()
 	}
 	return extension.AgentBeforeSettleEventResult{}, false

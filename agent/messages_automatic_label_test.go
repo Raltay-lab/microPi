@@ -38,7 +38,7 @@ func TestConvertToLLMLabelsAutomaticMessages(t *testing.T) {
 	for customType, label := range automaticMessageLabels {
 		stored := custom(customType, "body")
 		got := first(ConvertToLLM([]AgentMessage{stored}))
-		want := "[Automatic µPi message: " + label + ". The user did not write this"
+		want := "[Automatic µPi message: " + label + "]"
 		if !strings.HasPrefix(got, want) || !strings.HasSuffix(got, "body") {
 			t.Errorf("%s: model sees %q, want the header %q then the body", customType, got, want)
 		}

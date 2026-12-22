@@ -13,7 +13,6 @@ import (
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/ai"
-	"github.com/MichaelKinsy/PiG/coding/radianceext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/jsnumber"
 	"github.com/MichaelKinsy/PiG/internal/sortx"
@@ -127,8 +126,12 @@ func runLoginOptions(ctx context.Context, opts *loginCLIOptions) int {
 
 	switch opts.command {
 	case authLogin:
-		if strings.EqualFold(strings.TrimSpace(opts.provider), radianceext.ProviderID) {
-			return runAuthLoginCommand([]string{radianceext.ProviderID}, authRunEnv{
+		if nativeID, ok := matchBuiltinNativeLoginProvider(opts.provider); ok {
+			if opts.noInput {
+				loginError(ctx, fmt.Sprintf("Error: provider %s requires interactive input; rerun without --no-input", nativeID))
+				return 1
+			}
+			return runAuthLoginCommand([]string{nativeID}, authRunEnv{
 				ctx:      ctx,
 				stdout:   os.Stdout,
 				stderr:   os.Stderr,
@@ -136,10 +139,23 @@ func runLoginOptions(ctx context.Context, opts *loginCLIOptions) int {
 				color:    chalkStdoutColor(),
 			})
 		}
-		provider, err := resolveLoginProvider(ctx, opts.provider, &contributions)
+		provider, nativeID, err := resolveLoginTarget(ctx, opts.provider, &contributions)
 		if err != nil {
 			loginError(ctx, "Error:", err)
 			return 1
+		}
+		if nativeID != "" {
+			if opts.noInput {
+				loginError(ctx, fmt.Sprintf("Error: provider %s requires interactive input; rerun without --no-input", nativeID))
+				return 1
+			}
+			return runAuthLoginCommand([]string{nativeID}, authRunEnv{
+				ctx:      ctx,
+				stdout:   os.Stdout,
+				stderr:   os.Stderr,
+				agentDir: agentDir,
+				color:    chalkStdoutColor(),
+			})
 		}
 		// Pi passes the installation's device ID to every login (interactive-mode.ts:6297).
 		settings := codingagent.NewSettingsManager(cwd, agentDir)
@@ -178,6 +194,15 @@ func runLoginOptions(ctx context.Context, opts *loginCLIOptions) int {
 		fmt.Printf("\nCredentials saved to %s\n", credentialPath)
 		return 0
 	case authLogout:
+		if nativeID, ok := matchBuiltinNativeLoginProvider(opts.provider); ok {
+			return runAuthLogoutCommand([]string{nativeID}, authRunEnv{
+				ctx:      ctx,
+				stdout:   os.Stdout,
+				stderr:   os.Stderr,
+				agentDir: agentDir,
+				color:    chalkStdoutColor(),
+			})
+		}
 		store, err := ai.NewAuthStorage(authPath)
 		if err != nil {
 			printCLIError("%v", err)
@@ -201,6 +226,15 @@ func runLoginOptions(ctx context.Context, opts *loginCLIOptions) int {
 		if err != nil {
 			loginError(ctx, err)
 			return 1
+		}
+		if nativeID, ok := matchBuiltinNativeLoginProvider(providerID); ok {
+			return runAuthLogoutCommand([]string{nativeID}, authRunEnv{
+				ctx:      ctx,
+				stdout:   os.Stdout,
+				stderr:   os.Stderr,
+				agentDir: agentDir,
+				color:    chalkStdoutColor(),
+			})
 		}
 		removedFromExtension := false
 		if provider, ok := ai.GetOAuthProvider(providerID); ok {
@@ -280,14 +314,15 @@ func printLoginCommandHelp(cmd loginCommand) {
 	}
 }
 
-func resolveLoginProvider(ctx context.Context, input string, registry **authContributionRegistry) (ai.OAuthProviderInterface, error) {
+func resolveLoginTarget(ctx context.Context, input string, registry **authContributionRegistry) (ai.OAuthProviderInterface, string, error) {
 	if input != "" {
-		return authProviderFromContribution(ctx, input, registry)
+		provider, err := authProviderFromContribution(ctx, input, registry)
+		return provider, "", err
 	}
 	if *registry == nil {
 		discovered, err := discoverAuthContributions(ctx)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		*registry = discovered
 	}
@@ -301,13 +336,18 @@ func resolveLoginProvider(ctx context.Context, input string, registry **authCont
 	fmt.Printf("Enter number (1-%d): ", len(targets))
 	line, err := readLineContext(ctx, os.Stdin)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	idx, ok := menuChoice(line, len(targets))
 	if !ok {
-		return nil, fmt.Errorf("Invalid selection")
+		return nil, "", fmt.Errorf("Invalid selection")
 	}
-	return authProviderFromContribution(ctx, targets[idx-1].ID, registry)
+	selectedID := targets[idx-1].ID
+	if nativeID, ok := matchBuiltinNativeLoginProvider(selectedID); ok {
+		return nil, nativeID, nil
+	}
+	provider, err := authProviderFromContribution(ctx, selectedID, registry)
+	return provider, "", err
 }
 
 func resolveLogoutProvider(ctx context.Context, store *ai.AuthStorage, input string) (string, error) {
@@ -322,6 +362,11 @@ func resolveLogoutProvider(ctx context.Context, store *ai.AuthStorage, input str
 	providersByID := make(map[string]struct{})
 	for id, cred := range creds {
 		if cred.Type == ai.CredentialOAuth {
+			providers = append(providers, id)
+			providersByID[id] = struct{}{}
+			continue
+		}
+		if _, isNative := matchBuiltinNativeLoginProvider(id); isNative {
 			providers = append(providers, id)
 			providersByID[id] = struct{}{}
 		}

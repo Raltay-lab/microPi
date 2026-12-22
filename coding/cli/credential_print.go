@@ -155,9 +155,14 @@ func createCredentialPrintRuntime(ctx context.Context, agentDir string) (*coding
 	if err != nil {
 		return nil, fmt.Errorf("open credentials: %w", err)
 	}
-	return codingagent.NewRequestAuthRuntime(ctx, codingagent.RequestAuthRuntimeOptions{
-		Credentials:     credentials,
-		AgentDir:        agentDir,
-		RefreshOnCreate: true,
+	runtime, err := codingagent.NewRequestAuthRuntime(ctx, codingagent.RequestAuthRuntimeOptions{
+		Credentials: credentials,
+		AgentDir:    agentDir,
 	})
+	if err != nil {
+		return nil, err
+	}
+	registerBuiltinNativeRequestAuthProviders(runtime)
+	runtime.Refresh(ctx)
+	return runtime, nil
 }

@@ -68,7 +68,7 @@ func (t *FindTool) BorrowedSchema() ai.ToolSchema { return t.schema(true) }
 func (t *FindTool) schema(borrow bool) ai.ToolSchema {
 	return toolSchemaWithParameters(ai.ToolSchema{
 		Name:        "find",
-		Description: "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to 1000 results or 50KB (whichever is hit first).",
+		Description: "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. If no files match, falls back to closest paths by name. Output is truncated to 1000 results or 50KB (whichever is hit first).",
 	}, `{"type":"object","required":["pattern"],"properties":{
 		"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth"},
 		"path":{"type":"string","description":"Directory to search in (default: current directory)"},
@@ -127,7 +127,7 @@ func (t *FindTool) FileLockAccess(ctx context.Context, rawParams json.RawMessage
 // Execute mirrors upstream find.ts execute over fd.
 func (t *FindTool) Execute(ctx context.Context, _ string, rawParams json.RawMessage, _ agent.ToolUpdateCallback) (agent.AgentToolResult, error) {
 	var p findParams
-	if err := json.Unmarshal(rawParams, &p); err != nil {
+	if err := json.Unmarshal(NormalizeToolArguments(rawParams, findPrepareAliases), &p); err != nil {
 		return agent.AgentToolResult{}, fmt.Errorf("find: invalid params: %w", err)
 	}
 	if ctx.Err() != nil {

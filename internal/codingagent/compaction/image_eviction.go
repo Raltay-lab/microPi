@@ -3,22 +3,62 @@
 package compaction
 
 import (
+	"os"
+	"strconv"
+	"strings"
+
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
 )
 
 // µPi: Item 9a — quarter-block hysteresis image eviction (inspired by fx request_image_budget.zig).
-// When total images or serialized request bytes exceed provider limits, drops oldest images in
-// anchored quarter-block steps so the prompt prefix stays KV-cache warm for ~25% of budget
-// between evictions instead of busting the cache on every turn.
+// When total images or serialized request bytes exceed provider limits (or the working-set image
+// budget), drops oldest images in anchored quarter-block steps so the prompt prefix stays KV-cache
+// warm for ~25% of budget between evictions instead of busting the cache on every turn.
 
 const (
-	defaultMaxRequestImages = 100
+	// DefaultMaxWorkingSetImages bounds how many images are re-sent per request in a live session
+	// even when the provider API ceiling is far higher (600–3,600 images), preventing quadratic
+	// vision-token blow-up. Override with MICROPI_MAX_REQUEST_IMAGES.
+	DefaultMaxWorkingSetImages = 8
+
+	defaultMaxRequestImages = DefaultMaxWorkingSetImages
 	defaultMaxRequestBytes  = 30 * 1024 * 1024 // 30 MiB
 	imageNoticeReserveBytes = 320
 
-	evictedImageNotice = "[Image omitted to stay within provider image/size budget; re-read if needed.]"
+	evictedImageNotice = "[Image omitted to stay within image/size budget; re-read or re-attach if needed.]"
 )
+
+// workingSetMaxImages returns the active per-request working-set image cap, honoring a positive
+// MICROPI_MAX_REQUEST_IMAGES env override and otherwise DefaultMaxWorkingSetImages.
+func workingSetMaxImages() int {
+	if raw := strings.TrimSpace(os.Getenv("MICROPI_MAX_REQUEST_IMAGES")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return DefaultMaxWorkingSetImages
+}
+
+// EffectiveImageLimits returns a copy of limits with Images.MaxPerRequest capped to the practical
+// working-set budget (default 8, or MICROPI_MAX_REQUEST_IMAGES) when the API limit is absent or
+// higher. Explicit lower API limits are preserved unchanged. Never mutates limits.
+func EffectiveImageLimits(limits *ai.ModelInputLimits) *ai.ModelInputLimits {
+	capImages := workingSetMaxImages()
+	if limits == nil {
+		return &ai.ModelInputLimits{
+			MaxRequestBytes: defaultMaxRequestBytes,
+			Images:          &ai.ModelImageInputLimits{MaxPerRequest: capImages},
+		}
+	}
+	out := limits.Clone()
+	if out.Images == nil {
+		out.Images = &ai.ModelImageInputLimits{MaxPerRequest: capImages}
+	} else if out.Images.MaxPerRequest <= 0 || out.Images.MaxPerRequest > capImages {
+		out.Images.MaxPerRequest = capImages
+	}
+	return out
+}
 
 type resolvedImageLimits struct {
 	maxImages       int

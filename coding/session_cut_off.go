@@ -3,9 +3,12 @@
 package coding
 
 import (
+	"context"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,17 +47,38 @@ const maxSilentStopNotices = 3
 // cutOffThinkingLevels are the thinking levels a cut-off response steps down through ("off" is never chosen for the model).
 var cutOffThinkingLevels = []ai.ModelThinkingLevel{ai.ThinkingMinimal, ai.ThinkingLow, ai.ThinkingMedium, ai.ThinkingHigh, ai.ThinkingXHigh, ai.ThinkingMax}
 
+// learnedThinkingKey scopes learned wire thinking levels to a specific (providerID, modelID) pair.
+type learnedThinkingKey struct {
+	providerID string
+	modelID    string
+}
+
+func modelLearnedKey(model *ai.Model) learnedThinkingKey {
+	if model == nil {
+		return learnedThinkingKey{}
+	}
+	return learnedThinkingKey{providerID: providerID(model), modelID: model.ID}
+}
+
+// allThinkingLevels is the full ordered range from off through max.
+var allThinkingLevels = []ai.ModelThinkingLevel{
+	ai.ThinkingOff, ai.ThinkingMinimal, ai.ThinkingLow, ai.ThinkingMedium, ai.ThinkingHigh, ai.ThinkingXHigh, ai.ThinkingMax,
+}
+
 // cutOffResponses counts the responses in a row that did nothing: cut off at the output limit, or stopped with thinking only
-// (cut-off-response.ts CutOffResponses).
+// (cut-off-response.ts CutOffResponses). It also stores learned thinking-level wire tokens per (providerID, modelID) without
+// mutating shared *ai.Model values.
 type cutOffResponses struct {
-	inARow             atomic.Int32
-	silentInARow       atomic.Int32
-	unsupportedInARow  atomic.Int32
-	learnedLevels      atomic.Pointer[[]ai.ModelThinkingLevel]
-	learnedModelID     atomic.Pointer[string]
+	inARow            atomic.Int32
+	silentInARow      atomic.Int32
+	unsupportedInARow atomic.Int32
+
+	mu      sync.RWMutex
+	learned map[learnedThinkingKey]map[ai.ModelThinkingLevel]string
 }
 
 // reset is a new prompt: a run that ended cut off must not leave it thinking less.
+// Learned server capabilities remain cached across prompts.
 func (c *cutOffResponses) reset() {
 	c.inARow.Store(0)
 	c.silentInARow.Store(0)
@@ -62,90 +86,184 @@ func (c *cutOffResponses) reset() {
 }
 
 var (
-	unsupportedValueRe    = regexp.MustCompile(`(?i)unsupported[_ ]value|unsupported.*(?:reasoning|thinking)|invalid.*(?:reasoning|thinking).*effort`)
+	// unsupportedValueRe only matches unsupported_value (or unsupported/invalid reasoning/thinking effort)
+	// when reasoning, thinking, or effort appears alongside it — never tool_choice or image_detail errors.
+	unsupportedValueRe    = regexp.MustCompile(`(?i)(?:unsupported[_ ]value.{0,200}(?:reasoning|thinking|effort)|(?:reasoning|thinking|effort).{0,200}unsupported[_ ]value|unsupported.{0,80}(?:reasoning|thinking)|invalid.{0,80}(?:reasoning|thinking).{0,40}effort)`)
 	supportedLevelsListRe = regexp.MustCompile(`(?i)(?:supported(?:\s+values)?(?:\s+are)?|expected\s+one\s+of|valid\s+values(?:\s+are)?)\s*[:\[]\s*([^\n\]}]+)`)
 	thinkingTokenRe       = regexp.MustCompile(`(?i)\b(none|off|minimal|low|medium|high|xhigh|max)\b`)
 )
 
-// parseSupportedThinkingLevels extracts supported reasoning/thinking levels from provider 400 error text
-// (e.g. Radiance's unsupported_value error listing 'low', 'high', 'xhigh' or 'none', 'minimal', 'low', 'high', 'max').
-func parseSupportedThinkingLevels(errMsg string) []ai.ModelThinkingLevel {
-	if errMsg == "" || !unsupportedValueRe.MatchString(errMsg) {
+func canonicalThinkingToken(raw string) (ai.ModelThinkingLevel, string, bool) {
+	lower := strings.ToLower(raw)
+	switch lower {
+	case "none":
+		return ai.ThinkingOff, "none", true
+	case "off":
+		return ai.ThinkingOff, "off", true
+	case "minimal":
+		return ai.ThinkingMinimal, "minimal", true
+	case "low":
+		return ai.ThinkingLow, "low", true
+	case "medium":
+		return ai.ThinkingMedium, "medium", true
+	case "high":
+		return ai.ThinkingHigh, "high", true
+	case "xhigh":
+		return ai.ThinkingXHigh, "xhigh", true
+	case "max":
+		return ai.ThinkingMax, "max", true
+	default:
+		return "", "", false
+	}
+}
+
+// parseSupportedThinkingLevelWire extracts supported reasoning/thinking levels and their exact
+// wire tokens (preserving "none" vs "off") from provider 400 error text.
+func parseSupportedThinkingLevelWire(errMsg string) map[ai.ModelThinkingLevel]string {
+	levels, wire := parseSupportedThinkingLevelsAndWire(errMsg)
+	if len(levels) == 0 {
 		return nil
+	}
+	return wire
+}
+
+// parseSupportedThinkingLevels extracts supported canonical reasoning/thinking levels from provider
+// 400 error text (e.g. Radiance's unsupported_value error listing 'low', 'high', 'xhigh' or
+// 'none', 'minimal', 'low', 'high', 'max').
+func parseSupportedThinkingLevels(errMsg string) []ai.ModelThinkingLevel {
+	levels, _ := parseSupportedThinkingLevelsAndWire(errMsg)
+	return levels
+}
+
+func parseSupportedThinkingLevelsAndWire(errMsg string) ([]ai.ModelThinkingLevel, map[ai.ModelThinkingLevel]string) {
+	if errMsg == "" || !unsupportedValueRe.MatchString(errMsg) {
+		return nil, nil
 	}
 	m := supportedLevelsListRe.FindStringSubmatch(errMsg)
 	if len(m) < 2 {
-		return nil
+		return nil, nil
 	}
 	tokens := thinkingTokenRe.FindAllString(m[1], -1)
 	if len(tokens) == 0 {
-		return nil
+		return nil, nil
 	}
-	seen := make(map[ai.ModelThinkingLevel]bool, len(tokens))
+	wire := make(map[ai.ModelThinkingLevel]string, len(tokens))
 	out := make([]ai.ModelThinkingLevel, 0, len(tokens))
 	for _, tok := range tokens {
-		var lvl ai.ModelThinkingLevel
-		switch strings.ToLower(tok) {
-		case "none", "off":
-			lvl = ai.ThinkingOff
-		case "minimal":
-			lvl = ai.ThinkingMinimal
-		case "low":
-			lvl = ai.ThinkingLow
-		case "medium":
-			lvl = ai.ThinkingMedium
-		case "high":
-			lvl = ai.ThinkingHigh
-		case "xhigh":
-			lvl = ai.ThinkingXHigh
-		case "max":
-			lvl = ai.ThinkingMax
-		default:
+		lvl, exact, ok := canonicalThinkingToken(tok)
+		if !ok {
 			continue
 		}
-		if !seen[lvl] {
-			seen[lvl] = true
+		if _, seen := wire[lvl]; !seen {
+			wire[lvl] = exact
 			out = append(out, lvl)
 		}
 	}
-	return out
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, wire
 }
 
-// applySupportedThinkingLevels updates model.ThinkingLevelMap so ai.ClampThinkingLevel respects
-// the exact levels reported by the server.
-func applySupportedThinkingLevels(model *ai.Model, supported []ai.ModelThinkingLevel) {
-	if model == nil || len(supported) == 0 {
-		return
+// learnedWireFor returns a copy of the learned wire map for model, or nil if none has been learned.
+func (c *cutOffResponses) learnedWireFor(model *ai.Model) map[ai.ModelThinkingLevel]string {
+	if model == nil {
+		return nil
 	}
-	allowed := make(map[ai.ModelThinkingLevel]bool, len(supported))
-	for _, lvl := range supported {
-		allowed[lvl] = true
+	key := modelLearnedKey(model)
+	c.mu.RLock()
+	wire := c.learned[key]
+	if len(wire) == 0 {
+		c.mu.RUnlock()
+		return nil
 	}
-	newMap := make(map[ai.ModelThinkingLevel]*string, len(cutOffThinkingLevels)+1)
-	for _, lvl := range append([]ai.ModelThinkingLevel{ai.ThinkingOff}, cutOffThinkingLevels...) {
-		if allowed[lvl] {
-			v := string(lvl)
+	cp := maps.Clone(wire)
+	c.mu.RUnlock()
+	return cp
+}
+
+// willLearnUnsupportedThinking reports without mutating state whether message is a recoverable
+// unsupported-thinking StopReasonError within the retry cap.
+func (c *cutOffResponses) willLearnUnsupportedThinking(message *agent.AssistantMessage) bool {
+	if message == nil || message.StopReason != ai.StopReasonError || c.unsupportedInARow.Load() >= 2 {
+		return false
+	}
+	return len(parseSupportedThinkingLevelWire(message.ErrorMessage)) > 0
+}
+
+// learnUnsupportedThinking records the server-advertised wire thinking levels for model without
+// mutating model or its ThinkingLevelMap. Returns true when levels were learned and recovery should retry.
+func (c *cutOffResponses) learnUnsupportedThinking(message *agent.AssistantMessage, model *ai.Model) bool {
+	if message == nil || message.StopReason != ai.StopReasonError || c.unsupportedInARow.Load() >= 2 {
+		return false
+	}
+	wire := parseSupportedThinkingLevelWire(message.ErrorMessage)
+	if len(wire) == 0 {
+		return false
+	}
+	c.unsupportedInARow.Add(1)
+	if model != nil {
+		key := modelLearnedKey(model)
+		c.mu.Lock()
+		if c.learned == nil {
+			c.learned = make(map[learnedThinkingKey]map[ai.ModelThinkingLevel]string)
+		}
+		c.learned[key] = wire
+		c.mu.Unlock()
+	}
+	return true
+}
+
+// applyLearnedThinking returns a shallow clone of model with ThinkingLevelMap populated from the
+// learned exact wire strings for (providerID, modelID) (preserving "none" vs "off"), or model
+// unchanged when nothing has been learned. Never mutates the original *ai.Model.
+func (c *cutOffResponses) applyLearnedThinking(model *ai.Model) *ai.Model {
+	if model == nil {
+		return nil
+	}
+	wire := c.learnedWireFor(model)
+	if len(wire) == 0 {
+		return model
+	}
+	newMap := make(ai.ThinkingLevelMap, len(allThinkingLevels))
+	for _, lvl := range allThinkingLevels {
+		if tok, ok := wire[lvl]; ok {
+			v := tok
 			newMap[lvl] = &v
 		} else {
 			newMap[lvl] = nil
 		}
 	}
-	model.ThinkingLevelMap = newMap
+	cloned := *model
+	cloned.ThinkingLevelMap = newMap
+	switch b := cloned.Provider.(type) {
+	case *nativeModelBackend:
+		if b != nil {
+			cp := *b
+			cp.model = &cloned
+			cloned.Provider = &cp
+		}
+	case *catalogModelBackend:
+		if b != nil {
+			cp := *b
+			cp.model = &cloned
+			cloned.Provider = &cp
+		}
+	}
+	return &cloned
 }
 
 func (c *cutOffResponses) allowedStepDownLevels(model *ai.Model) []ai.ModelThinkingLevel {
 	if model != nil {
-		if ptr := c.learnedModelID.Load(); ptr != nil && *ptr == model.ID {
-			if lvls := c.learnedLevels.Load(); lvls != nil && len(*lvls) > 0 {
-				filtered := make([]ai.ModelThinkingLevel, 0, len(*lvls))
-				for _, l := range cutOffThinkingLevels {
-					if slices.Contains(*lvls, l) {
-						filtered = append(filtered, l)
-					}
+		if wire := c.learnedWireFor(model); len(wire) > 0 {
+			filtered := make([]ai.ModelThinkingLevel, 0, len(wire))
+			for _, l := range cutOffThinkingLevels {
+				if _, ok := wire[l]; ok {
+					filtered = append(filtered, l)
 				}
-				if len(filtered) > 0 {
-					return filtered
-				}
+			}
+			if len(filtered) > 0 {
+				return filtered
 			}
 		}
 		if supported := ai.GetSupportedThinkingLevels(model); len(supported) > 0 {
@@ -172,13 +290,20 @@ func (c *cutOffResponses) thinkingLevel(level ai.ModelThinkingLevel) ai.ModelThi
 func (c *cutOffResponses) thinkingLevelForModel(level ai.ModelThinkingLevel, model *ai.Model) ai.ModelThinkingLevel {
 	levels := c.allowedStepDownLevels(model)
 	effective := level
-	if model != nil {
-		effective = ai.ClampThinkingLevel(model, level)
-	}
-	if ptr := c.learnedModelID.Load(); model != nil && ptr != nil && *ptr == model.ID {
-		if lvls := c.learnedLevels.Load(); lvls != nil && len(*lvls) > 0 && !slices.Contains(*lvls, effective) {
-			effective = nearestSupportedThinking(effective, *lvls)
+	if wire := c.learnedWireFor(model); len(wire) > 0 {
+		// Resolve directly against learned levels so upward ai.ClampThinkingLevel cannot bypass
+		// nearestSupportedThinking's step-down preference.
+		if _, ok := wire[effective]; !ok {
+			supported := make([]ai.ModelThinkingLevel, 0, len(wire))
+			for _, l := range allThinkingLevels {
+				if _, ok := wire[l]; ok {
+					supported = append(supported, l)
+				}
+			}
+			effective = nearestSupportedThinking(effective, supported)
 		}
+	} else if model != nil {
+		effective = ai.ClampThinkingLevel(model, level)
 	}
 	at := slices.Index(levels, effective)
 	inARow := int(c.inARow.Load())
@@ -192,20 +317,19 @@ func nearestSupportedThinking(target ai.ModelThinkingLevel, supported []ai.Model
 	if len(supported) == 0 {
 		return target
 	}
-	all := append([]ai.ModelThinkingLevel{ai.ThinkingOff}, cutOffThinkingLevels...)
-	idx := slices.Index(all, target)
+	idx := slices.Index(allThinkingLevels, target)
 	if idx < 0 {
 		return supported[0]
 	}
 	// Prefer stepping down to the nearest lower supported level, else up.
 	for i := idx; i >= 0; i-- {
-		if slices.Contains(supported, all[i]) {
-			return all[i]
+		if slices.Contains(supported, allThinkingLevels[i]) {
+			return allThinkingLevels[i]
 		}
 	}
-	for i := idx + 1; i < len(all); i++ {
-		if slices.Contains(supported, all[i]) {
-			return all[i]
+	for i := idx + 1; i < len(allThinkingLevels); i++ {
+		if slices.Contains(supported, allThinkingLevels[i]) {
+			return allThinkingLevels[i]
 		}
 	}
 	return supported[0]
@@ -229,17 +353,9 @@ func (c *cutOffResponses) answerForModel(message *agent.AssistantMessage, maxTok
 			return c.answerSilentStop()
 		}
 	case ai.StopReasonError:
-		if supported := parseSupportedThinkingLevels(message.ErrorMessage); len(supported) > 0 && c.unsupportedInARow.Load() < 2 {
-			c.unsupportedInARow.Add(1)
-			cp := slices.Clone(supported)
-			c.learnedLevels.Store(&cp)
-			if model != nil {
-				id := model.ID
-				c.learnedModelID.Store(&id)
-				applySupportedThinkingLevels(model, cp)
-			}
-			return noticeMessage(CutOffMessageType, "Adjusted thinking level to a value supported by this model; retrying the request.")
-		}
+		// Unsupported-thinking recovery runs in session_recovery.go (handlePostAgentRun + omitRecoveryAttempt).
+		// Do not reset inARow or silentInARow on errors so alternating cut-offs and errors still terminate.
+		return nil
 	}
 	// The response did something: the counts start over. Both reset only here, so alternating cut-offs and silent stops still end.
 	c.inARow.Store(0)
@@ -311,6 +427,23 @@ func noticeMessage(customType, content string) *agent.AgentMessage {
 		"timestamp":  time.Now().UnixMilli(),
 	}}.WithOrderRecord()
 	return &notice
+}
+
+// canRecoverUnsupportedThinking reports without mutating state whether message is a recoverable
+// unsupported-thinking StopReasonError.
+func (s *Session) canRecoverUnsupportedThinking(message *agent.AssistantMessage) bool {
+	return s.cutOffResponses.willLearnUnsupportedThinking(message)
+}
+
+// learnedThinkingStreamFn applies learned per-(providerID, modelID) thinking-level wire tokens to a
+// shallow-cloned *ai.Model at request time so shared *ai.Model instances are never mutated.
+func learnedThinkingStreamFn(next agent.StreamFn, session func() *Session) agent.StreamFn {
+	return func(ctx context.Context, model *ai.Model, transcript ai.TranscriptContext, options ai.StreamOptions) (*ai.AssistantMessageEventStream, error) {
+		if s := session(); s != nil && model != nil {
+			model = s.cutOffResponses.applyLearnedThinking(model)
+		}
+		return next(ctx, model, transcript, options)
+	}
 }
 
 // requestThinkingLevel is the session's thinking level, one level less for each response in a row cut off at the output limit

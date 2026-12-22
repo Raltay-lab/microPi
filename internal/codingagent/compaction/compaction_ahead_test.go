@@ -355,14 +355,29 @@ func TestCompactionAheadInvalidatesOnSettingsOrWindowChange(t *testing.T) {
 }
 
 func TestCachedPrefixInstructionAndKeptQuote(t *testing.T) {
-	if got := cachedPrefixInstruction("", false, false, ""); !strings.HasPrefix(got, "The conversation above is being compacted to free context: your summary replaces all of it.\n\nDo not call any tool.") || strings.Contains(got, "<kept>") {
+	if got := cachedPrefixInstruction("", false, false, false, ""); !strings.HasPrefix(got, "The conversation above is being compacted to free context: your summary replaces all of it.\n\nDo not call any tool.") || strings.Contains(got, "<kept>") {
 		t.Fatalf("instruction without a kept message: %q", got)
 	}
-	got := cachedPrefixInstruction("[User]: go on", true, true, "keep the plan")
-	for _, part := range []string{"It begins with a summary of earlier history: carry that content forward into yours.", "That message is in the middle of a turn: include what that turn was doing up to it.", "First message kept:\n<kept>\n[User]: go on\n</kept>", SUMMARIZATION_PROMPT + "\n\nAdditional focus: keep the plan"} {
+	nonTextKept := cachedPrefixInstruction("", true, false, false, "")
+	if !strings.Contains(nonTextKept, "no text to quote") || strings.Contains(nonTextKept, "<kept>") {
+		t.Fatalf("instruction for non-text kept message: %q", nonTextKept)
+	}
+	got := cachedPrefixInstruction("[User]: go on", true, true, true, "keep the plan")
+	for _, part := range []string{
+		"moving completed items from \"In Progress\" to \"Done\"",
+		"removing resolved blockers",
+		"newer messages supersede contradictory earlier facts",
+		"Do NOT copy synthetic XML checkpoint blocks",
+		"That message is in the middle of a turn: include what that turn was doing up to it.",
+		"First message kept:\n<kept>\n[User]: go on\n</kept>",
+		cachedPrefixUpdatePrompt + "\n\nAdditional focus: keep the plan",
+	} {
 		if !strings.Contains(got, part) {
 			t.Fatalf("instruction %q lacks %q", got, part)
 		}
+	}
+	if strings.Contains(got, "<previous-summary>") {
+		t.Fatalf("cached-prefix update instruction should not reference <previous-summary> tags: %q", got)
 	}
 	long := agent.AgentMessage{User: &agent.UserMessage{Role: "user", Content: ai.UserContentBlocks{ai.TextContent{Text: strings.Repeat("x", 400)}}}}
 	if quote := DescribeKeptMessage(long); quote != "[User]: "+strings.Repeat("x", 300-len("[User]: "))+"..." {

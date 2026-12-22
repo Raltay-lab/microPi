@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/remote"
@@ -246,6 +247,11 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		inst.mu.Unlock()
 		return MigrateResult{}, fmt.Errorf("subagent %q is currently running; wait for it to become idle before migrating", oldID)
 	}
+	if inst.migrating {
+		inst.mu.Unlock()
+		return MigrateResult{}, fmt.Errorf("subagent %q is already migrating", oldID)
+	}
+	inst.migrating = true
 	prevRole := inst.role
 	prevType := inst.typeName
 	prevParent := inst.parentID
@@ -253,11 +259,44 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 	prevHost := inst.hostName
 	prevModel := inst.modelLabel
 	prevThinking := inst.thinkingLevel
-	prevWorktree := inst.worktreePath != ""
+	prevWorktreePath := inst.worktreePath
+	prevWorktreeBranch := inst.worktreeBranch
+	prevWorktree := prevWorktreePath != ""
 	prevOutput := inst.lastOutput
 	prevVerdictTool := inst.verdictTool
 	sess := inst.sess
 	inst.mu.Unlock()
+
+	killedOld := false
+	defer func() {
+		if !killedOld {
+			inst.mu.Lock()
+			inst.migrating = false
+			inst.mu.Unlock()
+		}
+	}()
+
+	targetHost := strings.TrimSpace(spec.Host)
+	if targetHost == "" {
+		targetHost = prevHost
+	}
+	targetModel := strings.TrimSpace(spec.Model)
+	if targetModel == "" {
+		targetModel = prevModel
+	}
+	targetThinking := strings.TrimSpace(spec.ThinkingLevel)
+	if targetThinking == "" {
+		targetThinking = prevThinking
+	}
+
+	crossHost := targetHost != "" && !strings.EqualFold(targetHost, prevHost)
+	if prevWorktree && crossHost {
+		if dirty, err := isWorktreeDirty(ctx, m.rootSess.CWD(), prevWorktreePath, prevWorktreeBranch); err != nil {
+			return MigrateResult{OldID: oldID}, fmt.Errorf("cannot verify cleanliness of worktree %s before cross-host migration: %w", prevWorktreePath, err)
+		} else if dirty {
+			return MigrateResult{OldID: oldID}, fmt.Errorf("refusing cross-host migration of subagent %q: worktree %s (branch %s) has uncommitted changes or commits ahead of HEAD", oldID, prevWorktreePath, prevWorktreeBranch)
+		}
+	}
 
 	// Step 1: Compact the source session when possible; otherwise synthesize a
 	// concise handoff from the recorded transcript so short sessions still migrate.
@@ -273,18 +312,6 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		summary = buildTranscriptHandoff(inst.snapshotTranscript(), prevOutput)
 	}
 
-	targetHost := strings.TrimSpace(spec.Host)
-	if targetHost == "" {
-		targetHost = prevHost
-	}
-	targetModel := strings.TrimSpace(spec.Model)
-	if targetModel == "" {
-		targetModel = prevModel
-	}
-	targetThinking := strings.TrimSpace(spec.ThinkingLevel)
-	if targetThinking == "" {
-		targetThinking = prevThinking
-	}
 	workspace := "inherit"
 	if prevWorktree {
 		workspace = "worktree"
@@ -301,22 +328,36 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		promptBuf.WriteString("You have taken over this migrated subagent session. Continue from the summary above and report your status or next steps.")
 	}
 
-	// Step 2: Stop the old subagent before launching the replacement so its
-	// global and per-host concurrency slots are freed.
+	// Step 2: Stop the old subagent and wait briefly for its exit before launching
+	// the replacement so its global and per-host concurrency slots are freed.
+	reuseWTPath := ""
+	reuseWTBranch := ""
+	if prevWorktree && !crossHost {
+		m.PreserveWorktree(oldID, true)
+		reuseWTPath = prevWorktreePath
+		reuseWTBranch = prevWorktreeBranch
+	}
+	killedOld = true
 	m.Kill(oldID)
+	select {
+	case <-inst.done:
+	case <-time.After(3 * time.Second):
+	}
 
 	invokeSpec := InvokeSpec{
-		TypeName:      prevType,
-		Role:          prevRole,
-		Prompt:        promptBuf.String(),
-		Model:         targetModel,
-		ThinkingLevel: targetThinking,
-		Workspace:     workspace,
-		Host:          targetHost,
-		ParentID:      prevParent,
-		Depth:         prevDepth,
-		SilentParent:  spec.Wait,
-		Verdict:       prevVerdictTool,
+		TypeName:            prevType,
+		Role:                prevRole,
+		Prompt:              promptBuf.String(),
+		Model:               targetModel,
+		ThinkingLevel:       targetThinking,
+		Workspace:           workspace,
+		Host:                targetHost,
+		ParentID:            prevParent,
+		Depth:               prevDepth,
+		SilentParent:        spec.Wait,
+		Verdict:             prevVerdictTool,
+		reuseWorktreePath:   reuseWTPath,
+		reuseWorktreeBranch: reuseWTBranch,
 	}
 
 	var (
@@ -329,6 +370,9 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		invRes, err = m.Invoke(ctx, invokeSpec)
 	}
 	if err != nil {
+		if reuseWTPath != "" {
+			return MigrateResult{OldID: oldID, Compacted: compacted}, fmt.Errorf("launch migrated subagent (worktree preserved at %s): %w", reuseWTPath, err)
+		}
 		return MigrateResult{OldID: oldID, Compacted: compacted}, fmt.Errorf("launch migrated subagent: %w", err)
 	}
 	return MigrateResult{
@@ -341,6 +385,29 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		Output:    invRes.Output,
 		Error:     invRes.Error,
 	}, nil
+}
+
+func isWorktreeDirty(ctx context.Context, repoCWD, wtPath, branch string) (bool, error) {
+	if wtPath == "" {
+		return false, nil
+	}
+	statusOut, err := runGit(ctx, wtPath, "status", "--porcelain")
+	if err != nil {
+		return true, err
+	}
+	if strings.TrimSpace(statusOut) != "" {
+		return true, nil
+	}
+	if branch != "" && repoCWD != "" {
+		root, rootErr := GitRepoRoot(ctx, repoCWD)
+		if rootErr == nil {
+			aheadOut, aheadErr := runGit(ctx, root, "rev-list", "--count", "HEAD.."+branch)
+			if aheadErr == nil && strings.TrimSpace(aheadOut) != "0" && strings.TrimSpace(aheadOut) != "" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 func buildTranscriptHandoff(entries []jobs.TranscriptEntry, lastOutput string) string {

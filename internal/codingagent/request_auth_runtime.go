@@ -93,7 +93,11 @@ type RequestAuthRuntime struct {
 
 	// radius holds the built-in Radius provider and one per models.json
 	// "oauth": "radius" gateway, as upstream configureRadiusProviders.
-	radius      map[string]*ai.RadiusProvider
+	radius map[string]*ai.RadiusProvider
+	// native holds built-in native providers (for example radiance,
+	// ollama-cloud, llama.cpp) registered for request-auth parity.
+	native      map[string]*ai.ModelsProvider
+	nativeOrder []string
 	modelsStore ai.ModelsStore
 
 	providers         []*RuntimeProvider
@@ -167,8 +171,25 @@ func (r *RequestAuthRuntime) configureRadiusProviders() {
 	}
 }
 
+// RegisterNativeProvider registers a built-in native provider so request-auth
+// checks and credential printing resolve it alongside built-in catalog and
+// models.json providers.
+func (r *RequestAuthRuntime) RegisterNativeProvider(provider *ai.ModelsProvider) {
+	if r == nil || provider == nil || provider.ID == "" {
+		return
+	}
+	if r.native == nil {
+		r.native = map[string]*ai.ModelsProvider{}
+	}
+	if _, exists := r.native[provider.ID]; !exists {
+		r.nativeOrder = append(r.nativeOrder, provider.ID)
+	}
+	r.native[provider.ID] = provider
+	r.rebuildProviders()
+}
+
 // rebuildProviders composes built-ins first, in catalog order, then
-// models.json providers in file order.
+// registered native providers, then models.json providers in file order.
 func (r *RequestAuthRuntime) rebuildProviders() {
 	r.providers, r.providerByID, r.compositionErrors = nil, map[string]*RuntimeProvider{}, nil
 	configOrder := r.configOrder
@@ -176,6 +197,12 @@ func (r *RequestAuthRuntime) rebuildProviders() {
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		seen[id] = true
+	}
+	for _, id := range r.nativeOrder {
+		if !seen[id] {
+			ids = append(ids, id)
+			seen[id] = true
+		}
 	}
 	if r.config != nil {
 		for _, id := range configOrder {
@@ -209,6 +236,9 @@ func (r *RequestAuthRuntime) composeProvider(providerID string) *RuntimeProvider
 	if radius := r.radius[providerID]; radius != nil {
 		base, hasBase, baseModels = radius.Auth(), true, radiusRuntimeModels(radius)
 		baseName = radius.Name()
+	} else if native := r.native[providerID]; native != nil {
+		base, hasBase, baseModels = native.Auth, true, nativeRuntimeModels(native)
+		baseName = native.Name
 	}
 	config, hasConfig := r.configProvider(providerID)
 	if !hasBase && !hasConfig {
@@ -258,6 +288,21 @@ func builtinRuntimeModels(providerID string) []RuntimeModel {
 
 func radiusRuntimeModels(provider *ai.RadiusProvider) []RuntimeModel {
 	catalog := provider.GetModels()
+	models := make([]RuntimeModel, 0, len(catalog))
+	for _, model := range catalog {
+		models = append(models, RuntimeModel{Provider: model.ProviderMeta.ProviderID, ID: model.ID, Name: model.DisplayName, Reasoning: model.ProviderMeta.Reasoning})
+	}
+	return models
+}
+
+func nativeRuntimeModels(provider *ai.ModelsProvider) []RuntimeModel {
+	if provider == nil || provider.GetModels == nil {
+		return nil
+	}
+	catalog, err := provider.GetModels()
+	if err != nil {
+		return nil
+	}
 	models := make([]RuntimeModel, 0, len(catalog))
 	for _, model := range catalog {
 		models = append(models, RuntimeModel{Provider: model.ProviderMeta.ProviderID, ID: model.ID, Name: model.DisplayName, Reasoning: model.ProviderMeta.Reasoning})

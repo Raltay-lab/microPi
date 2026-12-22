@@ -50,6 +50,12 @@ func TestFileOperationRuleFollowsShellTools(t *testing.T) {
 	if got := guidelinesFor([]string{"bash", "grep"}, nil, nil); got[0] != orderedCallsRule {
 		t.Errorf("with grep, the shell rule must be absent: %q", got)
 	}
+	if got := guidelinesFor([]string{"bash", "project_search"}, nil, nil); !strings.Contains(got[0], "prefer project_search for definitions and docs") || !strings.Contains(got[0], "use rg for exact-text matches") {
+		t.Errorf("with project_search, bash rule should clarify project_search vs rg: %q", got[0])
+	}
+	if !strings.Contains(persistenceRule, "background jobs or subagents") {
+		t.Errorf("persistenceRule should allow yielding for background jobs/subagents: %q", persistenceRule)
+	}
 }
 
 func TestReplaceModeUsesCustomPromptAsPreamble(t *testing.T) {

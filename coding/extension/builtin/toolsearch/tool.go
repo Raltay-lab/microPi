@@ -16,7 +16,7 @@ import (
 )
 
 // inputSchema is upstream's toolSearchSchema in TypeBox's key order (type, required, properties; type before description): the order reaches the model's tool declaration and the validation messages.
-var inputSchema = json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"Search query for deferred tools."},"limit":{"type":"number","description":"Maximum number of tools to return. Defaults to 8."}}}`)
+var inputSchema = json.RawMessage(`{"type":"object","required":["query"],"properties":{"query":{"type":"string","description":"Search query for unloaded deferred and codemode tools."},"limit":{"type":"number","description":"Maximum number of tools to return (positive integer; defaults to 8)."}}}`)
 
 // Details are the details of a tool_search result.
 type Details struct {

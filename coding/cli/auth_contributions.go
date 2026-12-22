@@ -524,6 +524,13 @@ func registeredAuthTargetItems(registry *authContributionRegistry) []authTargetI
 		items = append(items, authTargetItem{ID: provider.ID(), Name: provider.Name(), CallbackServer: provider.UsesCallbackServer()})
 		seen[provider.ID()] = struct{}{}
 	}
+	for _, provider := range builtinNativeLoginProviders() {
+		if _, exists := seen[provider.ID]; exists {
+			continue
+		}
+		items = append(items, authTargetItem{ID: provider.ID, Name: provider.Name, CallbackServer: false})
+		seen[provider.ID] = struct{}{}
+	}
 	if registry == nil {
 		return items
 	}

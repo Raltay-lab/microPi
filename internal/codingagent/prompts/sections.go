@@ -43,5 +43,6 @@ func DefaultToolSnippets() map[string]string {
 		"ls":             "List directory contents",
 		"project_search": "Find definitions (functions, classes) and doc sections by name or keywords; returns path:lines",
 		"wait":           "Wait for a background job to end",
+		"write_stdin":    "Send input to or poll a running interactive PTY session",
 	}
 }

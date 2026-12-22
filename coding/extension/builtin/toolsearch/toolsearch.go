@@ -294,5 +294,5 @@ func (r *Bm25Ranker) Rank(query string, documents []Document, limit int) []Match
 // ToolSearchDescription is the `tool_search` description. It does not list the searchable tools or their namespaces, so
 // it stays the same while tools are registered, for example when MCP servers connect.
 //
-// Ports packages/coding-agent/src/extensions/tool-search/tool.ts (TOOL_SEARCH_DESCRIPTION).
-const ToolSearchDescription = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`" + ToolName + "`) to search for the required tools. For MCP tool discovery, always use `" + ToolName + "`."
+// Based on packages/coding-agent/src/extensions/tool-search/tool.ts (TOOL_SEARCH_DESCRIPTION), clarified for codemode coexistence.
+const ToolSearchDescription = "# Tool discovery\n\nSearches over unloaded deferred and codemode tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome tools, such as MCP server tools, may not have been provided upfront. Use `" + ToolName + "` to load deferred and unlisted codemode tools for direct calling, or use `searchTools()` inside `codemode` scripts."

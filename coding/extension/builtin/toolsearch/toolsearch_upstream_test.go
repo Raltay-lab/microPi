@@ -110,7 +110,7 @@ func TestBm25RankerIncludesTheNamespaceInTheSearchText(t *testing.T) {
 // lists neither the searchable tools nor their namespaces, so it stays the same while MCP servers connect. The upstream
 // "tool_search description lists the sources" case is gone.
 func TestToolSearchDescriptionDoesNotListTheSearchableSources(t *testing.T) {
-	want := "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`."
+	want := "# Tool discovery\n\nSearches over unloaded deferred and codemode tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome tools, such as MCP server tools, may not have been provided upfront. Use `tool_search` to load deferred and unlisted codemode tools for direct calling, or use `searchTools()` inside `codemode` scripts."
 	if toolsearch.ToolSearchDescription != want {
 		t.Errorf("ToolSearchDescription:\n%q\nwant\n%q", toolsearch.ToolSearchDescription, want)
 	}

@@ -134,5 +134,5 @@ func SaveSettings(s Settings) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(SettingsPath(), append(raw, '\n'))
+	return writeFileAtomicMode(SettingsPath(), append(raw, '\n'), 0o700, 0o600)
 }

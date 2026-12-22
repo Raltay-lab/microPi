@@ -42,14 +42,48 @@ func ReadJSONLLines(r io.Reader, onLine func([]byte) bool) error {
 	})
 }
 
+// MaxJSONLLineBytes bounds the maximum length of a single JSONL record read by
+// ReadJSONLBatches and ReadJSONLLines (including any line terminator).
+const MaxJSONLLineBytes = 64 << 20
+
+// ErrLineTooLong is returned when a JSONL record exceeds MaxJSONLLineBytes without a newline.
+var ErrLineTooLong = errors.New("JSONL record exceeds maximum line length")
+
+func readBoundedLine(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf []byte
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return nil, ErrLineTooLong
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			if len(buf) == 0 {
+				if len(frag) == 0 {
+					return nil, err
+				}
+				out := make([]byte, len(frag))
+				copy(out, frag)
+				return out, err
+			}
+			buf = append(buf, frag...)
+			return buf, err
+		}
+		buf = append(buf, frag...)
+	}
+}
+
 // ReadJSONLBatches preserves the complete records already available in one buffered read. A caller can admit that input callback's commands before running their awaited continuations, as attachJsonlLineReader does in Node's onData callback. Partial and final unterminated records retain ReadJSONLLines framing.
 func ReadJSONLBatches(r io.Reader, onBatch func([][]byte) bool) error {
+	return readJSONLBatchesLimit(r, MaxJSONLLineBytes, onBatch)
+}
+
+func readJSONLBatchesLimit(r io.Reader, maxBytes int, onBatch func([][]byte) bool) error {
 	reader := bufio.NewReader(r)
 	trim := func(line []byte) []byte {
 		return bytes.TrimSuffix(bytes.TrimSuffix(line, []byte("\n")), []byte("\r"))
 	}
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readBoundedLine(reader, maxBytes)
 		if len(line) > 0 {
 			batch := [][]byte{trim(line)}
 			for reader.Buffered() > 0 {
@@ -57,7 +91,10 @@ func ReadJSONLBatches(r io.Reader, onBatch func([][]byte) bool) error {
 				if !bytes.Contains(buffered, []byte("\n")) {
 					break
 				}
-				next, _ := reader.ReadBytes('\n')
+				next, nextErr := readBoundedLine(reader, maxBytes)
+				if nextErr != nil && !errors.Is(nextErr, io.EOF) {
+					return nextErr
+				}
 				batch = append(batch, trim(next))
 			}
 			if !onBatch(batch) {

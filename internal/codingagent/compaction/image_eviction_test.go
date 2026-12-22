@@ -172,6 +172,40 @@ func countLLMImages(msgs []ai.Message) int {
 	return n
 }
 
+func TestEffectiveImageLimits_CapsHighAPILimits(t *testing.T) {
+	if DefaultMaxWorkingSetImages != 8 {
+		t.Fatalf("DefaultMaxWorkingSetImages = %d, want 8", DefaultMaxWorkingSetImages)
+	}
+	if !strings.Contains(evictedImageNotice, "re-read or re-attach") {
+		t.Fatalf("evictedImageNotice should be neutral: %q", evictedImageNotice)
+	}
+	api := &ai.ModelInputLimits{
+		MaxRequestBytes: 512 * 1024 * 1024,
+		Images:          &ai.ModelImageInputLimits{MaxPerRequest: 600},
+	}
+	eff := EffectiveImageLimits(api)
+	if eff.Images.MaxPerRequest != DefaultMaxWorkingSetImages {
+		t.Fatalf("capped MaxPerRequest = %d, want %d", eff.Images.MaxPerRequest, DefaultMaxWorkingSetImages)
+	}
+	if api.Images.MaxPerRequest != 600 {
+		t.Fatalf("EffectiveImageLimits mutated caller limits: %d", api.Images.MaxPerRequest)
+	}
+	// Lower explicit API limit is preserved.
+	small := &ai.ModelInputLimits{Images: &ai.ModelImageInputLimits{MaxPerRequest: 4}}
+	if got := EffectiveImageLimits(small).Images.MaxPerRequest; got != 4 {
+		t.Fatalf("small API limit = %d, want 4", got)
+	}
+	// Nil limits receive working-set default.
+	if got := EffectiveImageLimits(nil).Images.MaxPerRequest; got != DefaultMaxWorkingSetImages {
+		t.Fatalf("nil limits MaxPerRequest = %d, want %d", got, DefaultMaxWorkingSetImages)
+	}
+	// Env override wins.
+	t.Setenv("MICROPI_MAX_REQUEST_IMAGES", "10")
+	if got := EffectiveImageLimits(api).Images.MaxPerRequest; got != 10 {
+		t.Fatalf("env override MaxPerRequest = %d, want 10", got)
+	}
+}
+
 func BenchmarkEvictImagesBlockCut(b *testing.B) {
 	limits := &ai.ModelInputLimits{
 		MaxRequestBytes: 32 * 1024 * 1024,

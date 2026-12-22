@@ -274,8 +274,8 @@ func TestBashToolTextsMatchMicroPi(t *testing.T) {
 	if want := "Execute a bash command in the current working directory. Returns stdout and stderr; long output keeps its first 40 lines and its end, the full output is saved to a file. Optional timeout in seconds."; schema.Description != want {
 		t.Fatalf("description = %q", schema.Description)
 	}
-	if len(schema.PromptGuidelines) != 2 || schema.PromptGuidelines[1] != "Commands still running after two minutes continue in the background and report when they end: do other work meanwhile, never sleep or poll." {
-		t.Fatalf("guidelines = %q", schema.PromptGuidelines)
+	if len(schema.PromptGuidelines) != 1 || schema.PromptGuidelines[0] != sessionGuideline {
+		t.Fatalf("guidelines without background jobs = %q", schema.PromptGuidelines)
 	}
 	encoded, err := json.Marshal(schema.Parameters)
 	if err != nil {
@@ -283,14 +283,28 @@ func TestBashToolTextsMatchMicroPi(t *testing.T) {
 	}
 	params := string(encoded)
 	for _, want := range []string{
-		`"Seconds to wait for the command (optional, no default). Where background jobs are, a command still running then goes on in the background and reports its end; otherwise it is ended"`,
+		`"Seconds to wait (optional, no default). When background jobs are enabled and background=false, reaching timeout moves the command to the background with no kill timeout; with background=true, timeout kills it"`,
 		`"Start in the background at once; a message reports its end"`,
 	} {
 		if !strings.Contains(params, want) {
 			t.Errorf("parameters lack %s: %s", want, params)
 		}
 	}
-	if desc := (&BashTool{BackgroundJobs: jobs.NewManager()}).Schema().Description; !strings.HasSuffix(desc, " Optional timeout in seconds. Commands running over 120 s continue in the background and report their end.") {
-		t.Fatalf("description with jobs = %q", desc)
+	bgSchema := (&BashTool{BackgroundJobs: jobs.NewManager()}).Schema()
+	if !strings.HasSuffix(bgSchema.Description, " Optional timeout in seconds. Commands running over 120 s continue in the background and report their end.") {
+		t.Fatalf("description with jobs = %q", bgSchema.Description)
+	}
+	if len(bgSchema.PromptGuidelines) != 2 || bgSchema.PromptGuidelines[1] != "Commands still running after 120 s continue in the background and report when they end: do other work meanwhile, never sleep or poll." {
+		t.Fatalf("guidelines with background jobs = %q", bgSchema.PromptGuidelines)
+	}
+	// With HideSessionEnvironment=true but BackgroundJobs enabled, background guideline stays active.
+	hiddenEnvBG := (&BashTool{HideSessionEnvironment: true, BackgroundJobs: jobs.NewManager()}).Schema()
+	if len(hiddenEnvBG.PromptGuidelines) != 1 || hiddenEnvBG.PromptGuidelines[0] != formatBashBackgroundGuideline(120) {
+		t.Fatalf("guidelines with hidden env and background jobs = %q", hiddenEnvBG.PromptGuidelines)
+	}
+	// With ShellState set, description notes persistence across foreground calls.
+	stateSchema := (&BashTool{ShellState: NewShellState(t.TempDir())}).Schema()
+	if !strings.Contains(stateSchema.Description, "Working directory and shell state persist across foreground calls.") {
+		t.Fatalf("description with ShellState = %q", stateSchema.Description)
 	}
 }

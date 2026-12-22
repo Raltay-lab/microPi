@@ -171,9 +171,8 @@ func TestDefaultToolGuidelines(t *testing.T) {
 			t.Errorf("tool %q should have prompt guidelines", name)
 		}
 	}
-	// bash carries upstream's single PI_* session guideline.
-	// µPi: bash carries the PI_* session guideline and microPi's background guideline.
-	if g := m["bash"]; len(g) != 2 || g[0] != sessionGuideline || g[1] != bashBackgroundGuideline {
+	// bash carries upstream's single PI_* session guideline when background jobs are not configured.
+	if g := m["bash"]; len(g) != 1 || g[0] != sessionGuideline {
 		t.Errorf("bash guidelines = %q, want upstream's session guideline", g)
 	}
 	// grep, find, ls define none upstream.

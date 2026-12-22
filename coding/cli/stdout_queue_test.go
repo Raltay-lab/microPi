@@ -309,3 +309,74 @@ func TestStdoutQueueFailureDropsPendingChunksAndReportsOnce(t *testing.T) {
 		t.Fatalf("reports = %d, written = %q; want one report and nothing written", reports, gate.written)
 	}
 }
+
+type deadlineRecordingWriter struct {
+	mu        sync.Mutex
+	deadlines []time.Time
+	written   []byte
+}
+
+func (w *deadlineRecordingWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.deadlines = append(w.deadlines, t)
+	return nil
+}
+
+func (w *deadlineRecordingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.written = append(w.written, p...)
+	return len(p), nil
+}
+
+func TestStdoutQueueOverflowReportsOnceAndUnblocksWait(t *testing.T) {
+	gate := &gatedWriter{release: make(chan struct{}), entered: make(chan struct{})}
+	var (
+		mu      sync.Mutex
+		reports []error
+	)
+	q := newStdoutQueue(gate, func(err error) {
+		mu.Lock()
+		reports = append(reports, err)
+		mu.Unlock()
+	})
+	q.maxPending = 8
+	defer q.Close()
+
+	_, _ = q.Write([]byte("first\n"))
+	<-gate.entered
+	// Exceed maxPending while the first write is still in flight.
+	_, _ = q.Write([]byte("123456789\n"))
+	_, _ = q.Write([]byte("more\n"))
+	close(gate.release)
+
+	bounded, stop := context.WithTimeout(t.Context(), testbudget.Wait(t))
+	defer stop()
+	if !q.Wait(bounded) {
+		t.Fatal("wait did not resolve after queue overflow")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) != 1 || !errors.Is(reports[0], errStdoutQueueOverflow) {
+		t.Fatalf("reports = %v, want single errStdoutQueueOverflow", reports)
+	}
+}
+
+func TestStdoutQueueArmsAndClearsWriteDeadline(t *testing.T) {
+	old := stdoutConnWriteTimeout
+	stdoutConnWriteTimeout = 5 * time.Second
+	t.Cleanup(func() { stdoutConnWriteTimeout = old })
+	w := &deadlineRecordingWriter{}
+	q := newStdoutQueue(w, nil)
+	defer q.Close()
+	_, _ = q.Write([]byte("hello\n"))
+	if !q.Wait(t.Context()) {
+		t.Fatal("queue did not drain")
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.deadlines) != 2 || w.deadlines[0].IsZero() || !w.deadlines[1].IsZero() {
+		t.Fatalf("deadlines = %v, want [non-zero, zero]", w.deadlines)
+	}
+}

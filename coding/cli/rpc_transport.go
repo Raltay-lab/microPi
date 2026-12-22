@@ -18,6 +18,8 @@ type rpcTransport struct {
 	processOwned bool
 	// register hands a connection's controls to the server for the signal fan-out and returns the unregister; nil when processOwned.
 	register func(rpcSessionControls) (unregister func())
+	// registerTerminator registers a connection's factory.TerminateProcesses so forced server exits also clean up rebuilt replacement hosts.
+	registerTerminator func(func()) (unregister func())
 }
 
 // rpcSessionControls is what one rpc process installs through setTerminationPrelude and setTerminationShutdownHook, per session.

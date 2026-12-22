@@ -507,3 +507,134 @@ func TestBugLedgerAtomicIdleCloseAndWorktreeFailClosed(t *testing.T) {
 		t.Fatal("expected deliver to fail closed after tryCloseOnIdle")
 	}
 }
+
+// µPi: C1 regression — read-only subagent guard must block mutating, unparseable, or mutating on_fail bash_chain calls.
+func TestReadOnlySubagentBlocksBashChainBypass(t *testing.T) {
+	var results []string
+	var errFlags []bool
+	script := &verdictScript{handler: func(transcript ai.TranscriptContext, callNum int) []ai.AssistantContentBlock {
+		if callNum == 1 {
+			return []ai.AssistantContentBlock{
+				ai.ToolCall{ID: "bc-mut", Name: "bash_chain", Arguments: map[string]any{
+					"steps": []any{map[string]any{"command": "rm -rf /tmp/nonexistent"}},
+				}},
+				ai.ToolCall{ID: "bc-onfail", Name: "bash_chain", Arguments: map[string]any{
+					"steps": []any{map[string]any{"command": "ls", "on_fail": "touch /tmp/nope"}},
+				}},
+				ai.ToolCall{ID: "bc-bad", Name: "bash_chain", Arguments: map[string]any{
+					"steps": "not-an-array",
+				}},
+			}
+		}
+		for _, id := range []string{"bc-mut", "bc-onfail", "bc-bad"} {
+			txt, isErr, _ := toolResult(transcript, id)
+			results = append(results, txt)
+			errFlags = append(errFlags, isErr)
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "done"}}
+	}}
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	mgr := ForSession(rootSess)
+	// Attach a dummy bash_chain tool to read-only subagents so the inline guard executes on real tool calls.
+	mgr.RegisterExtraChildToolProvider(func(_, _, _ string) []extension.ToolDefinition {
+		return []extension.ToolDefinition{{
+			Name:          "bash_chain",
+			Label:         "bash_chain",
+			Description:   "test bash_chain",
+			Parameters:    json.RawMessage(`{"type":"object"}`),
+			ExecutionMode: "sequential",
+			Execute: func(_ context.Context, _ string, _ json.RawMessage, _ extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+				return textToolResult("EXECUTED_UNEXPECTEDLY", nil), nil
+			},
+		}}
+	})
+	if _, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+		TypeName:     "research",
+		Role:         "RO Guard Check",
+		Prompt:       "try bash_chain",
+		OneShot:      true,
+		SilentParent: true,
+	}); err != nil {
+		t.Fatalf("InvokeAndWait: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("expected 3 tool results, got %d", len(results))
+	}
+	for i, txt := range results {
+		if !errFlags[i] || strings.Contains(txt, "EXECUTED_UNEXPECTEDLY") || !strings.Contains(txt, "read-only") {
+			t.Fatalf("call %d was not blocked by read-only guard: isErr=%v text=%q", i, errFlags[i], txt)
+		}
+	}
+}
+
+// µPi: H8 & child send_message / async verdict-none regressions.
+func TestBuiltinRoleListAndChildSendMessageAndAsyncVerdictNone(t *testing.T) {
+	builtins := BuiltinRoles()
+	seen := make(map[string]bool, len(BuiltinRoleNames))
+	for _, name := range BuiltinRoleNames {
+		if _, ok := builtins[name]; !ok {
+			t.Fatalf("BuiltinRoleNames contains unknown role %q", name)
+		}
+		seen[name] = true
+	}
+	for name := range builtins {
+		if !seen[name] {
+			t.Fatalf("BuiltinRoles() contains %q missing from BuiltinRoleNames", name)
+		}
+	}
+	inv := rootInvokeTool()
+	for _, needle := range []string{"auditor", "sentinel"} {
+		if !strings.Contains(inv.Description, needle) {
+			t.Fatalf("invoke_subagent Description missing %q: %s", needle, inv.Description)
+		}
+		if !strings.Contains(inv.PromptSnippet, needle) {
+			t.Fatalf("invoke_subagent PromptSnippet missing %q: %s", needle, inv.PromptSnippet)
+		}
+		if !strings.Contains(string(inv.Parameters), needle) {
+			t.Fatalf("invoke_subagent Parameters missing %q: %s", needle, string(inv.Parameters))
+		}
+	}
+
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), &verdictScript{
+		handler: func(ai.TranscriptContext, int) []ai.AssistantContentBlock {
+			return []ai.AssistantContentBlock{ai.TextContent{Text: "no verdict called"}}
+		},
+	})
+	mgr := ForSession(rootSess)
+	sendTool := mgr.makeSendMessageTool("sub2", "sub1")
+	if !strings.Contains(sendTool.Description, `'sub1'`) || strings.Contains(sendTool.Description, `'root'`) {
+		t.Fatalf("child send_message description should reference parent sub1, got: %s", sendTool.Description)
+	}
+	if !strings.Contains(string(sendTool.Parameters), `'sub1'`) {
+		t.Fatalf("child send_message recipient param should reference parent sub1, got: %s", string(sendTool.Parameters))
+	}
+
+	// Unknown-role error lists auditor and sentinel.
+	if _, err := mgr.Invoke(context.Background(), InvokeSpec{TypeName: "bogus", Role: "x", Prompt: "y"}); err == nil || !strings.Contains(err.Error(), "auditor") || !strings.Contains(err.Error(), "sentinel") {
+		t.Fatalf("unknown role error should include BuiltinRoleList, got %v", err)
+	}
+
+	// Async judge ending without verdict emits [verdict: none] prefix on hub report.
+	rootSess.BackgroundJobs().TakeUnreported(jobs.ReportedWait)
+	if _, err := mgr.Invoke(context.Background(), InvokeSpec{
+		TypeName: "auditor",
+		Role:     "Async No-Verdict Judge",
+		Prompt:   "forget verdict",
+		Verdict:  true,
+	}); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+	outcome, taken := rootSess.BackgroundJobs().WaitAndTakeUnreported(context.Background(), 5*time.Second, jobs.ReportedWait)
+	if outcome != jobs.OutcomeEnded {
+		t.Fatalf("WaitAndTakeUnreported = %q, want ended", outcome)
+	}
+	foundPrefix := false
+	for _, j := range taken {
+		if strings.HasPrefix(j.PendingReport, "[verdict: none] ") {
+			foundPrefix = true
+		}
+	}
+	if !foundPrefix {
+		t.Fatalf("expected async verdict-less judge report to start with '[verdict: none] ', got %+v", taken)
+	}
+}

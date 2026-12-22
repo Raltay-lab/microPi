@@ -287,6 +287,18 @@ func (s *Session) handlePostAgentRun(ctx context.Context) (bool, error) {
 	if message == nil {
 		return s.agent.HasQueuedMessages(), nil
 	}
+	if s.canRecoverUnsupportedThinking(message) {
+		model := s.modelForMessage(message)
+		if model == nil {
+			model = s.agent.Model()
+		}
+		if s.cutOffResponses.learnUnsupportedThinking(message, model) {
+			if err := s.omitRecoveryAttempt(message); err != nil {
+				return false, err
+			}
+			return !s.agentRunAborted(ctx), nil
+		}
+	}
 	if s.isRetryableSessionError(message) {
 		retrying, err := s.prepareRetry(ctx, message)
 		if err != nil {

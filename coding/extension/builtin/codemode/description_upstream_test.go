@@ -106,3 +106,14 @@ func TestCodemodeDescriptionListsOnlyNamespacesWithAZeroBudget(t *testing.T) {
 	mustContain(t, description, "## mcp__docs (tools not listed)")
 	mustNotContain(t, description, "codemode tool declaration:")
 }
+
+func TestCodemodeDescriptionModeOnlyEmitsUnnamespacedOmissionFooter(t *testing.T) {
+	tools := []extension.AgentTool{
+		agentTool("short_a", "Short tool."),
+		agentTool("long_b", strings.Repeat("Long ", 200)),
+	}
+	budget := 80
+	description := mustDescription(t, tools, codemode.DescriptionOptions{InlineBudget: &budget, ModeOnly: true})
+	mustContain(t, description, "### `short_a`", "(1 additional un-namespaced tool omitted by inline budget; use searchTools() to find them.)")
+	mustNotContain(t, description, "### `long_b`")
+}

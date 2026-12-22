@@ -90,9 +90,8 @@ func (inst *subagentInstance) nudgeForVerdict(ctx context.Context, reply, turnEr
 		inst.handle.Update(func(j *jobs.Job) {
 			j.StateDetail = fmt.Sprintf("awaiting verdict (asked again %d/%d)", nudges, maxVerdictNudges)
 		})
-		inst.appendTranscript(jobs.TranscriptEntry{Role: "user", Text: verdictNudge})
-		prevCount := len(inst.sess.Messages())
-		text, err := extractTurnOutcome(inst.sess, prevCount, inst.sendTurn(ctx, verdictNudge))
+		prevCount, sendErr := inst.runTurnWithSteer(ctx, verdictNudge, true)
+		text, err := extractTurnOutcome(inst.sess, prevCount, sendErr)
 		if text != "" {
 			reply = text
 		}

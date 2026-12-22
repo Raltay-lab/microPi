@@ -32,6 +32,8 @@ jobs:
     name: Tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       release: ${{ steps.tag.outputs.release }}
@@ -53,7 +55,9 @@ jobs:
             tag="upi-v$(cat VERSION)"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # List all releases via API because `gh release view` returns 404 for drafts.
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
+          if printf '%s\n' "$releases" | grep -Fxq "$tag"; then
             echo "A release of $tag exists already: nothing to do."
             echo "release=false" >> "$GITHUB_OUTPUT"
           else

@@ -65,3 +65,62 @@ func TestOutputAccumulatorCapsTempFileSize(t *testing.T) {
 		t.Fatalf("tempFileBytes = %d, want %d", written, maxTempFileBytes)
 	}
 }
+
+// TestOutputAccumulatorMidStreamWriteErrorClearsTempFile guards M1.6:
+// on a mid-stream write failure (e.g. ENOSPC), the partial temp file is removed
+// and tempFilePath is cleared so Snapshot/ReadFullOutput never lie about a truncated file.
+func TestOutputAccumulatorMidStreamWriteErrorClearsTempFile(t *testing.T) {
+	acc := newOutputAccumulator(5, 32, "test-midstream-err")
+	if err := acc.Append([]byte(strings.Repeat("line\n", 20))); err != nil {
+		t.Fatal(err)
+	}
+	acc.mu.Lock()
+	partialPath := acc.tempFilePath
+	if partialPath == "" || acc.tempFile == nil {
+		acc.mu.Unlock()
+		t.Fatal("expected temp file to be opened")
+	}
+	// Close underlying fd to force a write/flush error on subsequent chunks.
+	_ = acc.tempFile.Close()
+	acc.writeTempBytes([]byte(strings.Repeat("x", 8192)))
+	acc.mu.Unlock()
+
+	acc.Finish()
+	snap := acc.Snapshot(true)
+	if snap.FullOutputPath != "" {
+		t.Fatalf("FullOutputPath = %q, want empty after mid-stream write error", snap.FullOutputPath)
+	}
+	if _, err := os.Stat(partialPath); !os.IsNotExist(err) {
+		t.Fatalf("expected partial temp file %q to be removed, stat err=%v", partialPath, err)
+	}
+	full, err := acc.ReadFullOutput(1024)
+	if err != nil {
+		t.Fatalf("ReadFullOutput after mid-stream error failed: %v", err)
+	}
+	_ = full
+	text, _ := formatShellOutput(snap, acc.LastLineBytes(), "")
+	if !strings.Contains(text, "Full output unavailable") {
+		t.Fatalf("expected notice to say Full output unavailable, got %q", text)
+	}
+}
+
+// TestFormatShellOutputSurfacesTempFileCapped guards M1.6:
+// when a command hits the 256 MiB temp-file cap, the truncation notice says so.
+func TestFormatShellOutputSurfacesTempFileCapped(t *testing.T) {
+	snap := OutputSnapshot{
+		Content:        "tail",
+		FullOutputPath: "/tmp/capped.log",
+		TempFileCapped: true,
+		Truncation: TruncationResult{
+			Truncated:   true,
+			TruncatedBy: "bytes",
+			TotalLines:  100,
+			OutputLines: 10,
+			MaxBytes:    shellMaxBytes,
+		},
+	}
+	text, _ := formatShellOutput(snap, 4, "")
+	if !strings.Contains(text, "Full output: /tmp/capped.log (capped at 256MB)") {
+		t.Fatalf("expected capped notice, got %q", text)
+	}
+}

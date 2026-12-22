@@ -101,7 +101,7 @@ func formatPTYStepResult(res ptyStepResult) agent.AgentToolResult {
 			Details: map[string]any{"session_id": res.SessionID, "running": false, "exit_code": 0},
 		}
 	}
-	note := fmt.Sprintf("[PTY session %s is still running. Use write_stdin with session_id=%q to send input or poll for output, or send \"\\x03\" (Ctrl-C) to interrupt.]", res.SessionID, res.SessionID)
+	note := fmt.Sprintf("[PTY session %s is still running. Use write_stdin with session_id=%q to send input or poll for output, or send \"\\u0003\" (Ctrl-C) to interrupt.]", res.SessionID, res.SessionID)
 	text = appendShellStatus(text, note)
 	return agent.AgentToolResult{
 		Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}},

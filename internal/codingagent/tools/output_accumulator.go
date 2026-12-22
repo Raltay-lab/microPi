@@ -34,6 +34,8 @@ type OutputSnapshot struct {
 	HeadLines int
 	// FullOutputSHA256 is the hex-encoded SHA-256 digest of the full pre-truncation stream (µPi: loop-detector fingerprinting).
 	FullOutputSHA256 string `json:"fullOutputSha256,omitempty"`
+	// TempFileCapped reports whether the full-output temp file hit maxTempFileBytes and stopped growing.
+	TempFileCapped bool `json:"tempFileCapped,omitempty"`
 	// clean reports whether this snapshot came from µPi's cleaned shell accumulator.
 	clean bool
 }
@@ -370,11 +372,24 @@ func (a *OutputAccumulator) writeTempBytes(data []byte) {
 	n, err := a.tempWriter.Write(chunk)
 	a.tempFileBytes += n
 	if err != nil {
-		// µPi (Pi 1.6.1 #10585): stop writing to a full/failing temp file without crashing or dropping truncated output.
-		a.tempFileFailed = true
-		_ = a.tempFile.Close()
-		a.tempFile, a.tempWriter = nil, nil
+		// µPi (Pi 1.6.1 #10585): stop writing to a full/failing temp file, remove the partial file,
+		// and clear tempFilePath so Snapshot/ReadFullOutput never advertise a truncated file.
+		a.discardTempFileLocked()
 	}
+}
+
+func (a *OutputAccumulator) discardTempFileLocked() {
+	a.tempFileFailed = true
+	if a.tempFile != nil {
+		_ = a.tempFile.Close()
+		a.tempFile = nil
+	}
+	a.tempWriter = nil
+	if a.tempFilePath != "" {
+		_ = os.Remove(a.tempFilePath)
+		a.tempFilePath = ""
+	}
+	a.tempFileCapped = false
 }
 
 // flushLongLineRaw accounts for and stores raw cleaned bytes of an active overlong open line
@@ -599,7 +614,7 @@ func (a *OutputAccumulator) Snapshot(persistIfTruncated bool) OutputSnapshot {
 		a.ensureTempFile()
 	}
 	a.flushTempFile()
-	if a.hasSnapshot && a.snapshotBytes == a.totalDecodedBytes && a.snapshot.FullOutputPath == a.tempFilePath && !hasOpenLine {
+	if a.hasSnapshot && a.snapshotBytes == a.totalDecodedBytes && a.snapshot.FullOutputPath == a.tempFilePath && a.snapshot.TempFileCapped == a.tempFileCapped && !hasOpenLine {
 		return a.snapshot
 	}
 	head := ""
@@ -663,6 +678,7 @@ func (a *OutputAccumulator) Snapshot(persistIfTruncated bool) OutputSnapshot {
 			FullOutputPath:   a.tempFilePath,
 			HeadLines:        headLines,
 			FullOutputSHA256: fullSHA,
+			TempFileCapped:   a.tempFileCapped,
 			clean:            a.clean,
 		}
 		a.snapshotBytes, a.hasSnapshot = a.totalDecodedBytes, !hasOpenLine
@@ -673,6 +689,7 @@ func (a *OutputAccumulator) Snapshot(persistIfTruncated bool) OutputSnapshot {
 		Truncation:       tr,
 		FullOutputPath:   a.tempFilePath,
 		FullOutputSHA256: fullSHA,
+		TempFileCapped:   a.tempFileCapped,
 		clean:            a.clean,
 	}
 	a.snapshotBytes, a.hasSnapshot = a.totalDecodedBytes, !hasOpenLine
@@ -689,10 +706,15 @@ func (a *OutputAccumulator) CloseTempFile() error {
 	f := a.tempFile
 	flushErr := a.tempWriter.Flush()
 	a.tempFile, a.tempWriter = nil, nil
-	if err := f.Close(); err != nil {
-		return err
+	closeErr := f.Close()
+	if flushErr != nil || closeErr != nil {
+		a.discardTempFileLocked()
+		if closeErr != nil {
+			return closeErr
+		}
+		return flushErr
 	}
-	return flushErr
+	return nil
 }
 
 // LastLineBytes mirrors upstream getLastLineBytes.
@@ -796,7 +818,9 @@ func (a *OutputAccumulator) shouldUseTempFile() bool {
 // flushTempFile writes the buffered raw chunks to the full-output file.
 func (a *OutputAccumulator) flushTempFile() {
 	if a.tempWriter != nil {
-		_ = a.tempWriter.Flush()
+		if err := a.tempWriter.Flush(); err != nil {
+			a.discardTempFileLocked()
+		}
 	}
 }
 

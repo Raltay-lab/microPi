@@ -142,7 +142,7 @@ func TestWaitToolOutcomesAndLadder(t *testing.T) {
 			runtime.Gosched()
 		}
 		mgr.Wake()
-		if got := <-resCh; got != "Wait ended for an incoming message (user input or a hub message)." {
+		if got := <-resCh; got != "Wait ended for an incoming message (user input or an agent message)." {
 			t.Fatalf("woken text = %q", got)
 		}
 	})

@@ -32,6 +32,11 @@ const (
 	adaptivePruningThresholdPct    = 70
 	adaptivePruningLargeCtxWindow  = 128_000
 	adaptivePruningLargeKeepRecent = 16
+	// defaultImagePruningTriggerCount triggers image-only pruning of old tool-result images even
+	// when text tokens are below TriggerTokens or tool-result count is below 2*KeepRecent.
+	defaultImagePruningTriggerCount = 6
+	defaultImagePruningKeepRecent   = 2
+	prunedImagePlaceholder          = "[Old image cleared from the context to save space. Re-read or re-run only if safe and needed.]"
 )
 
 // EffectiveToolResultPruningSettings scales the default pruning trigger to 70% of the active
@@ -184,7 +189,11 @@ func clearedToolResult(result ai.ToolResultMessage) ai.ToolResultMessage {
 	if images > 0 {
 		size = append(size, fmt.Sprintf("%d image(s)", images))
 	}
-	result.Content = []ai.ToolResultMessageContent{ai.TextContent{Text: fmt.Sprintf("[Old %s result cleared from the context to save space (%s). Run the tool again if you need it.]", result.ToolName, strings.Join(size, ", "))}}
+	errorTag := ""
+	if result.IsError {
+		errorTag = " [error]"
+	}
+	result.Content = []ai.ToolResultMessageContent{ai.TextContent{Text: fmt.Sprintf("[Old %s%s result cleared from the context to save space (%s). Re-read or re-run only if safe and needed.]", result.ToolName, errorTag, strings.Join(size, ", "))}}
 	return result
 }
 
@@ -196,21 +205,147 @@ func PruneToolResults(messages []ai.Message, settings ToolResultPruningSettings)
 	return out
 }
 
+// userMessageImages counts images in a user message.
+func userMessageImages(msg ai.Message) int {
+	var blocks ai.UserContentBlocks
+	switch m := msg.(type) {
+	case ai.UserMessage:
+		blocks, _ = m.Content.(ai.UserContentBlocks)
+	case *ai.UserMessage:
+		if m != nil {
+			blocks, _ = m.Content.(ai.UserContentBlocks)
+		}
+	default:
+		return 0
+	}
+	n := 0
+	for _, block := range blocks {
+		if isLLMUserImage(block) {
+			n++
+		}
+	}
+	return n
+}
+
+// clearedToolResultImagesOnly replaces only image blocks inside result with placeholder text,
+// preserving any accompanying text blocks. Returns (updated, true) when at least one image was replaced.
+func clearedToolResultImagesOnly(result ai.ToolResultMessage) (ai.ToolResultMessage, bool) {
+	var cloned []ai.ToolResultMessageContent
+	for i, block := range result.Content {
+		if isLLMToolImage(block) {
+			if cloned == nil {
+				cloned = make([]ai.ToolResultMessageContent, len(result.Content))
+				copy(cloned, result.Content)
+			}
+			cloned[i] = ai.TextContent{Text: prunedImagePlaceholder}
+		}
+	}
+	if cloned == nil {
+		return result, false
+	}
+	result.Content = cloned
+	return result, true
+}
+
+// seenImageToolResults counts tool results with images before the last assistant message.
+func seenImageToolResults(messages []ai.Message) int {
+	last := -1
+	for i, msg := range messages {
+		switch msg.(type) {
+		case ai.AssistantMessage, *ai.AssistantMessage:
+			last = i
+		}
+	}
+	seen := 0
+	for _, msg := range messages[:max(last, 0)] {
+		if result, ok := toolResultOf(msg); ok {
+			if _, images := toolResultSize(result.Content); images > 0 {
+				seen++
+			}
+		}
+	}
+	return seen
+}
+
+// seenAgentImageToolResults is seenImageToolResults on the session's messages.
+func seenAgentImageToolResults(messages []agent.AgentMessage) int {
+	last := -1
+	for i, message := range messages {
+		if message.Assistant != nil {
+			last = i
+		}
+	}
+	seen := 0
+	for _, message := range messages[:max(last, 0)] {
+		if message.ToolResult != nil {
+			if _, images := toolResultSize(message.ToolResult.Content); images > 0 {
+				seen++
+			}
+		}
+	}
+	return seen
+}
+
 // pruneToolResults is PruneToolResults that also returns the estimated tokens it cleared (tool-result-pruning.ts prunedTokens).
 func pruneToolResults(messages []ai.Message, settings ToolResultPruningSettings) ([]ai.Message, int) {
 	keepRecent := max(1, settings.KeepRecent)
 	if !settings.Enabled {
 		return messages, 0
 	}
-	toolResults, tokens := 0, 0
+	toolResults, tokens, totalImages, imageToolResults := 0, 0, 0, 0
 	for _, msg := range messages {
-		if _, ok := toolResultOf(msg); ok {
+		if result, ok := toolResultOf(msg); ok {
 			toolResults++
+			if _, imgs := toolResultSize(result.Content); imgs > 0 {
+				totalImages += imgs
+				imageToolResults++
+			}
+		} else {
+			totalImages += userMessageImages(msg)
 		}
 		tokens += estimateLLMTokens(msg)
 	}
-	if tokens < settings.TriggerTokens || toolResults < 2*keepRecent {
-		return messages, 0
+	fullTrigger := tokens >= settings.TriggerTokens && toolResults >= 2*keepRecent
+	if !fullTrigger {
+		// µPi: when image count grows high without hitting the text-token or 2*keepRecent tool-result
+		// gates, prune old tool-result images in anchored steps so KV-cache prefixes stay warm.
+		imageStep := max(1, min(keepRecent, defaultImagePruningKeepRecent))
+		if totalImages < defaultImagePruningTriggerCount || imageToolResults <= imageStep {
+			return messages, 0
+		}
+		clearBeforeImg := min((imageToolResults-imageStep)/imageStep*imageStep, seenImageToolResults(messages))
+		if clearBeforeImg <= 0 {
+			return messages, 0
+		}
+		var out []ai.Message
+		cleared, imgIndex := 0, 0
+		for i, msg := range messages {
+			result, ok := toolResultOf(msg)
+			if !ok {
+				continue
+			}
+			if _, imgs := toolResultSize(result.Content); imgs == 0 {
+				continue
+			}
+			imgIndex++
+			if imgIndex > clearBeforeImg {
+				break
+			}
+			replaced, changed := clearedToolResultImagesOnly(result)
+			if !changed {
+				continue
+			}
+			if out == nil {
+				out = make([]ai.Message, len(messages))
+				copy(out, messages)
+			}
+			out[i] = replaced
+			cleared += estimateLLMTokens(msg) - estimateLLMTokens(replaced)
+		}
+		if out == nil {
+			return messages, 0
+		}
+		return out, cleared
 	}
 	clearBefore := min((toolResults-keepRecent)/keepRecent*keepRecent, seenToolResults(messages))
 	var out []ai.Message
@@ -260,16 +395,66 @@ func TokensAfterPruning(tokens int, messages []agent.AgentMessage, usageIndex in
 // converting the history: the check runs before every request, and Pi's WeakMap caches of the conversion have no Go counterpart. A
 // user, assistant, tool-result or system message converts to one of the same estimate; only a custom message is converted to be
 // estimated.
+func prunedAgentImageTokens(messages []agent.AgentMessage, keepRecent int) int {
+	totalImages, imageToolResults := 0, 0
+	for _, message := range messages {
+		switch {
+		case message.ToolResult != nil:
+			if _, imgs := toolResultSize(message.ToolResult.Content); imgs > 0 {
+				totalImages += imgs
+				imageToolResults++
+			}
+		case message.User != nil:
+			if blocks, ok := message.User.Content.(ai.UserContentBlocks); ok {
+				for _, b := range blocks {
+					if isLLMUserImage(b) {
+						totalImages++
+					}
+				}
+			}
+		}
+	}
+	imageStep := max(1, min(keepRecent, defaultImagePruningKeepRecent))
+	if totalImages < defaultImagePruningTriggerCount || imageToolResults <= imageStep {
+		return 0
+	}
+	clearBeforeImg := min((imageToolResults-imageStep)/imageStep*imageStep, seenAgentImageToolResults(messages))
+	if clearBeforeImg <= 0 {
+		return 0
+	}
+	cleared, imgIndex := 0, 0
+	for _, message := range messages {
+		if message.ToolResult == nil {
+			continue
+		}
+		if _, imgs := toolResultSize(message.ToolResult.Content); imgs == 0 {
+			continue
+		}
+		imgIndex++
+		if imgIndex > clearBeforeImg {
+			break
+		}
+		llm := ai.ToolResultMessage{ToolName: message.ToolResult.ToolName, Content: message.ToolResult.Content, IsError: message.ToolResult.IsError}
+		if replaced, changed := clearedToolResultImagesOnly(llm); changed {
+			cleared += estimateLLMTokens(llm) - estimateLLMTokens(replaced)
+		}
+	}
+	return cleared
+}
+
 func prunedAgentTokens(messages []agent.AgentMessage, settings ToolResultPruningSettings) int {
 	keepRecent := max(1, settings.KeepRecent)
+	if !settings.Enabled {
+		return 0
+	}
 	toolResults := 0
 	for _, message := range messages {
 		if message.ToolResult != nil {
 			toolResults++
 		}
 	}
-	if !settings.Enabled || toolResults < 2*keepRecent {
-		return 0
+	if toolResults < 2*keepRecent {
+		return prunedAgentImageTokens(messages, keepRecent)
 	}
 	clearBefore := min((toolResults-keepRecent)/keepRecent*keepRecent, seenAgentToolResults(messages))
 	// The large results before the boundary, the ones pruning would clear: with none, nothing is cleared whatever the size of the
@@ -290,7 +475,7 @@ func prunedAgentTokens(messages []agent.AgentMessage, settings ToolResultPruning
 		}
 	}
 	if len(large) == 0 {
-		return 0
+		return prunedAgentImageTokens(messages, keepRecent)
 	}
 	tokens := 0
 	for _, message := range messages {
@@ -303,11 +488,11 @@ func prunedAgentTokens(messages []agent.AgentMessage, settings ToolResultPruning
 		tokens += EstimateTokens(message)
 	}
 	if tokens < settings.TriggerTokens {
-		return 0
+		return prunedAgentImageTokens(messages, keepRecent)
 	}
 	cleared := 0
 	for _, result := range large {
-		llm := ai.ToolResultMessage{ToolName: result.ToolName, Content: result.Content}
+		llm := ai.ToolResultMessage{ToolName: result.ToolName, Content: result.Content, IsError: result.IsError}
 		cleared += estimateLLMTokens(llm) - estimateLLMTokens(clearedToolResult(llm))
 	}
 	return cleared

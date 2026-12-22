@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -43,6 +44,7 @@ func releaseForExit() {
 	stopModelServices()
 	stopStartupExtensions()
 	terminateSessionExtensions()
+	tools.KillTrackedDetachedChildren()
 	// A settings write that a setter on another goroutine is performing finishes before the process ends.
 	codingagent.FlushSettingsWrites()
 	codingagent.RestoreStdout()

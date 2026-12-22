@@ -18,14 +18,12 @@ func TestToolSystemPromptContributionsPort(t *testing.T) {
 		guidelines    []string
 	}{
 		{"read", "Read file contents", []string{"Use read to examine files instead of cat or sed."}},
-		// µPi: microPi's second bash guideline (bashToolSystemPromptContribution).
-		{"bash", "Execute bash commands (ls, grep, find, etc.)", []string{"You can inspect PI_* environment variables for current model and session details.", bashBackgroundGuideline}},
+		{"bash", "Execute bash commands (ls, grep, find, etc.)", []string{"You can inspect PI_* environment variables for current model and session details."}},
 		{"powershell", "Execute PowerShell commands", []string{"You can inspect PI_* environment variables for current model and session details."}},
 		{"edit", "Make precise file edits with exact text replacement, including multiple disjoint edits in one call", []string{
-			"Use edit for targeted changes. Batch changes to one file in a single call.",
-			"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+			"Use edit for targeted changes; batch same-file edits in one call.",
 		}},
-		{"write", "Create or overwrite files", []string{"Use write only for new files or complete rewrites."}},
+		{"write", "Create or overwrite files", []string{"Use write only for new files or complete rewrites. Read an existing file before overwriting it with write (or use edit for targeted changes)."}},
 		{"grep", "Search file contents for patterns (respects .gitignore)", nil},
 		{"find", "Find files by glob pattern (respects .gitignore)", nil},
 		{"ls", "List directory contents", nil},

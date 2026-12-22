@@ -103,9 +103,14 @@ func GetProviderCredential(ctx context.Context, providerID string, runtime *codi
 // CreateAuthCheckModelRuntime mirrors upstream createAuthCheckModelRuntime:
 // an in-memory models store, no catalog refresh, and no availability pass.
 func CreateAuthCheckModelRuntime(ctx context.Context, credentials ai.CredentialStore, agentDir string) (*codingagent.RequestAuthRuntime, error) {
-	return codingagent.NewRequestAuthRuntime(ctx, codingagent.RequestAuthRuntimeOptions{
+	runtime, err := codingagent.NewRequestAuthRuntime(ctx, codingagent.RequestAuthRuntimeOptions{
 		Credentials: credentials,
 		AgentDir:    agentDir,
 		ModelsStore: ai.NewInMemoryModelsStore(),
 	})
+	if err != nil {
+		return nil, err
+	}
+	registerBuiltinNativeRequestAuthProviders(runtime)
+	return runtime, nil
 }

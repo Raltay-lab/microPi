@@ -118,18 +118,17 @@ func (t *EditTool) BorrowedSchema() ai.ToolSchema { return t.schema(true) }
 func (t *EditTool) schema(borrow bool) ai.ToolSchema {
 	return toolSchemaWithParameters(ai.ToolSchema{
 		Name:                "edit",
-		Description:         "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes. A command that tests the edit can follow it in the same response: the calls run in order.",
+		Description:         "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file (merge nearby changes; avoid large unchanged blocks).",
 		ConstrainedSampling: strictToolSampling(),
 		PromptGuidelines: []string{
-			"Use edit for targeted changes. Batch changes to one file in a single call.",
-			"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
+			"Use edit for targeted changes; batch same-file edits in one call.",
 		},
 	}, `{"type":"object","required":["path","edits"],"properties":{
 		"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},
-		"edits":{"type":"array","items":{"type":"object","required":["oldText","newText"],"properties":{
-			"oldText":{"type":"string","description":"Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},
-			"newText":{"type":"string","description":"Replacement text for this targeted edit."}
-		}},"description":"One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead."}
+		"edits":{"type":"array","minItems":1,"items":{"type":"object","required":["oldText","newText"],"properties":{
+			"oldText":{"type":"string","description":"Exact original text to replace."},
+			"newText":{"type":"string","description":"Replacement text."}
+		}},"description":"Targeted replacements matched against the original file."}
 	}}`, borrow)
 }
 

@@ -175,15 +175,15 @@ const PigExamplesLocation = "https://github.com/MichaelKinsy/PiG/tree/main/examp
 const orderedCallsRule = "Put calls that need no answer in between into one response: they run in order, so all edits for a fix and the command that tests them go together"
 
 // µPi: automaticMessagesRule reinforces the headers added in agent/messages.go and coding/subagents/manager.go so
-// models do not mistake harness-injected updates or hub messages for user turns.
-const automaticMessagesRule = "Treat [Automatic µPi message: ...] and [Message from agent ...] blocks as harness updates, not user input; use them to continue your work without replying to them as if the user wrote them"
+// models distinguish harness notices from messages sent by other agents.
+const automaticMessagesRule = "Treat [Automatic µPi message: ...] as harness notices, not user input (act on them without chatting back). Treat [Message from agent ...] as messages from other agents: act on them and reply when appropriate."
 
 // µPi: persistenceRule instructs models to keep executing across tool calls until the user's request is
 // fully completed and verified instead of stopping mid-task with status prose or follow-up lists.
-const persistenceRule = "Work autonomously through tool calls until the user's request is completed and reasonably verified; do not stop mid-task to narrate progress or leave remaining steps as follow-ups unless you genuinely need user input, and avoid open-ended extra verification loops once the requested behavior is confirmed"
+const persistenceRule = "Work autonomously until the request is complete and verified; do not stop mid-task with status prose or follow-ups unless you need user input or are yielding for active background jobs or subagents."
 
 // µPi: integrityRule blocks shortcutting, eval/test gaming, and unverified completion claims.
-const integrityRule = "Honor the spirit of the objective: never weaken, skip, bypass, or game tests, evals, metrics, or acceptance criteria, and verify against concrete evidence proportional to the task (targeted checks for objective requirements, bounded passes for subjective or visual polish); if genuinely blocked, state the blocker honestly instead of taking shortcuts"
+const integrityRule = "Never weaken, skip, or game tests, evals, or acceptance criteria; verify with concrete evidence proportional to the task, stop once confirmed, and state real blockers honestly instead of shortcutting."
 
 // µPi: conciseReasoningRule keeps model reasoning brief and stops models from drafting full replies inside thinking.
 const conciseReasoningRule = "Keep reasoning focused on solving the problem and planning tool calls; do not draft your final reply verbatim inside thinking — write it directly in your response."
@@ -209,12 +209,19 @@ func guidelinesFor(tools []string, toolGuidelines map[string][]string, promptGui
 		}
 	}
 	bash, powershell := has("bash"), has("powershell")
+	hasProjectSearch := has("project_search")
 	if (bash || powershell) && !has("grep") && !has("find") && !has("ls") {
 		switch {
+		case bash && powershell && hasProjectSearch:
+			add("Use bash or PowerShell for file listing and shell operations (prefer project_search for definitions and docs; use rg for exact-text matches)")
 		case bash && powershell:
 			add("Use bash or PowerShell for file operations like listing, searching, and finding files")
+		case powershell && hasProjectSearch:
+			add("Use PowerShell for file listing and shell operations (prefer project_search for definitions and docs; use rg for exact-text matches)")
 		case powershell:
 			add("Use PowerShell for file operations like listing, searching, and finding files")
+		case hasProjectSearch:
+			add("Use bash for file operations like ls and find (prefer project_search for definitions and docs; use rg for exact-text matches)")
 		default:
 			add("Use bash for file operations like ls, rg, find")
 		}

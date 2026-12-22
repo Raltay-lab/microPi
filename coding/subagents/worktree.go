@@ -101,11 +101,13 @@ func CreateWorktreeIn(ctx context.Context, repoCWD, baseDir, subagentID, role st
 	branch = fmt.Sprintf("wt/sub-%s-%s-%s", sanitizeBranchSegment(subagentID), sanitizeBranchSegment(role), nonce)
 
 	wtRoot := baseDir
+	createdRoot := false
 	if wtRoot == "" {
 		wtRoot, err = os.MkdirTemp("", "micropi-worktrees-*")
 		if err != nil {
 			return "", "", fmt.Errorf("create worktree root: %w", err)
 		}
+		createdRoot = true
 	} else {
 		if err := os.MkdirAll(wtRoot, 0o700); err != nil {
 			return "", "", fmt.Errorf("create worktree root: %w", err)
@@ -117,6 +119,9 @@ func CreateWorktreeIn(ctx context.Context, repoCWD, baseDir, subagentID, role st
 
 	if out, gitErr := runGit(ctx, root, "worktree", "add", "-b", branch, wtPath, "HEAD"); gitErr != nil {
 		_ = os.RemoveAll(wtPath)
+		if createdRoot {
+			_ = os.Remove(wtRoot)
+		}
 		return "", "", fmt.Errorf("git worktree add failed: %s (%w)", out, gitErr)
 	}
 	return wtPath, branch, nil
@@ -223,12 +228,18 @@ func RemoveWorktree(ctx context.Context, repoCWD, wtPath, branch string) {
 	if err != nil {
 		if wtPath != "" {
 			_ = os.RemoveAll(wtPath)
+			if parent := filepath.Dir(wtPath); strings.HasPrefix(filepath.Base(parent), "micropi-worktrees-") {
+				_ = os.Remove(parent)
+			}
 		}
 		return
 	}
 	if wtPath != "" {
 		_, _ = runGit(ctx, root, "worktree", "remove", "--force", wtPath)
 		_ = os.RemoveAll(wtPath)
+		if parent := filepath.Dir(wtPath); strings.HasPrefix(filepath.Base(parent), "micropi-worktrees-") {
+			_ = os.Remove(parent)
+		}
 	}
 	if branch != "" {
 		_, _ = runGit(ctx, root, "branch", "-D", branch)

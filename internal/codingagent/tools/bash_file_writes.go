@@ -2598,7 +2598,7 @@ func FileWriteRefusal(writes []FileWrite) string {
 	for i, w := range writes {
 		what[i] = fmt.Sprintf("%s (%s)", w.Target, w.How)
 	}
-	return "Not run: the command changes " + strings.Join(what, ", ") + ". Change files with edit (exact replacements: it checks that the file was read and did not change since, and reports the compiler's new errors) or write (whole files). " +
+	return "Not run: the command changes " + strings.Join(what, ", ") + ". Change files with edit (exact replacement with background compiler checks) or write (whole files). " +
 		"Appending (`>>`), files under /tmp, and a program's output redirected into a file run."
 }
 

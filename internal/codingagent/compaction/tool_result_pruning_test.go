@@ -80,7 +80,7 @@ func TestPruneToolResultsClearsOldLargeResults(t *testing.T) {
 		}
 	}
 	// 6 results, keepRecent 2: the first 4 are old; result 1 is small.
-	if results[0] != "[Old read result cleared from the context to save space (1000 characters). Run the tool again if you need it.]" {
+	if results[0] != "[Old read result cleared from the context to save space (1000 characters). Re-read or re-run only if safe and needed.]" {
 		t.Fatalf("result 0 = %q", results[0])
 	}
 	if len(results[1]) != 50 || !strings.HasPrefix(results[2], "[Old read") || !strings.HasPrefix(results[3], "[Old read") || len(results[4]) != 1000 || len(results[5]) != 1000 {
@@ -146,7 +146,7 @@ func TestTokensAfterPruning(t *testing.T) {
 			agent.AgentMessage{ToolResult: &agent.ToolResultMessage{Role: "toolResult", ToolCallID: id, ToolName: "read", Content: []ai.ToolResultMessageContent{ai.TextContent{Text: strings.Repeat("y", 20_000)}}}},
 		)
 	}
-	note := ceilQuarter(len("[Old read result cleared from the context to save space (20000 characters). Run the tool again if you need it.]"))
+	note := ceilQuarter(len("[Old read result cleared from the context to save space (20000 characters). Re-read or re-run only if safe and needed.]"))
 	// The request before the last response held 7 results, none cleared; the next one holds 8 and clears 4.
 	if got, want := TokensAfterPruning(52_000, messages, len(messages)-2, settings), 52_000-4*(5_000-note); got != want {
 		t.Fatalf("tokens after pruning = %d, want %d", got, want)
@@ -244,5 +244,66 @@ func TestEffectiveToolResultPruningAdaptiveHighWatermark(t *testing.T) {
 	partial := EffectiveToolResultPruningSettings(DefaultToolResultPruningSettings(), false, true, &ai.Model{Capabilities: ai.ModelCapabilities{ContextWindow: 200_000}}, comp)
 	if partial.TriggerTokens != 128_000*70/100 || partial.KeepRecent != 8 {
 		t.Fatalf("partial keepRecent override failed: %+v", partial)
+	}
+}
+
+// µPi: guards tightened image-only pruning defaults (trigger=6, keepRecent=2) without waiting
+// for 89.6k text tokens or 2*KeepRecent (32) tool results, while keeping text blocks and unseen results intact.
+func TestPruneToolResultsHighImageCountWithoutTextThreshold(t *testing.T) {
+	if defaultImagePruningTriggerCount != 6 || defaultImagePruningKeepRecent != 2 {
+		t.Fatalf("unexpected image pruning defaults: trigger=%d keepRecent=%d", defaultImagePruningTriggerCount, defaultImagePruningKeepRecent)
+	}
+	settings := ToolResultPruningSettings{Enabled: true, TriggerTokens: 89_600, KeepRecent: 16, MinChars: 2000}
+	messages := []ai.Message{ai.UserMessage{Content: ai.UserText("inspect screenshots")}}
+	for i := range 6 {
+		id := "img-" + string(rune('a'+i))
+		messages = append(messages,
+			ai.AssistantMessage{Content: []ai.AssistantContentBlock{ai.ToolCall{ID: id, Name: "read"}}, StopReason: ai.StopReasonToolUse},
+			ai.ToolResultMessage{ToolCallID: id, ToolName: "read", Content: []ai.ToolResultMessageContent{
+				ai.TextContent{Text: "caption"},
+				ai.ImageContent{Data: "AAAA", MimeType: "image/png"},
+			}},
+		)
+	}
+	// Trailing assistant turn so all 6 results are seen.
+	messages = append(messages, ai.AssistantMessage{Content: []ai.AssistantContentBlock{ai.TextContent{Text: "ok"}}, StopReason: ai.StopReasonStop})
+
+	pruned := PruneToolResults(messages, settings)
+	if &pruned[0] == &messages[0] {
+		t.Fatal("expected image-count pruning to trigger below TriggerTokens and 2*KeepRecent")
+	}
+	// 6 image results, step=2 -> floor((6-2)/2)*2 = 4 cleared, newest 2 retained.
+	clearedImages := 0
+	for _, msg := range pruned {
+		tr, ok := msg.(ai.ToolResultMessage)
+		if !ok {
+			continue
+		}
+		if len(tr.Content) != 2 {
+			t.Fatalf("expected text+placeholder preserved, got %d blocks", len(tr.Content))
+		}
+		if txt, ok := tr.Content[0].(ai.TextContent); !ok || txt.Text != "caption" {
+			t.Fatalf("text block mutated: %#v", tr.Content[0])
+		}
+		if txt, ok := tr.Content[1].(ai.TextContent); ok && txt.Text == prunedImagePlaceholder {
+			clearedImages++
+		}
+	}
+	if clearedImages != 4 {
+		t.Fatalf("clearedImages = %d, want 4", clearedImages)
+	}
+}
+
+func TestPruneToolResultsMarksErrorResults(t *testing.T) {
+	messages := pruningConversation(4, -1)
+	messages[2] = ai.ToolResultMessage{
+		ToolCallID: "call-0",
+		ToolName:   "bash",
+		IsError:    true,
+		Content:    []ai.ToolResultMessageContent{ai.TextContent{Text: strings.Repeat("e", 1000)}},
+	}
+	got := prunedText(PruneToolResults(messages, pruningTestSettings)[2])
+	if !strings.Contains(got, "[Old bash [error] result cleared") || !strings.Contains(got, "Re-read or re-run only if safe and needed.") {
+		t.Fatalf("error cleared note = %q", got)
 	}
 }
