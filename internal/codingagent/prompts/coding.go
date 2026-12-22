@@ -180,13 +180,13 @@ const automaticMessagesRule = "Treat [Automatic µPi message: ...] and [Message 
 
 // µPi: persistenceRule instructs models to keep executing across tool calls until the user's request is
 // fully completed and verified instead of stopping mid-task with status prose or follow-up lists.
-const persistenceRule = "Work autonomously through tool calls until the user's request is fully completed and verified; do not stop mid-task to narrate progress or leave remaining steps as follow-ups unless you genuinely need user input"
+const persistenceRule = "Work autonomously through tool calls until the user's request is completed and reasonably verified; do not stop mid-task to narrate progress or leave remaining steps as follow-ups unless you genuinely need user input, and avoid open-ended extra verification loops once the requested behavior is confirmed"
 
 // µPi: integrityRule blocks shortcutting, eval/test gaming, and unverified completion claims.
-const integrityRule = "Honor the spirit of the objective: never weaken, skip, bypass, or game tests, evals, metrics, or acceptance criteria, and never claim completion without concrete verification evidence; if genuinely blocked, state the blocker honestly instead of taking shortcuts"
+const integrityRule = "Honor the spirit of the objective: never weaken, skip, bypass, or game tests, evals, metrics, or acceptance criteria, and verify against concrete evidence proportional to the task (targeted checks for objective requirements, bounded passes for subjective or visual polish); if genuinely blocked, state the blocker honestly instead of taking shortcuts"
 
 // µPi: conciseReasoningRule keeps model reasoning brief and stops models from drafting full replies inside thinking.
-const conciseReasoningRule = "IMPORTANT: keep your reasoning short. NEVER draft your answer in your reasoning; write it directly in your reply."
+const conciseReasoningRule = "Keep reasoning focused on solving the problem and planning tool calls; do not draft your final reply verbatim inside thinking — write it directly in your response."
 
 // renderRules mirrors upstream buildRules.
 func renderRules(tools []string, toolGuidelines map[string][]string, promptGuidelines []string) string {
