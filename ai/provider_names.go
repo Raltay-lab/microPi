@@ -52,6 +52,8 @@ var builtinProviderNames = sync.OnceValue(func() map[string]string {
 		"xiaomi-token-plan-sgp":         "Xiaomi Token Plan SGP",
 		"zai":                           "Z.AI",
 		"zai-coding-cn":                 "Z.AI Coding CN",
+		// µPi: the international Z.AI Coding Plan.
+		"zai-coding": "Z.AI Coding",
 	}
 })
 
@@ -102,6 +104,7 @@ var builtinProviderBaseURLs = sync.OnceValue(func() map[string]string {
 		"xiaomi-token-plan-sgp":         "https://token-plan-sgp.xiaomimimo.com/v1",
 		"zai":                           "https://api.z.ai/api/coding/paas/v4",
 		"zai-coding-cn":                 "https://open.bigmodel.cn/api/coding/paas/v4",
+		"zai-coding":                    "https://api.z.ai/api/coding/paas/v4",
 	}
 })
 

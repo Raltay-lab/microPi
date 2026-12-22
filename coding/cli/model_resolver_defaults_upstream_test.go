@@ -15,7 +15,7 @@ func TestModelResolverDefaultsUpstream(t *testing.T) {
 		// .upstream/current/packages/coding-agent/test/model-resolver.test.ts:683 (e56d35ce5: GPT-6.2 Sol)
 		{"openai defaults track current models", map[string]string{"openai": "gpt-6.2-sol", "openai-codex": "gpt-6.2-sol"}},
 		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:714
-		{"zai, minimax, cerebras, and ant-ling defaults track current models", map[string]string{"zai": "glm-5.3", "zai-coding-cn": "glm-5.3", "minimax": "MiniMax-M3", "minimax-cn": "MiniMax-M3", "cerebras": "gpt-oss-120b", "ant-ling": "Ring-2.6-1T"}},
+		{"zai, minimax, cerebras, and ant-ling defaults track current models", map[string]string{"zai": "glm-5.3", "zai-coding-cn": "glm-5.3", "zai-coding": "glm-5.3" /* µPi: the international Z.AI Coding Plan */, "minimax": "MiniMax-M3", "minimax-cn": "MiniMax-M3", "cerebras": "gpt-oss-120b", "ant-ling": "Ring-2.6-1T"}},
 		// .upstream/v0.99.1/packages/coding-agent/test/model-resolver.test.ts:738
 		{"ai-gateway default tracks current model", map[string]string{"vercel-ai-gateway": "zai/glm-5.3"}},
 		// .upstream/current/packages/coding-agent/test/model-resolver.test.ts b425754a2

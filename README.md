@@ -499,6 +499,19 @@ Melious lists that are not built in are added. Without a connection, the built-i
 </details>
 
 <details>
+<summary><b>Z.AI Coding Plan</b>: the international plan as its own provider</summary>
+
+### Z.AI Coding Plan provider
+
+Provider `zai-coding` (`ZAI_CODING_API_KEY`, `https://api.z.ai/api/coding/paas/v4`) is the international GLM Coding
+Plan, with the plan's models built in (GLM-5.4, GLM-5.3, GLM-5.3-Flash) and default model `glm-5.3`. Create the key
+on z.ai under the Coding Plan entry: a Standard API key is billed pay-as-you-go and never uses plan quota, and Z.AI
+refuses it with code 1113, which upi explains in the error. `zai-coding-cn` is the China plan. `zai` is Pi's provider
+for the same endpoint, with a pay-as-you-go model list.
+
+</details>
+
+<details>
 <summary><b>Google AI Ultra plan</b>: sign in with an AI Ultra subscription</summary>
 
 ### Google AI Ultra plan

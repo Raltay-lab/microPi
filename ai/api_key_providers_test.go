@@ -81,6 +81,7 @@ func TestAPIKeyProvidersCoverCatalogEnvAuth(t *testing.T) {
 		"together":                      "Together",
 		"zai":                           "Z.AI",
 		"zai-coding-cn":                 "Z.AI Coding CN",
+		"zai-coding":                    "Z.AI Coding", // µPi: the international Z.AI Coding Plan
 		"minimax-cn":                    "MiniMax CN",
 		"moonshotai-cn":                 "Moonshot AI CN",
 		"google":                        "Google",

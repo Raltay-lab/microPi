@@ -1928,7 +1928,8 @@ func (p *openAIProvider) streamResponse(ctx context.Context, request *http.Reque
 		if resp.StatusCode != http.StatusOK {
 			body, _ := readWebText(resp.Body)
 			noteFailureResponse(ctx, resp)
-			return openAIHTTPError(resp.StatusCode, body)
+			// µPi: a Z.AI key without a Coding Plan behind it gets the reason appended (ai/zai_coding.go).
+			return explainZaiPlanRefusal(openAIHTTPError(resp.StatusCode, body), request.URL.Host, body)
 		}
 		if err := observeProviderResponse(ctx, opts, resp, &Model{ID: p.cfg.Model, ProviderMeta: ProviderMetadata{ProviderID: p.cfg.ProviderID, API: APIOpenAICompletions}}); err != nil {
 			return err

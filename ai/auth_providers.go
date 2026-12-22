@@ -595,6 +595,8 @@ var builtinAPIKeyNames = sync.OnceValue(func() map[string]string {
 		"xiaomi-token-plan-sgp":         "Xiaomi Token Plan SGP API key",
 		"zai":                           "Z.AI API key",
 		"zai-coding-cn":                 "Z.AI Coding CN API key",
+		// µPi: the international Z.AI Coding Plan.
+		"zai-coding": "Z.AI Coding API key",
 	}
 })
 

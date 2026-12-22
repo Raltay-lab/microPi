@@ -280,6 +280,10 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 		return
 	}
 
+	// Prefer the configurable 8-line tok/s-reactive Nyan GIF widget with scrolling
+	// ASCII stars when a GIF is available and the terminal supports inline graphics.
+	gifFrames, gifName, useGIF := loadActiveNyanGIF()
+
 	c.stopPigWidget()
 
 	c.mu.Lock()
@@ -296,6 +300,33 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 	c.mu.Unlock()
 
 	opts := &extension.ExtensionWidgetOptions{Placement: extension.WidgetPlacementAboveEditor}
+	if useGIF {
+		comp := newNyanGIFWidgetComponent(gifFrames, gifName, cancel)
+		ui.SetWidgetFactory(pigWidgetKey, nyanGIFWidgetFactory(comp), opts)
+		frameCount := len(gifFrames)
+
+		go func() {
+			defer close(done)
+			timer := time.NewTimer(nyanMaxInterval)
+			defer timer.Stop()
+			frame, tick, starOffset := 0, 0, 0
+			for {
+				select {
+				case <-pCtx.Done():
+					return
+				case now := <-timer.C:
+					tps := meter.sample(now)
+					frame = (frame + 1) % frameCount
+					tick++
+					starOffset += nyanStarStepForTPS(tps)
+					comp.setState(frame, tick, starOffset, tps)
+					timer.Reset(nyanIntervalForTPS(tps))
+				}
+			}
+		}()
+		return
+	}
+
 	ui.SetWidget(pigWidgetKey, renderNyanWidgetFrame(0, 0), opts)
 
 	go func() {

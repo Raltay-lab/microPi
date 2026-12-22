@@ -34,6 +34,8 @@ var nonRetryableProviderLimitErrorPattern = buildProviderErrorPattern([]string{
 	// Zhipu/Z.ai (open.bigmodel.cn) error code 1308: the plan's usage limit is reached, sent as HTTP 429. It resets after hours, not seconds (utils/retry.ts, #11537).
 	// Upstream's `(?![0-9])` lookahead is `([^0-9]|$)` under RE2; \s is the JavaScript class (Go's is ASCII-only).
 	`"code"` + jsSpaceClass + `*:` + jsSpaceClass + `*"?1308([^0-9]|$)`,
+	// µPi: Z.AI code 1113, "Insufficient balance or no resource package": the key has no plan or balance to bill, which no wait clears.
+	`"code"` + jsSpaceClass + `*:` + jsSpaceClass + `*"?1113([^0-9]|$)`,
 	// µPi (earendil-works/pi#12614): Google AI Ultra plan monthly allowance and models excluded from the plan.
 	"reached (?:your monthly|today's) .*?(?:allowance|limit)",
 	"Monthly Google AI Ultra allowance reached",

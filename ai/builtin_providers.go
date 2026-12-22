@@ -192,8 +192,10 @@ var builtinProviderConstructors = map[string]func() *ModelsProvider{
 	"xiaomi-token-plan-sgp":         XiaomiTokenPlanSgpProvider,
 	"zai":                           ZaiProvider,
 	"zai-coding-cn":                 ZaiCodingCnProvider,
-	"typesafe":                      TypesafeProvider,
-	"cloudflare-workers-ai":         CloudflareWorkersAIProvider,
+	// µPi: the international Z.AI Coding Plan.
+	"zai-coding":            ZaiCodingProvider,
+	"typesafe":              TypesafeProvider,
+	"cloudflare-workers-ai": CloudflareWorkersAIProvider,
 }
 
 // BuiltinProviders returns every built-in provider, freshly constructed.

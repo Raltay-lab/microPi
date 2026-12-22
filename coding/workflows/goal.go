@@ -252,6 +252,9 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 	if len(snapCopy.VerifyCommands) > 0 {
 		fmt.Fprintf(&msg, "Verify Commands: %s\n", strings.Join(snapCopy.VerifyCommands, " ; "))
 	}
+	if snapCopy.ArtifactPath != "" {
+		fmt.Fprintf(&msg, "Artifact: %s\n", snapCopy.ArtifactPath)
+	}
 	msg.WriteString("Continue autonomously without narrowing scope or deferring remaining work; update progress via goal_update and call goal_complete once verified (or emit [GOAL_BLOCKED] on its own line only for a genuine external blocker).")
 
 	cont := true

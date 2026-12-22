@@ -12,7 +12,9 @@ func TestKnownProviderConstantsMatchTheCatalog(t *testing.T) {
 		KnownProviderAmazonBedrock, KnownProviderAntLing, KnownProviderAnthropic, KnownProviderGoogle, KnownProviderGoogleVertex, KnownProviderOpenai,
 		KnownProviderAzure, KnownProviderOpenaiCodex, KnownProviderRadius, KnownProviderTypesafe, KnownProviderNvidia, KnownProviderDeepseek,
 		KnownProviderGithubCopilot, KnownProviderXai, KnownProviderGroq, KnownProviderCerebras, KnownProviderOpenrouter, KnownProviderVercelAiGateway,
-		KnownProviderZai, KnownProviderZaiCodingCn, KnownProviderMistral, KnownProviderMinimax, KnownProviderMinimaxCn, KnownProviderMoonshotai,
+		KnownProviderZai, KnownProviderZaiCodingCn,
+		KnownProviderZaiCoding, // µPi: the international Z.AI Coding Plan
+		KnownProviderMistral, KnownProviderMinimax, KnownProviderMinimaxCn, KnownProviderMoonshotai,
 		KnownProviderMoonshotaiCn, KnownProviderHuggingface, KnownProviderFireworks, KnownProviderTogether, KnownProviderBaseten, KnownProviderOpencode,
 		KnownProviderOpencodeGo, KnownProviderKimiCoding, KnownProviderMeta, KnownProviderCloudflareWorkersAi, KnownProviderCloudflareAiGateway,
 		KnownProviderQwenTokenPlan, KnownProviderQwenTokenPlanCn, KnownProviderQwenTokenPlanIndividual, KnownProviderQwenTokenPlanIndividualCn, KnownProviderXiaomi,

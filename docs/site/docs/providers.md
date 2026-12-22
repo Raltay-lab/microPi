@@ -54,6 +54,7 @@ PiG ships the same built-in chat providers and classifier models as Pi 1.6.0. `t
 | `xiaomi-token-plan-sgp` | Xiaomi MiMo Token Plan (Singapore) | `openai-completions` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
 | `zai` | ZAI Coding Plan (Global) | `openai-completions` | `ZAI_API_KEY` |
 | `zai-coding-cn` | ZAI Coding Plan (China) | `openai-completions` | `ZAI_CODING_CN_API_KEY` |
+| `zai-coding` | ZAI Coding Plan (Global) | `openai-completions` | `ZAI_CODING_API_KEY`. The plan's models only (GLM-5.4, GLM-5.3, GLM-5.3-Flash); `zai` reaches the same endpoint with the pay-as-you-go model list. |
 
 `pig --list-models` shows only the providers that have a credential. `pig --list-models <search>` filters that list.
 
