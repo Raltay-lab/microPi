@@ -37,25 +37,48 @@ const (
 	VisualKeepEnd   VisualKeep = "end"
 )
 
+// visualTruncateKeepCount returns the number of lines to keep when truncating total lines to maxLines.
+func visualTruncateKeepCount(total, maxLines uint64) uint64 {
+	if total < maxLines {
+		return total
+	}
+	return maxLines
+}
+
+// visualTruncateSkipped returns the number of lines skipped when truncating total lines to maxLines.
+func visualTruncateSkipped(total, maxLines uint64) uint64 {
+	if total <= maxLines {
+		return 0
+	}
+	return total - maxLines
+}
+
 // TruncateToVisualLinesKeeping is [TruncateToVisualLines] with the choice of the lines to keep: the last ones or the
 // first ones.
 func TruncateToVisualLinesKeeping(text string, maxVisualLines, width, paddingX int, keep VisualKeep) VisualTruncateResult {
 	if text == "" {
 		return VisualTruncateResult{}
 	}
+	if maxVisualLines < 0 {
+		maxVisualLines = 0
+	}
 	all := NewPaddedText(text, paddingX, 0, nil).Render(width)
-	if len(all) <= maxVisualLines {
+	total := uint64(len(all))
+	limit := uint64(maxVisualLines)
+	skipped := int(visualTruncateSkipped(total, limit))
+	if skipped == 0 {
 		return VisualTruncateResult{VisualLines: all}
 	}
+	keepCount := int(visualTruncateKeepCount(total, limit))
 	// JavaScript's slice(-0) is slice(0), so keeping zero end lines returns every line while still counting them as skipped.
 	truncated := all
-	if maxVisualLines > 0 {
-		truncated = all[len(all)-maxVisualLines:]
+	if keepCount > 0 {
+		truncated = all[len(all)-keepCount:]
 	}
 	if keep == VisualKeepStart {
-		truncated = all[:maxVisualLines]
+		truncated = all[:keepCount]
 	}
-	return VisualTruncateResult{VisualLines: truncated, SkippedCount: len(all) - maxVisualLines}
+	return VisualTruncateResult{VisualLines: truncated, SkippedCount: skipped}
 }
 
 // VisualLinePreviewOptions configure a [VisualLinePreview].

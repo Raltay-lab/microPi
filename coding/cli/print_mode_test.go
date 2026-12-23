@@ -474,3 +474,27 @@ func configureFauxAuth(t testing.TB, services *coding.AgentSessionServices, prov
 		t.Fatal(err)
 	}
 }
+
+func TestPrintModeMaxTokensBudgetStopSuppressesErrorAndAbortedText(t *testing.T) {
+	for _, stopReason := range []ai.StopReason{ai.StopReasonError, ai.StopReasonAborted} {
+		t.Run(string(stopReason), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			msgs := []agent.AgentMessage{
+				{Assistant: &agent.AssistantMessage{
+					StopReason: stopReason,
+					Content:    []ai.AssistantContentBlock{ai.TextContent{Text: "should not emit"}},
+				}},
+			}
+			err := writePrintModeBudgetStopResult(msgs, &stdout, &stderr, "Token budget reached.")
+			if !errors.Is(err, errPrintModeHandled) {
+				t.Fatalf("err = %v, want errPrintModeHandled", err)
+			}
+			if stdout.Len() != 0 {
+				t.Fatalf("stdout = %q, want empty for stop reason %q", stdout.String(), stopReason)
+			}
+			if !strings.Contains(stderr.String(), "Token budget reached.") {
+				t.Fatalf("stderr = %q, want budget notice", stderr.String())
+			}
+		})
+	}
+}

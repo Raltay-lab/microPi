@@ -68,11 +68,20 @@ func matchesAny(patterns []*lazyregexp.Regexp, text string) bool {
 	return false
 }
 
+// contextOverflowByUsage reports whether inputTokens + cacheRead exceeds a
+// positive contextWindow without integer overflow.
+func contextOverflowByUsage(inputTokens, cacheRead, contextWindow uint64) bool {
+	if contextWindow == 0 {
+		return false
+	}
+	return inputTokens > contextWindow || cacheRead > contextWindow-inputTokens
+}
+
 // IsContextOverflow reports whether an assistant message represents a context
 // overflow: an error whose message matches a provider overflow pattern, a
 // successful response whose input exceeds contextWindow (z.ai silent
 // overflow), or a length stop with no output that filled the context window
-// (Xiaomi MiMo). contextWindow 0 disables the usage-based cases. Mirrors
+// (Xiaomi MiMo). contextWindow <= 0 disables the usage-based cases. Mirrors
 // upstream isContextOverflow.
 func IsContextOverflow(message AssistantMessage, contextWindow int) bool {
 	if message.StopReason == StopReasonError && message.ErrorMessage != "" && !matchesAny(nonOverflowPatterns, message.ErrorMessage) {
@@ -83,12 +92,27 @@ func IsContextOverflow(message AssistantMessage, contextWindow int) bool {
 			return true
 		}
 	}
-	inputTokens := message.Usage.Input + message.Usage.CacheRead
-	if contextWindow != 0 && message.StopReason == StopReasonStop && inputTokens > contextWindow {
+	if contextWindow <= 0 {
+		return false
+	}
+	var inputU, cacheReadU uint64
+	if message.Usage.Input > 0 {
+		inputU = uint64(message.Usage.Input)
+	}
+	if message.Usage.CacheRead > 0 {
+		cacheReadU = uint64(message.Usage.CacheRead)
+	}
+	cwU := uint64(contextWindow)
+	if message.StopReason == StopReasonStop && contextOverflowByUsage(inputU, cacheReadU, cwU) {
 		return true
 	}
-	return contextWindow != 0 && message.StopReason == StopReasonLength && message.Usage.Output == 0 &&
-		float64(inputTokens) >= float64(contextWindow)*0.99
+	if message.StopReason == StopReasonLength && message.Usage.Output == 0 {
+		if contextOverflowByUsage(inputU, cacheReadU, cwU) {
+			return true
+		}
+		return float64(inputU)+float64(cacheReadU) >= float64(cwU)*0.99
+	}
+	return false
 }
 
 // IsRecoverableLength reports whether a length stop ended below the intended

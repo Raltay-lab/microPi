@@ -29,8 +29,8 @@ func TestRulesDeduplicateTrimAndKeepToolOrder(t *testing.T) {
 		"mcp":    {"Use mcp tool X for Y"},
 		"absent": {"Never listed"},
 	}, []string{"Global rule", "Edit rule"})
-	// µPi: microPi's ordered-calls, automatic-messages, and persistence rules follow the guidelines.
-	want := []string{"Edit rule", "Shared", "Use mcp tool X for Y", "Read rule", "Global rule", orderedCallsRule, automaticMessagesRule, persistenceRule, integrityRule, conciseReasoningRule, "Be concise in your responses", "Show file paths clearly when working with files"}
+	// µPi: microPi's ordered-calls, automatic-messages, and concise-reasoning rules follow the guidelines.
+	want := []string{"Edit rule", "Shared", "Use mcp tool X for Y", "Read rule", "Global rule", orderedCallsRule, automaticMessagesRule, conciseReasoningRule, "Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them", "Be concise in your responses", "Show file paths clearly when working with files"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("rules\n got: %q\nwant: %q", got, want)
 	}
@@ -52,9 +52,6 @@ func TestFileOperationRuleFollowsShellTools(t *testing.T) {
 	}
 	if got := guidelinesFor([]string{"bash", "project_search"}, nil, nil); !strings.Contains(got[0], "prefer project_search for definitions and docs") || !strings.Contains(got[0], "use rg for exact-text matches") {
 		t.Errorf("with project_search, bash rule should clarify project_search vs rg: %q", got[0])
-	}
-	if !strings.Contains(persistenceRule, "background jobs or subagents") {
-		t.Errorf("persistenceRule should allow yielding for background jobs/subagents: %q", persistenceRule)
 	}
 }
 
@@ -100,13 +97,13 @@ func TestCwdUsesForwardSlashesAndIsLast(t *testing.T) {
 	}
 }
 
-// Guards µPi's system-prompt rules for labeled harness messages and end-to-end persistence, including when no tools are active.
+// Guards µPi's system-prompt rules for labeled harness messages and concise reasoning, including when no tools are active.
 func TestAutomaticMessagesRuleAlwaysIncluded(t *testing.T) {
 	got := BuildDefaultPrompt(Options{Tools: []string{}})
 	if !strings.Contains(got, "- "+automaticMessagesRule) {
 		t.Fatalf("missing automaticMessagesRule in prompt:\n%s", got)
 	}
-	if !strings.Contains(got, "- "+persistenceRule) {
-		t.Fatalf("missing persistenceRule in prompt:\n%s", got)
+	if !strings.Contains(got, "- "+conciseReasoningRule) {
+		t.Fatalf("missing conciseReasoningRule in prompt:\n%s", got)
 	}
 }

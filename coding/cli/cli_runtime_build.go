@@ -179,6 +179,7 @@ type cliBuild struct {
 	SystemPromptSections ai.OrderedSections
 	SystemPromptOptions  extension.BuildSystemPromptOptions
 	BeforeToolCall       []agent.BeforeToolCallHook
+	MaxTokens            int
 }
 
 func (b *cliBuild) skills() []*codingagent.SkillDef { return b.SkillDefs }
@@ -655,7 +656,30 @@ func (b *cliRuntimeBuilder) buildSession(ctx context.Context, build *cliBuild, i
 	build.SkipBuiltinTools = skipBuiltinTools
 	build.DefaultToolModifiers = selection.modifiers
 	build.NoTools = selection.noTools
+	maxTokens, maxTokensDiag := resolveMaxTokens(flags)
+	build.MaxTokens = maxTokens
+	if maxTokensDiag != nil {
+		build.StartupDiagnostics = append(build.StartupDiagnostics, *maxTokensDiag)
+	}
 	return b.loadPromptResources(build, agentToolNames, maps.Clone(build.SourceInfo))
+}
+
+func resolveMaxTokens(flags Args) (int, *codingagent.AgentSessionRuntimeDiagnostic) {
+	if flags.maxTokensSet {
+		return flags.MaxTokens, nil
+	}
+	raw := os.Getenv("MICROPI_MAX_TOKENS")
+	if raw == "" {
+		return 0, nil
+	}
+	limit, err := coding.ParseTokenBudget(raw)
+	if err != nil {
+		return 0, &codingagent.AgentSessionRuntimeDiagnostic{
+			Type:    "error",
+			Message: fmt.Sprintf("Invalid MICROPI_MAX_TOKENS value %q: %v. Expected non-negative integer or k/m suffix (e.g. 4M, 500k, 4_000_000; 0 disables).", raw, err),
+		}
+	}
+	return limit, nil
 }
 
 // loadPromptResources discovers the build's skills and context files and derives the system prompt from them, as the resource loader and AgentSession._rebuildSystemPrompt do. sourceInfo is the provenance of the resolved resource entries. build.SkillInputs, build.Flags and build.ProjectTrusted select what is read; agentToolNames are the tools the prompt lists.

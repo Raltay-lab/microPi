@@ -18,7 +18,7 @@ func detectOpenAICompletionsCompat(providerID, baseURL, modelID string) OpenAICo
 		return false
 	}
 	//portlint:allow providerliteral detectCompat special-cases these providers by name and base URL in Pi (openai-completions.ts:1593-1694)
-	isZai := providerID == "zai" || providerID == "zai-coding-cn" || has("api.z.ai", "open.bigmodel.cn")
+	isZai := providerID == "zai" || providerID == "zai-coding" || providerID == "zai-coding-cn" || has("api.z.ai", "open.bigmodel.cn")
 	//portlint:allow providerliteral detectCompat special-cases these providers by name and base URL in Pi (openai-completions.ts:1593-1694)
 	isTogether := providerID == "together" || has("api.together.ai", "api.together.xyz")
 	//portlint:allow providerliteral detectCompat special-cases these providers by name and base URL in Pi (openai-completions.ts:1593-1694)

@@ -24,6 +24,7 @@ func isOpenRouterModel(provider, baseURL string) bool {
 
 // validOpenRouterCost is isValidCost: a finite number that is not negative.
 func validOpenRouterCost(raw json.RawMessage) (float64, bool) {
+	raw = bytes.TrimSpace(raw)
 	var value float64
 	if len(raw) == 0 || raw[0] == 'n' || json.Unmarshal(raw, &value) != nil {
 		return 0, false
@@ -58,7 +59,11 @@ func applyOpenRouterReportedCost(usage *Usage, reported openRouterUsageAccountin
 		if !ok || math.IsNaN(upstream) || math.IsInf(upstream, 0) || upstream < 0 {
 			return
 		}
-		usage.Cost.Total = cost + upstream
+		total := cost + upstream
+		if math.IsNaN(total) || math.IsInf(total, 0) {
+			return
+		}
+		usage.Cost.Total = total
 		usage.Cost.TotalFromProvider = new(true)
 	}
 }

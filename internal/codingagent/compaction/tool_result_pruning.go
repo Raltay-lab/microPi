@@ -36,7 +36,7 @@ const (
 	// when text tokens are below TriggerTokens or tool-result count is below 2*KeepRecent.
 	defaultImagePruningTriggerCount = 6
 	defaultImagePruningKeepRecent   = 2
-	prunedImagePlaceholder          = "[Old image cleared from the context to save space. Re-read or re-run only if safe and needed.]"
+	prunedImagePlaceholder          = evictedImageNotice
 )
 
 // EffectiveToolResultPruningSettings scales the default pruning trigger to 70% of the active
@@ -90,8 +90,12 @@ func toolResultSize(content []ai.ToolResultMessageContent) (chars int, images in
 			if b != nil {
 				chars += jsLength(b.Text)
 			}
-		case ai.ImageContent, *ai.ImageContent:
+		case ai.ImageContent:
 			images++
+		case *ai.ImageContent:
+			if b != nil {
+				images++
+			}
 		}
 	}
 	return chars, images
@@ -399,6 +403,9 @@ func TokensAfterPruning(tokens int, messages []agent.AgentMessage, usageIndex in
 	}
 	cleared := prunedAgentTokens(messages, settings)
 	if usageIndex >= 0 {
+		if usageIndex > len(messages) {
+			usageIndex = len(messages)
+		}
 		cleared -= prunedAgentTokens(messages[:usageIndex], settings)
 	}
 	return max(0, tokens-max(0, cleared))

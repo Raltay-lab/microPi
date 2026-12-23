@@ -1,0 +1,215 @@
+{
+  "version": 1,
+  "contracts": [
+    {
+      "file": "coding/session_meter.go",
+      "package": "coding",
+      "signature": "tokenBudgetExceeded(total, cap uint64) bool",
+      "expect": "cap > 0 && total >= cap"
+    },
+    {
+      "file": "coding/session_meter.go",
+      "package": "coding",
+      "signature": "tokenBudgetWarnLevel(total, cap uint64, warned80, warned90 bool) uint8",
+      "expect": "choose(cap == 0, 0, choose(!warned90 && 10 * total >= 9 * cap, 2, choose(!warned80 && !warned90 && 5 * total >= 4 * cap, 1, 0)))"
+    },
+    {
+      "file": "coding/session_media_limit.go",
+      "package": "coding",
+      "signature": "headroomImageCapU32(explicitCap uint32) uint32",
+      "expect": "max(1, (explicitCap * 3) / 4)"
+    },
+    {
+      "file": "coding/session_media_limit.go",
+      "package": "coding",
+      "signature": "halvedImageTargetU32(sentImages uint32) uint32",
+      "expect": "max(1, sentImages / 2)"
+    },
+    {
+      "file": "coding/session_media_limit.go",
+      "package": "coding",
+      "signature": "halvedImageBytesU64(sentBytes, floorBytes uint64) uint64",
+      "expect": "max(floorBytes, sentBytes / 2)"
+    },
+    {
+      "file": "coding/session_media_limit.go",
+      "package": "coding",
+      "signature": "minPositiveU32(a, b uint32) uint32",
+      "expect": "choose(a == 0, b, choose(b == 0, a, min(a, b)))"
+    },
+    {
+      "file": "coding/session_cut_off.go",
+      "package": "coding",
+      "signature": "hasStepDownThinkingLevel(mask uint8) bool",
+      "expect": "(mask % 128) >= 2"
+    },
+    {
+      "file": "coding/session_cut_off.go",
+      "package": "coding",
+      "signature": "stepDownThinkingRank(at, inARow uint32) uint32",
+      "expect": "choose(inARow >= at, 0, at - inARow)"
+    },
+    {
+      "file": "coding/session_cut_off.go",
+      "package": "coding",
+      "signature": "nearestSupportedThinkingRank(target, mask, fallback uint8) uint8",
+      "expect": "choose(mask == 0, target, choose(target > 6, fallback, choose(target >= 6 && (mask / 64) % 2 == 1, 6, choose(target >= 5 && (mask / 32) % 2 == 1, 5, choose(target >= 4 && (mask / 16) % 2 == 1, 4, choose(target >= 3 && (mask / 8) % 2 == 1, 3, choose(target >= 2 && (mask / 4) % 2 == 1, 2, choose(target >= 1 && (mask / 2) % 2 == 1, 1, choose(mask % 2 == 1, 0, choose(target < 1 && (mask / 2) % 2 == 1, 1, choose(target < 2 && (mask / 4) % 2 == 1, 2, choose(target < 3 && (mask / 8) % 2 == 1, 3, choose(target < 4 && (mask / 16) % 2 == 1, 4, choose(target < 5 && (mask / 32) % 2 == 1, 5, choose(target < 6 && (mask / 64) % 2 == 1, 6, fallback)))))))))))))))"
+    },
+    {
+      "file": "coding/radianceext/radiance.go",
+      "package": "radianceext",
+      "signature": "probeCooldownActive(nowMs, lastFailMs, cooldownMs uint64) bool",
+      "expect": "lastFailMs > 0 && nowMs >= lastFailMs && nowMs - lastFailMs < cooldownMs"
+    },
+    {
+      "file": "coding/workflows/nyan_gif_widget.go",
+      "package": "workflows",
+      "signature": "capNyanGIFFrames(frameCount, maxFrames uint32) uint32",
+      "expect": "choose(maxFrames > 0, min(frameCount, maxFrames), frameCount)"
+    },
+    {
+      "file": "coding/workflows/teamwork_gates.go",
+      "package": "workflows",
+      "signature": "effectiveGateIteration(iter uint32) uint32",
+      "expect": "max(1, iter)"
+    },
+    {
+      "file": "coding/workflows/teamwork_gates.go",
+      "package": "workflows",
+      "signature": "teamworkGatePassed(hasReviewer, hasChallenger, hasAuditor bool, blockerCount uint32) bool",
+      "expect": "hasReviewer && hasChallenger && hasAuditor && blockerCount == 0"
+    },
+    {
+      "file": "coding/workflows/swarm.go",
+      "package": "workflows",
+      "signature": "effectiveSwarmConcurrency(requested, unitCount, hardCap uint32) uint32",
+      "expect": "choose(unitCount == 0, 0, min(unitCount, choose(requested == 0 || (hardCap > 0 && requested > hardCap), hardCap, requested)))"
+    },
+    {
+      "file": "coding/workflows/swarm.go",
+      "package": "workflows",
+      "signature": "canRetryUnit(attempts, maxRetries uint32) bool",
+      "expect": "attempts < maxRetries"
+    },
+    {
+      "file": "internal/codingagent/compaction/image_eviction.go",
+      "package": "compaction",
+      "signature": "capWorkingSetImages(apiMax, workingSetCap uint64) uint64",
+      "expect": "choose(apiMax == 0 || apiMax > workingSetCap, workingSetCap, apiMax)"
+    },
+    {
+      "file": "internal/codingagent/compaction/compaction.go",
+      "package": "compaction",
+      "signature": "shouldAutoCompact(contextTokens, contextWindow, reserveTokens uint64) bool",
+      "expect": "contextTokens + reserveTokens > contextWindow"
+    },
+    {
+      "file": "internal/codingagent/compaction/compaction.go",
+      "package": "compaction",
+      "signature": "compactionThresholdBaseU64(contextWindow, reserveTokens uint64) uint64",
+      "expect": "choose(reserveTokens >= contextWindow, 0, contextWindow - reserveTokens)"
+    },
+    {
+      "file": "internal/codingagent/compaction/compaction.go",
+      "package": "compaction",
+      "signature": "clampCompactionThreshold(threshold, pctCap, maxContextTokens uint64) uint64",
+      "expect": "choose(maxContextTokens > 0, min(choose(pctCap > 0, min(threshold, pctCap), threshold), maxContextTokens), choose(pctCap > 0, min(threshold, pctCap), threshold))"
+    },
+    {
+      "file": "internal/codingagent/compaction/compaction.go",
+      "package": "compaction",
+      "signature": "clampSummaryMaxTokens(budget, maxOutputTokens uint64) uint64",
+      "expect": "choose(maxOutputTokens > 0, min(budget, maxOutputTokens), budget)"
+    },
+    {
+      "file": "internal/codingagent/compaction/compaction.go",
+      "package": "compaction",
+      "signature": "explicitSummaryBudget(summaryMaxTokens uint64, turnPrefix bool) uint64",
+      "expect": "choose(turnPrefix, (summaryMaxTokens + 1) / 2, summaryMaxTokens)"
+    },
+    {
+      "file": "internal/codingagent/tools/truncate.go",
+      "package": "tools",
+      "signature": "truncateHeadBytes(maxBytes, requestedHead uint64) uint64",
+      "expect": "min(maxBytes, requestedHead)"
+    },
+    {
+      "file": "internal/codingagent/tools/truncate.go",
+      "package": "tools",
+      "signature": "truncateTailBytes(maxBytes, headBytes uint64) uint64",
+      "expect": "choose(headBytes >= maxBytes, 0, maxBytes - headBytes)"
+    },
+    {
+      "file": "internal/codingagent/tools/truncate.go",
+      "package": "tools",
+      "signature": "tailBudgetMin1(maxBytes, headBytes uint64) uint64",
+      "expect": "choose(headBytes >= maxBytes, 1, maxBytes - headBytes)"
+    },
+    {
+      "file": "internal/codingagent/tools/truncate.go",
+      "package": "tools",
+      "signature": "headTailOmittedBytes(headEnd, tailStart uint64) uint64",
+      "expect": "choose(tailStart <= headEnd, 0, tailStart - headEnd)"
+    },
+    {
+      "file": "internal/codingagent/tools/pty_manager.go",
+      "package": "tools",
+      "signature": "boundedDropBytes(totalBytes, maxBytes uint64) uint64",
+      "expect": "choose(totalBytes <= maxBytes, 0, totalBytes - maxBytes)"
+    },
+    {
+      "file": "internal/codingagent/tools/bash.go",
+      "package": "tools",
+      "signature": "clampPositiveDuration(val, fallback, maxCap uint64) uint64",
+      "expect": "choose(val == 0, fallback, choose(maxCap > 0 && val > maxCap, maxCap, val))"
+    },
+    {
+      "file": "ai/model_utils.go",
+      "package": "ai",
+      "signature": "shortCacheWriteTokens(cacheWrite, longWrite uint64) uint64",
+      "expect": "choose(longWrite >= cacheWrite, 0, cacheWrite - longWrite)"
+    },
+    {
+      "file": "ai/model_utils.go",
+      "package": "ai",
+      "signature": "saturatingAdd3U64(a, b, c uint64) uint64",
+      "expect": "min(18446744073709551615, a + b + c)"
+    },
+    {
+      "file": "ai/overflow.go",
+      "package": "ai",
+      "signature": "contextOverflowByUsage(inputTokens, cacheRead, contextWindow uint64) bool",
+      "expect": "contextWindow > 0 && inputTokens + cacheRead > contextWindow"
+    },
+    {
+      "file": "tui/visual_truncate.go",
+      "package": "tui",
+      "signature": "visualTruncateKeepCount(total, maxLines uint64) uint64",
+      "expect": "min(total, maxLines)"
+    },
+    {
+      "file": "tui/visual_truncate.go",
+      "package": "tui",
+      "signature": "visualTruncateSkipped(total, maxLines uint64) uint64",
+      "expect": "choose(total <= maxLines, 0, total - maxLines)"
+    },
+    {
+      "file": "internal/codingagent/compaction/image_eviction.go",
+      "package": "compaction",
+      "signature": "quarterBlockSizeU64(limit uint64) uint64",
+      "expect": "max(1, limit / 4)"
+    },
+    {
+      "file": "coding/workflows/goal.go",
+      "package": "workflows",
+      "signature": "goalDurationExceeded(elapsedMs, maxDurationMin uint64) bool",
+      "expect": "maxDurationMin > 0 && elapsedMs >= maxDurationMin * 60000"
+    },
+    {
+      "file": "coding/subagents/hosts.go",
+      "package": "subagents",
+      "signature": "hostHasCapacity(active, maxConcurrent uint32) bool",
+      "expect": "maxConcurrent == 0 || active < maxConcurrent"
+    }
+  ]
+}

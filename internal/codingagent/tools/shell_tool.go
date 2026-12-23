@@ -110,6 +110,10 @@ func shellToolSchemaWithOptions(name, shellName string, guidelines []string, aut
 		description += " Commands running over " + jsNumber(autoBackgroundSeconds) + " s continue in the background and report their end."
 	}
 	var paramsJSON string
+	timeoutCap := ""
+	if autoBackgroundSeconds > 0 {
+		timeoutCap = " (capped at " + jsNumber(autoBackgroundSeconds) + "s)"
+	}
 	switch {
 	case !supportsBackground:
 		paramsJSON = `{"type":"object","required":["command"],"properties":{
@@ -120,14 +124,14 @@ func shellToolSchemaWithOptions(name, shellName string, guidelines []string, aut
 		// µPi: expose optional tty parameter only when PTYManager is wired on this tool.
 		paramsJSON = `{"type":"object","required":["command"],"properties":{
 		"command":{"type":"string","description":"Shell command to execute"},
-		"timeout":{"type":"number","description":"Seconds to wait (optional, no default). When background jobs are enabled and background=false, reaching timeout moves the command to the background with no kill timeout; with background=true, timeout kills it; with tty=true, timeout sets the initial yield wait (capped at 30s)"},
+		"timeout":{"type":"number","description":"Seconds to wait (optional, no default). When background jobs are enabled and background=false, reaching timeout` + timeoutCap + ` moves the command to the background with no kill timeout; with background=true, timeout kills it; with tty=true, timeout sets the initial yield wait (capped at 30s)"},
 		"background":{"type":"boolean","description":"Start in the background at once (ignored when tty=true); a message reports its end"},
 		"tty":{"type":"boolean","description":"Run in an interactive pseudo-terminal (PTY) for REPLs, prompts, or interactive CLIs; ignores background and uses timeout as the initial yield wait (capped at 30s). Interact via write_stdin"}
 	}}`
 	default:
 		paramsJSON = `{"type":"object","required":["command"],"properties":{
 		"command":{"type":"string","description":"Shell command to execute"},
-		"timeout":{"type":"number","description":"Seconds to wait (optional, no default). When background jobs are enabled and background=false, reaching timeout moves the command to the background with no kill timeout; with background=true, timeout kills it"},
+		"timeout":{"type":"number","description":"Seconds to wait (optional, no default). When background jobs are enabled and background=false, reaching timeout` + timeoutCap + ` moves the command to the background with no kill timeout; with background=true, timeout kills it"},
 		"background":{"type":"boolean","description":"Start in the background at once; a message reports its end"}
 	}}`
 	}
@@ -385,11 +389,82 @@ func executeShellTool(ctx context.Context, cwd string, cfg shellToolConfig, rawP
 		// µPi: the deleted-cwd fallback note prefixes every result of this call, including errors.
 		defer func() { toolResult = prefixShellNote(toolResult, cwdNote) }()
 	}
+	tty := p.TTY != nil && *p.TTY
 	background := p.Background != nil && *p.Background
 	command := p.Command
-	writes, refusal := refuseOrWatch(command, cfg, background)
+	writes, refusal := refuseOrWatch(command, cfg, background && !tty)
 	if refusal != "" {
 		return shellToolError(refusal), nil
+	}
+	// µPi: interactive PTY mode (bash tty: true) must run before leadingSleep interception so
+	// commands like `bash(command: "sleep 5 && ...", tty: true)` execute inside the PTY.
+	if tty {
+		if cfg.pty == nil || !PTYEnabled() {
+			return shellToolError("Interactive tty mode is not enabled in this session."), nil
+		}
+		if !cfg.local {
+			return shellToolError("Interactive tty mode is not supported for remote commands."), nil
+		}
+		fullCommand := command
+		if cfg.commandPrefix != "" {
+			fullCommand = cfg.commandPrefix + "\n" + command
+		}
+		spawn := BashSpawnContext{Command: fullCommand, CWD: effectiveCWD, Env: sessionEnvironment(ctx, cfg.exposeSessionEnvironment, cfg.binDir)}
+		if agent.StartedEarly(ctx) && !hasEnvKey(spawn.Env, "GIT_OPTIONAL_LOCKS") {
+			spawn.Env = append(spawn.Env, "GIT_OPTIONAL_LOCKS=0")
+		}
+		if cfg.spawnHook != nil {
+			spawn = cfg.spawnHook(spawn)
+		}
+		fullCommand, effectiveCWD = spawn.Command, spawn.CWD
+		var shell ShellConfig
+		if cfg.resolveShell != nil {
+			shell, err = cfg.resolveShell()
+		} else {
+			shell, err = defaultShellConfig()
+		}
+		if err != nil {
+			return shellToolError(err.Error()), nil
+		}
+		initialYield := defaultPTYInitialYield
+		if p.Timeout != nil {
+			d, has, tErr := resolveTimeoutMs(p.Timeout)
+			if tErr != nil {
+				return shellToolError(tErr.Error()), nil
+			}
+			if has {
+				var dNs uint64
+				if d > 0 {
+					dNs = uint64(d)
+				}
+				initialYield = time.Duration(clampPositiveDuration(dNs, uint64(defaultPTYInitialYield), uint64(maxPTYYield)))
+			}
+		}
+		ptyRes, ptyErr := cfg.pty.Start(ctx, shell, fullCommand, effectiveCWD, spawn.Env, initialYield)
+		if ptyErr != nil {
+			return shellToolError(ptyErr.Error()), nil
+		}
+		if ptyRes.Exited {
+			if cfg.local && effectiveCWD != "" && !IsReadOnlyCommand(fullCommand) {
+				InvalidateSearchCache(effectiveCWD)
+			}
+			text := capPTYOutput(ptyRes.Output)
+			if text == "" {
+				text = "(no output)"
+			}
+			if ptyRes.ExitCode != 0 {
+				return agent.AgentToolResult{
+					Content: []ai.ToolResultMessageContent{ai.TextContent{Text: appendShellStatus(text, fmt.Sprintf("Command exited with code %d", ptyRes.ExitCode))}},
+					Details: map[string]any{"exit_code": ptyRes.ExitCode},
+					IsError: true,
+				}, nil
+			}
+			return agent.AgentToolResult{
+				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}},
+				Details: map[string]any{"exit_code": 0},
+			}, nil
+		}
+		return formatPTYStepResult(ptyRes), nil
 	}
 	// A command that sleeps a while before looking at a job's progress: the tool sleeps for it, and stops when a job
 	// ends. Only after the refusals above: a command refused after its sleep lost the sleep.
@@ -422,57 +497,6 @@ func executeShellTool(ctx context.Context, cwd string, cfg shellToolConfig, rawP
 		spawn = cfg.spawnHook(spawn)
 	}
 	fullCommand, effectiveCWD = spawn.Command, spawn.CWD
-
-	// µPi: interactive PTY mode (bash tty: true) allocates a real pseudo-terminal and registers the session for write_stdin.
-	if p.TTY != nil && *p.TTY {
-		if cfg.pty == nil || !PTYEnabled() {
-			return shellToolError("Interactive tty mode is not enabled in this session."), nil
-		}
-		if !cfg.local {
-			return shellToolError("Interactive tty mode is not supported for remote commands."), nil
-		}
-		var shell ShellConfig
-		if cfg.resolveShell != nil {
-			shell, err = cfg.resolveShell()
-		} else {
-			shell, err = defaultShellConfig()
-		}
-		if err != nil {
-			return shellToolError(err.Error()), nil
-		}
-		initialYield := defaultPTYInitialYield
-		if p.Timeout != nil {
-			d, has, tErr := resolveTimeoutMs(p.Timeout)
-			if tErr != nil {
-				return shellToolError(tErr.Error()), nil
-			}
-			if has {
-				initialYield = min(d, maxPTYYield)
-			}
-		}
-		ptyRes, ptyErr := cfg.pty.Start(ctx, shell, fullCommand, effectiveCWD, spawn.Env, initialYield)
-		if ptyErr != nil {
-			return shellToolError(ptyErr.Error()), nil
-		}
-		if ptyRes.Exited {
-			text := ptyRes.Output
-			if text == "" {
-				text = "(no output)"
-			}
-			if ptyRes.ExitCode != 0 {
-				return agent.AgentToolResult{
-					Content: []ai.ToolResultMessageContent{ai.TextContent{Text: appendShellStatus(text, fmt.Sprintf("Command exited with code %d", ptyRes.ExitCode))}},
-					Details: map[string]any{"exit_code": ptyRes.ExitCode},
-					IsError: true,
-				}, nil
-			}
-			return agent.AgentToolResult{
-				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}},
-				Details: map[string]any{"exit_code": 0},
-			}, nil
-		}
-		return formatPTYStepResult(ptyRes), nil
-	}
 	output := newShellOutputAccumulator(cfg.tempFilePrefix)
 	updates := startShellUpdates(ctx, output, onUpdate)
 	var acceptingOutput atomic.Bool
@@ -566,7 +590,7 @@ func executeShellTool(ctx context.Context, cwd string, cfg shellToolConfig, rawP
 			if newCWD != cfg.shellState.InitialCWD() || cwdChanged {
 				if len(res.Content) > 0 {
 					if tc, ok := res.Content[0].(ai.TextContent); ok {
-						tc.Text += "\n[Current working directory: " + newCWD + "]"
+						tc.Text += "\n[Current working directory: " + newCWD + " (foreground bash only; read/edit/write/search use the session root)]"
 						res.Content[0] = tc
 					}
 				}
@@ -931,6 +955,9 @@ func formatShellOutput(snapshot OutputSnapshot, lastLineBytes int, emptyText str
 	shaPrefix := ""
 	if snapshot.clean && snapshot.FullOutputSHA256 != "" && os.Getenv("MICROPI_TRUNCATE_SHA256") != "0" {
 		shaPrefix = "(full sha256: " + snapshot.FullOutputSHA256[:min(16, len(snapshot.FullOutputSHA256))] + ")\n"
+	}
+	if snapshot.clean {
+		shaPrefix += "Tip: narrow noisy commands (rg/head/tail) or read the saved file selectively.\n"
 	}
 	// µPi: the kept head is named before the tail (microPi bash.ts CallOutput.format).
 	startLine := tr.TotalLines - (tr.OutputLines - snapshot.HeadLines) + 1

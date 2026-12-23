@@ -1,6 +1,8 @@
 package ai
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -127,5 +129,104 @@ func TestZaiNoPlanRefusalIsExplainedAndNotRetried(t *testing.T) {
 				t.Fatalf("error = %q, want it unchanged", got)
 			}
 		})
+	}
+}
+
+// TestZaiThinkingDisabledGuardAndHostCompat guards H6 (suppressing thinking:{type:"disabled"} when
+// thinkingLevelMap["off"] is explicitly nil), zai-coding compat detection, and isZaiHost port/apex normalization.
+func TestZaiThinkingDisabledGuardAndHostCompat(t *testing.T) {
+	capture := func(t *testing.T, model *Model, thinking ThinkingLevel) map[string]any {
+		t.Helper()
+		sentinel := errors.New("captured")
+		var raw []byte
+		provider := NewOpenAIProvider(OpenAIConfig{
+			BaseURL:       model.ProviderMeta.BaseURL,
+			APIKey:        "plan-key",
+			Model:         model.ID,
+			ModelMetadata: model,
+			ProviderID:    model.ProviderMeta.ProviderID,
+			Compat:        model.ProviderMeta.Compat,
+		})
+		transcript := NormalizeContext(Context{
+			Messages: []Message{UserMessage{Content: UserText("hello")}},
+		})
+		_, err := provider.Stream(context.Background(), transcript, StreamOptions{
+			IsReasoning: true,
+			Thinking:    thinking,
+			OnPayload: func(payload any, _ *Model) (any, error) {
+				var mErr error
+				raw, mErr = json.Marshal(payload)
+				if mErr != nil {
+					return nil, mErr
+				}
+				return nil, sentinel
+			},
+		})
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected captured sentinel error, got %v", err)
+		}
+		var body map[string]any
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		return body
+	}
+
+	for _, id := range []string{"glm-5.3", "glm-5.4"} {
+		gen, ok := LookupModelExact("zai-coding/" + id)
+		if !ok {
+			t.Fatalf("zai-coding/%s not found", id)
+		}
+		offBody := capture(t, gen.ToModel(), ThinkingLevel(ThinkingOff))
+		if _, hasThinking := offBody["thinking"]; hasThinking {
+			t.Fatalf("%s with off=nil must omit thinking field, got %v", id, offBody["thinking"])
+		}
+		highBody := capture(t, gen.ToModel(), ThinkingLevelHigh)
+		th, ok := highBody["thinking"].(map[string]any)
+		if !ok || th["type"] != "enabled" || th["clear_thinking"] != false {
+			t.Fatalf("%s with high thinking unexpected thinking field: %v", id, highBody["thinking"])
+		}
+		if highBody["reasoning_effort"] != "high" {
+			t.Fatalf("%s with high thinking reasoning_effort = %v, want high", id, highBody["reasoning_effort"])
+		}
+	}
+
+	// Absent "off" entry must still emit thinking:{type:"disabled"}.
+	zaiNoOff := &Model{
+		ID:    "glm-absent-off",
+		Input: []string{"text"},
+		Capabilities: ModelCapabilities{
+			MaxThinking: ThinkingLevelHigh,
+		},
+		ProviderMeta: ProviderMetadata{
+			ProviderID: "zai",
+			API:        APIOpenAICompletions,
+			BaseURL:    "https://api.z.ai/api/paas/v4",
+			Reasoning:  true,
+			Compat:     &OpenAICompat{ThinkingFormat: "zai", SupportsReasoningEffort: new(true)},
+		},
+	}
+	absentBody := capture(t, zaiNoOff, ThinkingLevel(ThinkingOff))
+	th, ok := absentBody["thinking"].(map[string]any)
+	if !ok || th["type"] != "disabled" {
+		t.Fatalf("expected thinking:{type:disabled} when off is absent, got %v", absentBody["thinking"])
+	}
+
+	// detectOpenAICompletionsCompat must recognize zai-coding even without a Z.AI base URL.
+	compat := detectOpenAICompletionsCompat("zai-coding", "https://proxy.example.com/v1", "glm-5.4")
+	if compat.ThinkingFormat != "zai" || compat.MaxTokensField != "max_tokens" || *compat.SupportsStore {
+		t.Fatalf("unexpected zai-coding compat: %+v", compat)
+	}
+
+	// isZaiHost must normalize ports, casing, trailing dots, and apex bigmodel.cn.
+	for _, host := range []string{"api.z.ai", "api.z.ai:443", "API.Z.AI:443", "api.z.ai.", "bigmodel.cn", "bigmodel.cn:443", "open.bigmodel.cn", "open.bigmodel.cn:443"} {
+		if !isZaiHost(host) {
+			t.Errorf("expected isZaiHost(%q) = true", host)
+		}
+	}
+	for _, host := range []string{"api.openai.com", "notbigmodel.cn", "z.ai", "evil-api.z.ai"} {
+		if isZaiHost(host) {
+			t.Errorf("expected isZaiHost(%q) = false", host)
+		}
 	}
 }

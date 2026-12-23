@@ -52,6 +52,8 @@ func TestApplyOpenRouterReportedCost(t *testing.T) {
 		{"uses upstream cost components when OpenRouter omits their total", `{"cost":0.1,"is_byok":true,"cost_details":{"upstream_inference_cost":null,"upstream_inference_prompt_cost":0.6,"upstream_inference_completions_cost":0.3}}`, 1, true},
 		// openrouter-cost.ts keeps the catalog estimate unless the accounting is complete and valid.
 		{"null cost keeps the catalog total", `{"cost":null,"is_byok":false}`, 1, false},
+		{"whitespace-padded null cost keeps the catalog total", `{"cost":  null,"is_byok":false}`, 1, false},
+		{"BYOK total overflowing to Inf keeps the catalog total", `{"cost":1e308,"is_byok":true,"cost_details":{"upstream_inference_cost":1e308}}`, 1, false},
 		{"negative cost keeps the catalog total", `{"cost":-1,"is_byok":false}`, 1, false},
 		{"string cost keeps the catalog total", `{"cost":"0.1","is_byok":false}`, 1, false},
 		{"missing is_byok keeps the catalog total", `{"cost":0.1}`, 1, false},

@@ -160,6 +160,12 @@ func TestHarvestEndToEndWithMockOAI(t *testing.T) {
 	if err := writeFileAtomic(delPath, []byte("# Old Paper\n")); err != nil {
 		t.Fatal(err)
 	}
+	// Seed an existing paper whose category does not match the temporary harvest filter;
+	// storeHarvestRecord must leave it intact rather than deleting it.
+	keepPath := filepath.Join(corpusDir, RelPath("2401.99999"))
+	if err := writeFileAtomic(keepPath, []byte("# Existing Bio Paper\n")); err != nil {
+		t.Fatal(err)
+	}
 
 	stats, err := RunHarvest(context.Background(), corpusDir, stateFile, HarvestOptions{
 		BaseURL:    srv.URL,
@@ -178,6 +184,9 @@ func TestHarvestEndToEndWithMockOAI(t *testing.T) {
 	}
 	if _, err := os.Stat(delPath); !os.IsNotExist(err) {
 		t.Fatalf("expected deleted paper to be removed")
+	}
+	if _, err := os.Stat(keepPath); err != nil {
+		t.Fatalf("expected existing non-matching paper to be preserved, got %v", err)
 	}
 }
 

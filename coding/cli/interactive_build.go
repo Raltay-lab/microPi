@@ -105,6 +105,7 @@ func interactiveStart(build *cliBuild) coding.SessionStartOptions {
 		ExcludedTools:          build.ExcludedTools,
 		SkipBuiltinTools:       build.SkipBuiltinTools,
 		BeforeToolCall:         build.BeforeToolCall,
+		MaxTokens:              build.MaxTokens,
 	}
 }
 

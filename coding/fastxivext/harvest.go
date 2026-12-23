@@ -310,9 +310,6 @@ func storeHarvestRecord(corpusDir string, rec oaiParsedRecord, categories []stri
 	p.ID = id
 	path := filepath.Join(corpusDir, RelPath(p.ID))
 	if !MatchesCategories(p.Categories, categories) {
-		if err := os.Remove(path); err == nil {
-			return outcomeRemoved, nil
-		}
 		return outcomeSkipped, nil
 	}
 	p.CapAuthors()

@@ -208,3 +208,61 @@ func TestExtensionRegistersNativeProviderWithSession(t *testing.T) {
 		t.Fatalf("model = %+v", model)
 	}
 }
+
+func TestFetchModelsPreservesBaselineAndStoredOnShowError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"models": []map[string]any{
+					{"name": "gemma4:31b"},
+					{"name": "cached-coder:latest"},
+				},
+			})
+		case "/api/show":
+			http.Error(w, "temporary error", http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	baseURL := srv.URL + "/v1"
+	degradedBaseline := buildChatModel("gemma4:31b", baseURL, 4096, false, false)
+	cached := buildChatModel("cached-coder:latest", "https://stale.example/v1", 524288, true, true)
+	listed, err := fetchModels(ai.RefreshModelsContext{
+		Signal:  context.Background(),
+		BaseURL: baseURL,
+		Stored:  &ai.ModelsStoreEntry{Models: []ai.AnyModel{degradedBaseline, cached}},
+	}, baseURL, srv.Client())
+	if err != nil {
+		t.Fatalf("fetchModels: %v", err)
+	}
+	byID := make(map[string]*ai.Model, len(listed))
+	for _, am := range listed {
+		m := am.(*ai.Model)
+		byID[m.ID] = m
+	}
+	if gemma := byID["gemma4:31b"]; gemma == nil || !gemma.ProviderMeta.Reasoning || !gemma.Capabilities.SupportsImages || gemma.Capabilities.ContextWindow != 262144 {
+		t.Fatalf("baseline metadata degraded on /api/show error: %+v", gemma)
+	}
+	if cc := byID["cached-coder:latest"]; cc == nil || !cc.ProviderMeta.Reasoning || !cc.Capabilities.SupportsImages || cc.Capabilities.ContextWindow != 524288 || cc.ProviderMeta.BaseURL != baseURL {
+		t.Fatalf("cached metadata degraded or kept stale BaseURL on /api/show error: %+v", cc)
+	}
+
+	gotCtx := extractContextLength(map[string]any{
+		"z.context_length": float64(65536),
+		"a.context_length": float64(262144),
+		"context_length":   float64(131072),
+	})
+	if gotCtx != 131072 {
+		t.Fatalf("extractContextLength = %d, want 131072 (exact context_length first)", gotCtx)
+	}
+	gotSorted := extractContextLength(map[string]any{
+		"z.context_length": float64(65536),
+		"a.context_length": float64(262144),
+	})
+	if gotSorted != 262144 {
+		t.Fatalf("extractContextLength = %d, want 262144 (first sorted *.context_length)", gotSorted)
+	}
+}

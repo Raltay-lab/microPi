@@ -3,6 +3,8 @@ package ai
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -238,17 +240,21 @@ func (e *meliousModelEntry) pricing() json.RawMessage {
 	return e.Pricing
 }
 
-// limit is `meta?.<field> || entry.<field>`.
+// limit is `meta?.<field> || entry.<field>`, rejecting negative, NaN, Inf, and overflowing values.
 func (e *meliousModelEntry) limit(meta, entry json.RawMessage) (int, bool) {
-	if e.Meta != nil {
-		if n, ok := rawTruthyNumber(meta); ok {
-			return int(n), true
+	valid := func(raw json.RawMessage) (int, bool) {
+		n, ok := rawTruthyNumber(raw)
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) || n < 1 || n > math.MaxInt32 {
+			return 0, false
 		}
-	}
-	if n, ok := rawTruthyNumber(entry); ok {
 		return int(n), true
 	}
-	return 0, false
+	if e.Meta != nil {
+		if n, ok := valid(meta); ok {
+			return n, true
+		}
+	}
+	return valid(entry)
 }
 
 func (e *meliousModelEntry) contextLength() (int, bool) {
@@ -268,8 +274,8 @@ func (e *meliousModelEntry) maxCompletionTokens() (int, bool) {
 }
 
 // fetchMeliousModels is melious.ts personalizeMeliousCatalog: `GET /models?include_meta=true` with the key updates the
-// static catalog's context window, output limit and rates and appends the models the catalog lacks. Any failure, a
-// list that is not JSON included, keeps the static catalog (nil).
+// static catalog's context window, output limit and rates and appends the models the catalog lacks. Transient HTTP/JSON
+// failures return an error so callers preserve the cached models-store.json entry.
 func fetchMeliousModels(refresh RefreshModelsContext) ([]AnyModel, error) {
 	var key string
 	if refresh.Credential != nil {
@@ -304,25 +310,28 @@ func fetchMeliousModels(refresh RefreshModelsContext) ([]AnyModel, error) {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("melious: build models request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("melious: fetch models: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, nil
+		return nil, fmt.Errorf("melious: models HTTP %d", resp.StatusCode)
 	}
 
 	var body struct {
 		Data []json.RawMessage `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Data == nil {
-		return nil, nil
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, fmt.Errorf("melious: decode models: %w", err)
+	}
+	if body.Data == nil {
+		return nil, errors.New("melious: models response missing data array")
 	}
 	// A Map keyed by id: the first entry of an id keeps its place, the last one its content.
 	discovered := map[string]*meliousModelEntry{}
@@ -427,6 +436,10 @@ func fetchMeliousModels(refresh RefreshModelsContext) ([]AnyModel, error) {
 			capabilities = []string{"text", "image"}
 		}
 		cost := meliousCostOf(entry.pricing(), meliousCost{})
+		var tlm map[ModelThinkingLevel]*string
+		if isReasoning {
+			tlm = meliousThinkingMap()
+		}
 		generated := GeneratedModel{
 			ID:                   id,
 			Provider:             "melious",
@@ -434,6 +447,7 @@ func fetchMeliousModels(refresh RefreshModelsContext) ([]AnyModel, error) {
 			API:                  APIOpenAICompletions,
 			BaseURL:              meliousBaseURL,
 			Compat:               meliousCompat(isReasoning),
+			ThinkingLevelMap:     tlm,
 			ContextWindow:        ctxWin,
 			MaxOutputTokens:      maxTok,
 			InputCostPerMTokens:  cost.input,

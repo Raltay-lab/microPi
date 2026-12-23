@@ -3,6 +3,7 @@ package tools
 import (
 	"bytes"
 	"encoding/json"
+	"sort"
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/internal/jsonstringify"
@@ -15,13 +16,21 @@ var (
 	FilePathAlias = map[string]string{"file_path": "path"}
 	// ReadPathAliases maps Claude Code's file_path and Qwen Code's absolute_path to path.
 	ReadPathAliases = map[string]string{"file_path": "path", "absolute_path": "path"}
-	// EditReplacementAliases maps Claude Code's old_string/new_string to oldText/newText.
-	EditReplacementAliases = map[string]string{"old_string": "oldText", "new_string": "newText"}
-	// EditTopLevelAliases maps top-level edit aliases.
-	EditTopLevelAliases = map[string]string{
-		"file_path":  "path",
+	// EditReplacementAliases maps Claude Code's old_string/new_string and open-weights old_text/new_text to oldText/newText.
+	EditReplacementAliases = map[string]string{
 		"old_string": "oldText",
 		"new_string": "newText",
+		"old_text":   "oldText",
+		"new_text":   "newText",
+	}
+	// EditTopLevelAliases maps top-level edit aliases.
+	EditTopLevelAliases = map[string]string{
+		"file_path":     "path",
+		"absolute_path": "path",
+		"old_string":    "oldText",
+		"new_string":    "newText",
+		"old_text":      "oldText",
+		"new_text":      "newText",
 	}
 	// GrepAliases maps Claude Code and Qwen Code grep flags to canonical grep parameters.
 	GrepAliases = map[string]string{
@@ -125,20 +134,71 @@ type skippedJSONValue struct{}
 func (*skippedJSONValue) UnmarshalJSON([]byte) error { return nil }
 
 func renameOrderedAliases(args *orderedjson.Object, aliases map[string]string) bool {
-	if args == nil {
+	if args == nil || len(aliases) == 0 {
 		return false
 	}
+	var keys []string
+	for alias := range aliases {
+		if _, hasAlias := args.Get(alias); hasAlias {
+			keys = append(keys, alias)
+		}
+	}
+	if len(keys) == 0 {
+		return false
+	}
+	if len(keys) > 1 {
+		sort.Strings(keys)
+	}
+	isJSONNull := func(raw json.RawMessage) bool {
+		return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	}
 	changed := false
-	for alias, canonical := range aliases {
+	var populated map[string]bool
+	var deferredNulls []string
+	for _, alias := range keys {
+		canonical := aliases[alias]
 		val, hasAlias := args.Get(alias)
 		if !hasAlias {
 			continue
 		}
 		if _, hasCanonical := args.Get(canonical); hasCanonical {
+			if populated[canonical] {
+				args.Delete(alias)
+				changed = true
+			}
+			continue
+		}
+		if isJSONNull(val) {
+			deferredNulls = append(deferredNulls, alias)
 			continue
 		}
 		args.Set(canonical, val)
 		args.Delete(alias)
+		if populated == nil {
+			populated = make(map[string]bool)
+		}
+		populated[canonical] = true
+		changed = true
+	}
+	for _, alias := range deferredNulls {
+		canonical := aliases[alias]
+		val, hasAlias := args.Get(alias)
+		if !hasAlias {
+			continue
+		}
+		if _, hasCanonical := args.Get(canonical); hasCanonical {
+			if populated[canonical] {
+				args.Delete(alias)
+				changed = true
+			}
+			continue
+		}
+		args.Set(canonical, val)
+		args.Delete(alias)
+		if populated == nil {
+			populated = make(map[string]bool)
+		}
+		populated[canonical] = true
 		changed = true
 	}
 	return changed

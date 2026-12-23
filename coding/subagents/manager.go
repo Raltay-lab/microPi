@@ -138,16 +138,17 @@ type subagentInstance struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	mu               sync.Mutex
-	running          bool
-	migrating        bool
-	closed           bool
-	killed           bool
-	inFlightTools    int  // µPi: #96 active tool executions; 0 means safe to interrupt model generation
-	steerInterrupted bool // µPi: #96 true when deliver() aborted active generation to steer immediately
-	transcript       []jobs.TranscriptEntry
-	lastOutput       string
-	lastErr          string
+	mu                   sync.Mutex
+	running              bool
+	migrating            bool
+	closed               bool
+	killed               bool
+	suppressParentNotify bool // µPi: C0 — skip parent reports & hub notifications on user pause/stop
+	inFlightTools        int  // µPi: #96 active tool executions; 0 means safe to interrupt model generation
+	steerInterrupted     bool // µPi: #96 true when deliver() aborted active generation to steer immediately
+	transcript           []jobs.TranscriptEntry
+	lastOutput           string
+	lastErr              string
 	// verdict is what the verdict tool recorded in the running turn; lastVerdict is the verdict at the end of
 	// the last completed turn, which InvokeAndWait returns.
 	verdict     *Verdict
@@ -287,6 +288,48 @@ func (m *Manager) IsRoleReadOnly(name string) bool {
 	return isSpecStrictlyReadOnly(spec)
 }
 
+// parseReadOnlyBashInput folds command and tty keys with strings.EqualFold to align with
+// Go encoding/json Unicode case folding, failing closed on duplicate, missing, or ill-typed keys.
+func parseReadOnlyBashInput(input map[string]any) (cmd string, tty bool, errReason string) {
+	var (
+		cmdCount int
+		ttyCount int
+	)
+	for k, v := range input {
+		trimmed := strings.TrimSpace(k)
+		switch {
+		case strings.EqualFold(trimmed, "command"):
+			cmdCount++
+			s, ok := v.(string)
+			if !ok {
+				return "", false, "bash command must be a string"
+			}
+			cmd = s
+		case strings.EqualFold(trimmed, "tty"):
+			ttyCount++
+			if v == nil {
+				continue
+			}
+			b, ok := v.(bool)
+			if !ok {
+				return "", false, "bash tty must be a boolean"
+			}
+			tty = b
+		}
+	}
+	if cmdCount > 1 {
+		return "", false, "duplicate bash command keys"
+	}
+	if ttyCount > 1 {
+		return "", false, "duplicate bash tty keys"
+	}
+	if cmdCount == 0 {
+		return "", false, "missing bash command"
+	}
+	return cmd, tty, ""
+}
+
+// isSpecStrictlyReadOnly reports whether a role grants zero mutation, test-bash, subagent, or MCP privileges.
 func isSpecStrictlyReadOnly(spec RoleSpec) bool {
 	return !spec.EnableWrite && spec.ReadOnlyBash && !spec.AllowTestBash && !spec.EnableSubagents && !spec.EnableMCP
 }
@@ -724,13 +767,19 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 					}
 					if evt.ToolName == "bash" {
 						// µPi: Item 10/11 — interactive PTY bash sessions can send arbitrary input and mutate state.
-						if tty, _ := evt.Input["tty"].(bool); tty {
+						cmd, tty, errReason := parseReadOnlyBashInput(evt.Input)
+						if errReason != "" {
+							return extension.ToolCallEventResult{
+								Block:  true,
+								Reason: fmt.Sprintf("Subagent role %q is read-only: invalid bash call (%s).", roleSpec.Name, errReason),
+							}, nil
+						}
+						if tty {
 							return extension.ToolCallEventResult{
 								Block:  true,
 								Reason: fmt.Sprintf("Subagent role %q is read-only: interactive tty bash is disabled.", roleSpec.Name),
 							}, nil
 						}
-						cmd, _ := evt.Input["command"].(string)
 						if !IsSafeReadOnlyBash(cmd) {
 							return extension.ToolCallEventResult{
 								Block:  true,
@@ -739,8 +788,25 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 						}
 					}
 					if evt.ToolName == "bash_chain" {
-						rawSteps, ok := evt.Input["steps"].([]any)
-						if !ok || len(rawSteps) == 0 {
+						// Match steps, command, and on_fail with strings.EqualFold to align with Go json.Unmarshal Unicode case folding.
+						var (
+							stepsCount  int
+							rawStepsVal any
+						)
+						for k, v := range evt.Input {
+							if strings.EqualFold(strings.TrimSpace(k), "steps") {
+								stepsCount++
+								rawStepsVal = v
+							}
+						}
+						if stepsCount > 1 {
+							return extension.ToolCallEventResult{
+								Block:  true,
+								Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain has duplicate steps keys.", roleSpec.Name),
+							}, nil
+						}
+						rawSteps, ok := rawStepsVal.([]any)
+						if stepsCount == 0 || !ok || len(rawSteps) == 0 {
 							return extension.ToolCallEventResult{
 								Block:  true,
 								Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain steps could not be validated.", roleSpec.Name),
@@ -754,23 +820,54 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 									Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain step could not be validated.", roleSpec.Name),
 								}, nil
 							}
-							if rawCmd, exists := m["command"]; exists {
-								cmd, ok := rawCmd.(string)
-								if !ok || !IsSafeReadOnlyBash(cmd) {
-									return extension.ToolCallEventResult{
-										Block:  true,
-										Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash_chain command blocked (%s).", roleSpec.Name, oneLineSummary(fmt.Sprint(rawCmd), 80)),
-									}, nil
+							var (
+								cmdCount    int
+								cmdVal      any
+								onFailCount int
+							)
+							for k, v := range m {
+								trimmed := strings.TrimSpace(k)
+								switch {
+								case strings.EqualFold(trimmed, "command"):
+									cmdCount++
+									cmdVal = v
+									cmd, ok := v.(string)
+									if !ok || strings.TrimSpace(cmd) == "" || !IsSafeReadOnlyBash(cmd) {
+										return extension.ToolCallEventResult{
+											Block:  true,
+											Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash_chain command blocked (%s).", roleSpec.Name, oneLineSummary(fmt.Sprint(v), 80)),
+										}, nil
+									}
+								case strings.EqualFold(trimmed, "on_fail"):
+									onFailCount++
+									if v != nil {
+										onFail, ok := v.(string)
+										if !ok || (strings.TrimSpace(onFail) != "" && !IsSafeReadOnlyBash(onFail)) {
+											return extension.ToolCallEventResult{
+												Block:  true,
+												Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash_chain on_fail command blocked (%s).", roleSpec.Name, oneLineSummary(fmt.Sprint(v), 80)),
+											}, nil
+										}
+									}
 								}
 							}
-							if rawOnFail, exists := m["on_fail"]; exists && rawOnFail != nil {
-								onFail, ok := rawOnFail.(string)
-								if !ok || (strings.TrimSpace(onFail) != "" && !IsSafeReadOnlyBash(onFail)) {
-									return extension.ToolCallEventResult{
-										Block:  true,
-										Reason: fmt.Sprintf("Subagent role %q is read-only: mutating bash_chain on_fail command blocked (%s).", roleSpec.Name, oneLineSummary(fmt.Sprint(rawOnFail), 80)),
-									}, nil
-								}
+							if cmdCount == 0 || cmdVal == nil {
+								return extension.ToolCallEventResult{
+									Block:  true,
+									Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain step command is missing.", roleSpec.Name),
+								}, nil
+							}
+							if cmdCount > 1 {
+								return extension.ToolCallEventResult{
+									Block:  true,
+									Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain step has duplicate command keys.", roleSpec.Name),
+								}, nil
+							}
+							if onFailCount > 1 {
+								return extension.ToolCallEventResult{
+									Block:  true,
+									Reason: fmt.Sprintf("Subagent role %q is read-only: bash_chain step has duplicate on_fail keys.", roleSpec.Name),
+								}, nil
 							}
 						}
 					}
@@ -795,7 +892,24 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 						}, nil
 					}
 					if roleSpec.ReadOnlyBash && evt.ToolName == "bash" {
-						if tty, _ := evt.Input["tty"].(bool); tty {
+						ttyCount := 0
+						tty := false
+						ttyBad := false
+						for k, v := range evt.Input {
+							if strings.EqualFold(strings.TrimSpace(k), "tty") {
+								ttyCount++
+								if v == nil {
+									continue
+								}
+								b, ok := v.(bool)
+								if !ok {
+									ttyBad = true
+									continue
+								}
+								tty = b
+							}
+						}
+						if ttyCount > 1 || ttyBad || tty {
 							return extension.ToolCallEventResult{
 								Block:  true,
 								Reason: fmt.Sprintf("Subagent role %q is read-only: interactive tty bash is disabled.", roleSpec.Name),
@@ -1055,13 +1169,17 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	// so Dispose never leaks a child and a child can never slip under a terminal/closing parent (BugLedger f).
 	m.mu.Lock()
 	parentDead := false
+	parentSuppressed := false
+	parentKeepWT := false
 	if spec.ParentID != "" && !strings.EqualFold(spec.ParentID, jobs.RootAgentID) {
 		parent, ok := m.instances[spec.ParentID]
 		if !ok {
 			parentDead = true
 		} else {
 			parent.mu.Lock()
-			parentDead = parent.closed
+			parentSuppressed = parent.suppressParentNotify
+			parentKeepWT = parent.keepWorktree
+			parentDead = parent.closed || parent.killed || parentSuppressed
 			parent.mu.Unlock()
 		}
 	}
@@ -1073,6 +1191,17 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 		}
 		slotReserved = false
 		m.mu.Unlock()
+		if parentDead && !parentSuppressed && spec.ParentID != "" && !strings.EqualFold(spec.ParentID, jobs.RootAgentID) && m.hub != nil {
+			parentSuppressed = m.hub.IsSilent(spec.ParentID)
+		}
+		if parentSuppressed && inst.handle != nil {
+			inst.handle.SetSilent()
+		}
+		if parentKeepWT {
+			inst.mu.Lock()
+			inst.keepWorktree = true
+			inst.mu.Unlock()
+		}
 		cancel()
 		_ = created.Session.Close()
 		childSvcs.Close()
@@ -1149,10 +1278,11 @@ func (m *Manager) cleanupFailedStart(inst *subagentInstance, err error) {
 	inst.mu.Lock()
 	wtPath := inst.worktreePath
 	wtBranch := inst.worktreeBranch
+	keepWT := inst.keepWorktree
 	inst.closed = true
 	inst.running = false
 	inst.mu.Unlock()
-	if wtPath != "" || wtBranch != "" {
+	if !keepWT && (wtPath != "" || wtBranch != "") {
 		RemoveWorktree(context.Background(), inst.repoCWD, wtPath, wtBranch)
 	}
 	if inst.handle != nil {
@@ -1251,7 +1381,28 @@ func (m *Manager) collectDescendants(rootID string) []string {
 // killTree terminates inst id and all of its descendants without re-entering m.hub.Kill(id).
 // Used as the JobSpec.Kill callback so killing via TUI Hub or Desktop KillJob cascades cleanly.
 func (m *Manager) killTree(id string) {
+	parentSuppressed := false
+	parentKeepWT := false
+	if inst := m.lookup(id); inst != nil {
+		inst.mu.Lock()
+		parentSuppressed = inst.suppressParentNotify
+		parentKeepWT = inst.keepWorktree
+		inst.mu.Unlock()
+	}
 	for _, cid := range m.collectDescendants(id) {
+		if parentSuppressed {
+			m.hub.SetSilent(cid)
+		}
+		if cinst := m.lookup(cid); cinst != nil && (parentSuppressed || parentKeepWT) {
+			cinst.mu.Lock()
+			if parentSuppressed {
+				cinst.suppressParentNotify = true
+			}
+			if parentKeepWT {
+				cinst.keepWorktree = true
+			}
+			cinst.mu.Unlock()
+		}
 		m.hub.Kill(cid)
 	}
 	if inst := m.lookup(id); inst != nil {
@@ -1268,6 +1419,111 @@ func (m *Manager) Kill(id string) bool {
 		m.hub.Kill(cid)
 	}
 	return m.hub.Kill(id)
+}
+
+// silentDrainOwner is a sentinel owner ID that matches no real subagent so
+// WaitAndTakeUnreportedScoped claims only the job IDs explicitly listed in scope.
+const silentDrainOwner = "__silent_kill__"
+
+// drainHubReports marks pending or unreported terminal hub reports for ids as already
+// reported so the root session's JobReporter cannot wake a turn for them.
+func (m *Manager) drainHubReports(ids []string) {
+	if m == nil || m.hub == nil || len(ids) == 0 {
+		return
+	}
+	scope := make(jobs.JobScope, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			scope[id] = true
+		}
+	}
+	if len(scope) == 0 {
+		return
+	}
+	_, _ = m.hub.WaitAndTakeUnreportedScoped(context.Background(), 0, jobs.ReportedMessage, silentDrainOwner, scope)
+}
+
+func (m *Manager) killSilentIDs(ids []string, preserveWorktrees bool) error {
+	if m == nil || m.hub == nil {
+		return errors.New("subagent manager is not initialized")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var waitChs []chan struct{}
+	for _, id := range ids {
+		// Permanently silence on the hub before setting suppressParentNotify, draining,
+		// or canceling so an in-flight NotifyParent/SendMessage cannot reopen a report.
+		m.hub.SetSilent(id)
+		if inst := m.lookup(id); inst != nil {
+			inst.mu.Lock()
+			inst.suppressParentNotify = true
+			if preserveWorktrees {
+				inst.keepWorktree = true
+			}
+			done := inst.done
+			inst.mu.Unlock()
+			if done != nil {
+				waitChs = append(waitChs, done)
+			}
+		}
+	}
+	// Drain any pre-existing PendingReport or already-terminal report before canceling.
+	m.drainHubReports(ids)
+	for _, id := range ids {
+		m.hub.Kill(id)
+	}
+	if len(waitChs) > 0 {
+		timer := time.NewTimer(3 * time.Second)
+		for _, ch := range waitChs {
+			select {
+			case <-ch:
+			case <-timer.C:
+				goto drainedWait
+			}
+		}
+	drainedWait:
+		timer.Stop()
+	}
+	// Drain again now that runLoop defers have transitioned killed jobs to StatusKilled.
+	m.drainHubReports(ids)
+	return nil
+}
+
+// KillSilent terminates subagent id and all of its descendants without waking the parent
+// session or leaving unreported hub/job reports behind.
+// µPi: C0 — used by /teamwork stop and /swarm stop.
+func (m *Manager) KillSilent(id string) error {
+	if m == nil || m.hub == nil {
+		return errors.New("subagent manager is not initialized")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("subagent id is required")
+	}
+	descendants := m.collectDescendants(id)
+	allIDs := make([]string, 0, len(descendants)+1)
+	allIDs = append(allIDs, descendants...)
+	allIDs = append(allIDs, id)
+	return m.killSilentIDs(allIDs, false)
+}
+
+// KillPreservingWorktreesSilent terminates subagent id and all of its descendants while
+// preserving their git worktrees and suppressing parent wake-up notifications.
+// µPi: C0 — used by /teamwork pause and /swarm pause.
+func (m *Manager) KillPreservingWorktreesSilent(id string) error {
+	if m == nil || m.hub == nil {
+		return errors.New("subagent manager is not initialized")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("subagent id is required")
+	}
+	descendants := m.collectDescendants(id)
+	allIDs := make([]string, 0, len(descendants)+1)
+	allIDs = append(allIDs, descendants...)
+	allIDs = append(allIDs, id)
+	return m.killSilentIDs(allIDs, true)
 }
 
 // KillPreservingWorktrees terminates subagent id and all of its descendants while marking
@@ -1649,7 +1905,6 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		if tail == "" && inst.lastErr != "" {
 			tail = inst.lastErr
 		}
-		keepWT := inst.keepWorktree
 		wtPath := inst.worktreePath
 		wtBranch := inst.worktreeBranch
 		if inst.turnWaiter != nil {
@@ -1682,6 +1937,10 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		if inst.svcs != nil {
 			inst.svcs.Close()
 		}
+		// Re-read keepWorktree right before removal so a late KillPreservingWorktreesSilent / PreserveWorktree cannot lose its worktree.
+		inst.mu.Lock()
+		keepWT := inst.keepWorktree
+		inst.mu.Unlock()
 		if !keepWT && (wtPath != "" || wtBranch != "") {
 			RemoveWorktree(context.Background(), inst.repoCWD, wtPath, wtBranch)
 		}
@@ -1689,7 +1948,15 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		if wasKilled {
 			finalStatus = jobs.StatusKilled
 		}
-		inst.handle.End(finalStatus, nil, tail)
+		inst.mu.Lock()
+		suppressed := inst.suppressParentNotify
+		inst.mu.Unlock()
+		if suppressed {
+			inst.handle.EndSilent(finalStatus, nil, tail)
+			inst.mgr.drainHubReports([]string{inst.id})
+		} else {
+			inst.handle.End(finalStatus, nil, tail)
+		}
 
 		inst.mgr.mu.Lock()
 		delete(inst.mgr.instances, inst.id)
@@ -1698,7 +1965,7 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		close(inst.done)
 	}()
 
-	runPrompt := func(promptText string, notifyOnFinish bool) {
+	runPrompt := func(promptText string, notifyOnFinish bool) bool {
 		inst.mu.Lock()
 		inst.running = true
 		inst.inFlightTools = 0
@@ -1729,6 +1996,7 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			reply = inst.verdict.report()
 		}
 		inst.lastOutput = reply
+		suppressed := inst.suppressParentNotify
 		if inst.turnWaiter != nil {
 			select {
 			case <-inst.turnWaiter:
@@ -1738,8 +2006,8 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		}
 		inst.mu.Unlock()
 
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() != nil || suppressed {
+			return false
 		}
 
 		if turnErr != "" {
@@ -1760,6 +2028,12 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 
 		// µPi: always notify parent on turn completion even when the worker ended with tool calls
 		// and empty final text so parent orchestrators never stall waiting for a silent worker.
+		inst.mu.Lock()
+		suppressed = inst.suppressParentNotify
+		inst.mu.Unlock()
+		if suppressed {
+			return false
+		}
 		if notifyOnFinish && !inst.silentParent {
 			reportBody := reply
 			if reportBody == "" && turnErr != "" {
@@ -1781,9 +2055,12 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 				_, _ = inst.mgr.hub.SendMessage(inst.id, inst.parentID, reportBody)
 			}
 		}
+		return true
 	}
 
-	runPrompt(initialPrompt, true)
+	if !runPrompt(initialPrompt, true) {
+		return
+	}
 
 	// One-shot actors (e.g. internal verifiers and challengers) exit cleanly after Turn 1.
 	if inst.oneShot {
@@ -1797,7 +2074,17 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 	idleTimer := time.NewTimer(idleTTL)
 	defer idleTimer.Stop()
 
+	isSuppressed := func() bool {
+		inst.mu.Lock()
+		s := inst.suppressParentNotify
+		inst.mu.Unlock()
+		return s
+	}
+
 	for {
+		if isSuppressed() {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -1807,20 +2094,25 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			if inst.mgr.tryCloseOnIdle(inst) {
 				return
 			}
+			if isSuppressed() {
+				return
+			}
 			// Either an active descendant exists or a message is already queued in inst.inbox.
 			select {
 			case msg := <-inst.inbox:
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || isSuppressed() {
 					return
 				}
 				formatted := hubMessageText(msg)
-				runPrompt(formatted, true)
+				if !runPrompt(formatted, true) {
+					return
+				}
 				idleTimer.Reset(idleTTL)
 			default:
 				idleTimer.Reset(idleTTL)
 			}
 		case msg := <-inst.inbox:
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || isSuppressed() {
 				return
 			}
 			if !idleTimer.Stop() {
@@ -1830,7 +2122,9 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 				}
 			}
 			formatted := hubMessageText(msg)
-			runPrompt(formatted, true)
+			if !runPrompt(formatted, true) {
+				return
+			}
 			idleTimer.Reset(idleTTL)
 		}
 	}

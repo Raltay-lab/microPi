@@ -91,10 +91,19 @@ func highestThinkingLevel(levels []ai.ModelThinkingLevel) ai.ModelThinkingLevel 
 	return ""
 }
 
+func isDeepCriticExemptMode(mode string) bool {
+	switch mode {
+	case "goal", "swarm", "teamwork", "autoresearch":
+		return true
+	default:
+		return false
+	}
+}
+
 func (c *Controller) deepContextMessage() string {
 	c.mu.Lock()
 	active := c.deepReasoning
-	inActiveGoal := c.activeMode == "goal" && c.goal != nil && c.goal.snap.Active
+	inActiveWorkflow := isDeepCriticExemptMode(c.activeMode)
 	if active {
 		c.deepCriticDone = false
 		c.deepPhase = "analyzing"
@@ -104,7 +113,7 @@ func (c *Controller) deepContextMessage() string {
 		return ""
 	}
 	c.notify()
-	if c.config().Deep.CriticEnabled() && !inActiveGoal {
+	if c.config().Deep.CriticEnabled() && !inActiveWorkflow {
 		return deepReasoningPrompt + deepReasoningCriticLine
 	}
 	return deepReasoningPrompt
@@ -144,7 +153,7 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 	active := c.deepReasoning
 	criticDone := c.deepCriticDone
 	singleShot := c.deepSingleShot
-	inActiveGoal := c.activeMode == "goal" && c.goal != nil && c.goal.snap.Active
+	inActiveWorkflow := isDeepCriticExemptMode(c.activeMode)
 	c.mu.Unlock()
 
 	if !active {
@@ -156,8 +165,8 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 		}
 		return extension.AgentBeforeSettleEventResult{}, false
 	}
-	// Skip the challenger critic on intermediate /goal rounds; /goal has its own verifier gate.
-	if inActiveGoal {
+	// Skip the challenger critic while an autonomous workflow mode (goal, swarm, teamwork, autoresearch) is active.
+	if inActiveWorkflow {
 		return extension.AgentBeforeSettleEventResult{}, false
 	}
 
@@ -193,7 +202,7 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 				})
 				if err == nil && res.Verdict.Failed() {
 					c.mu.Lock()
-					stillDeep := !c.disposed && c.deepReasoning && !(c.activeMode == "goal" && c.goal != nil && c.goal.snap.Active)
+					stillDeep := !c.disposed && c.deepReasoning && !isDeepCriticExemptMode(c.activeMode)
 					if stillDeep {
 						c.deepPhase = "refining"
 					}

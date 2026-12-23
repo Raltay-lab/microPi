@@ -10,7 +10,7 @@ import (
 
 // Ports microPi packages/ai/test/melious-models.test.ts.
 
-func meliousRefreshAgainst(t *testing.T, body string, status int) []AnyModel {
+func meliousRefreshAgainstErr(t *testing.T, body string, status int) ([]AnyModel, error) {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" || r.URL.Query().Get("include_meta") != "true" || r.Header.Get("Authorization") != "Bearer sk-mel-test" {
@@ -20,7 +20,12 @@ func meliousRefreshAgainst(t *testing.T, body string, status int) []AnyModel {
 		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(server.Close)
-	models, err := fetchMeliousModels(RefreshModelsContext{Credential: &Credential{Type: CredentialAPIKey, Key: "sk-mel-test"}, Signal: context.Background(), BaseURL: server.URL + "/v1/"})
+	return fetchMeliousModels(RefreshModelsContext{Credential: &Credential{Type: CredentialAPIKey, Key: "sk-mel-test"}, Signal: context.Background(), BaseURL: server.URL + "/v1/"})
+}
+
+func meliousRefreshAgainst(t *testing.T, body string, status int) []AnyModel {
+	t.Helper()
+	models, err := meliousRefreshAgainstErr(t, body, status)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,14 +73,14 @@ func TestMeliousLiveCatalogAppliesPricingAndImageInput(t *testing.T) {
 }
 
 func TestMeliousLiveCatalogKeepsTheStaticCatalogOnABadList(t *testing.T) {
-	if models := meliousRefreshAgainst(t, "<html>bad gateway</html>", http.StatusOK); models != nil {
-		t.Fatalf("a list that is not JSON gave %d models", len(models))
+	if models, err := meliousRefreshAgainstErr(t, "<html>bad gateway</html>", http.StatusOK); err == nil || models != nil {
+		t.Fatalf("a list that is not JSON gave models=%d err=%v, want nil and error", len(models), err)
 	}
-	if models := meliousRefreshAgainst(t, `{"data":[]}`, http.StatusOK); models != nil {
-		t.Fatalf("an empty list gave %d models", len(models))
+	if models, err := meliousRefreshAgainstErr(t, `{"data":[]}`, http.StatusOK); err != nil || models != nil {
+		t.Fatalf("an empty list gave models=%d err=%v, want nil, nil", len(models), err)
 	}
-	if models := meliousRefreshAgainst(t, `{"data":[{"id":"x"}]}`, http.StatusUnauthorized); models != nil {
-		t.Fatalf("a 401 gave %d models", len(models))
+	if models, err := meliousRefreshAgainstErr(t, `{"data":[{"id":"x"}]}`, http.StatusUnauthorized); err == nil || models != nil {
+		t.Fatalf("a 401 gave models=%d err=%v, want nil and error", len(models), err)
 	}
 }
 

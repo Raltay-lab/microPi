@@ -72,7 +72,7 @@ func TestShellStateCDPersistence(t *testing.T) {
 	if res2.IsError {
 		t.Fatalf("call 2 error: %s", res2.Text())
 	}
-	wantFooter2 := "[Current working directory: " + sub + "]"
+	wantFooter2 := "[Current working directory: " + sub + " (foreground bash only; read/edit/write/search use the session root)]"
 	if !strings.Contains(res2.Text(), wantFooter2) {
 		t.Fatalf("call 2 missing footer %q in %q", wantFooter2, res2.Text())
 	}
@@ -95,7 +95,7 @@ func TestShellStateCDPersistence(t *testing.T) {
 	if !strings.HasPrefix(res4.Text(), parentDir) {
 		t.Fatalf("call 4 output = %q, want prefix %q", res4.Text(), parentDir)
 	}
-	if !strings.Contains(res4.Text(), "[Current working directory: "+parentDir+"]") {
+	if !strings.Contains(res4.Text(), "[Current working directory: "+parentDir+" (foreground bash only; read/edit/write/search use the session root)]") {
 		t.Fatalf("call 4 missing parent footer: %q", res4.Text())
 	}
 
@@ -104,7 +104,7 @@ func TestShellStateCDPersistence(t *testing.T) {
 	if res5.IsError {
 		t.Fatalf("call 5 error: %s", res5.Text())
 	}
-	if !strings.Contains(res5.Text(), "[Current working directory: "+root+"]") {
+	if !strings.Contains(res5.Text(), "[Current working directory: "+root+" (foreground bash only; read/edit/write/search use the session root)]") {
 		t.Fatalf("call 5 should report returning to root: %q", res5.Text())
 	}
 

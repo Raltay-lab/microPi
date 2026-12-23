@@ -104,12 +104,11 @@ func TestRegisteredToolPromptContributions(t *testing.T) {
 				wantTools = "<tools>\n" + wantTools + "\n\nAdditional tools may be available.\n</tools>"
 				// µPi: microPi's ordered-calls rule (when tools are active) and automatic-messages rule.
 				if len(session.ActiveToolNames()) > 0 {
-					wantRules += "- Put calls that need no answer in between into one response: they run in order, so all edits for a fix and the command that tests them go together\n"
+					wantRules += "- Batch independent calls (multiple reads/searches, or edits + the command that tests them) into one response — they run in order\n"
 				}
 				wantRules += "- Treat [Automatic µPi message: ...] as harness notices, not user input (act on them without chatting back). Treat [Message from agent ...] as messages from other agents: act on them and reply when appropriate.\n"
-				wantRules += "- Work autonomously until the request is complete and verified; do not stop mid-task with status prose or follow-ups unless you need user input or are yielding for active background jobs or subagents.\n"
-				wantRules += "- Never weaken, skip, or game tests, evals, or acceptance criteria; verify with concrete evidence proportional to the task, stop once confirmed, and state real blockers honestly instead of shortcutting.\n"
 				wantRules += "- Keep reasoning focused on solving the problem and planning tool calls; do not draft your final reply verbatim inside thinking — write it directly in your response.\n"
+				wantRules += "- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them\n"
 				wantRules = "<rules>\n" + wantRules + "- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>"
 				if sections["tools"] != wantTools || sections["rules"] != wantRules {
 					t.Fatalf("tools:\n%s\nrules:\n%s\nwant:\n%s\n%s", sections["tools"], sections["rules"], wantTools, wantRules)

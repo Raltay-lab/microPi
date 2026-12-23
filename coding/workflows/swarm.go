@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,7 +29,8 @@ You are coordinating a flat, high-parallelism /swarm run:
 1. Split the immutable Original Objective into N independent, self-contained work units (each with a clear scope and output format). Do NOT narrow scope or omit requested parts.
 2. Dispatch them in one batch via swarm_dispatch (bounded concurrency and automatic wave queueing are handled by the harness). Workers can share discoveries, contracts, and warnings via board_post and board_read.
 3. Do NOT poll swarm_status in a loop — wait for the single automatic wave-completion message from "swarm".
-4. Once all units finish with zero failures, call swarm_collect to gather every unit's result and board notes, then pass synthesis to swarm_collect (which runs an independent Swarm Auditor before concluding the swarm).`
+4. Once all units finish with zero failures, call swarm_collect to gather every unit's result and board notes, then pass synthesis to swarm_collect (which runs an independent Swarm Auditor before concluding the swarm).
+5. Work autonomously until every requirement is complete and verified with concrete evidence; never weaken, skip, or game tests, evals, or acceptance criteria, and state real blockers honestly.`
 
 	swarmInvokeRetryBackoff = time.Second
 )
@@ -75,6 +77,7 @@ type swarmState struct {
 	schedDone         chan struct{}
 	notified          bool
 	settleNudges      int
+	nextBoardNoteNum  int
 	nextRetryAt       map[string]time.Time
 }
 
@@ -322,7 +325,7 @@ func (c *Controller) stopSwarm(reason string) {
 		if mgr := subagents.ForSession(c.sess); mgr != nil {
 			for _, id := range runningWorkers {
 				mgr.PreserveWorktree(id, false)
-				mgr.Kill(id)
+				_ = mgr.KillSilent(id)
 			}
 		}
 		for _, wt := range orphanedWorktrees {
@@ -387,7 +390,7 @@ func (c *Controller) pauseSwarm(reason string) error {
 
 	if mgr != nil {
 		for _, id := range runningWorkers {
-			mgr.KillPreservingWorktrees(id)
+			_ = mgr.KillPreservingWorktreesSilent(id)
 		}
 	}
 	c.syncActiveWorkflowTools()
@@ -528,6 +531,29 @@ func (c *Controller) ensureSwarmSchedulerRunning() context.Context {
 	return ctx
 }
 
+// effectiveSwarmConcurrency clamps requested swarm concurrency to [0, hardCap] and unitCount,
+// treating requested == 0 as hardCap before clamping to unitCount.
+func effectiveSwarmConcurrency(requested, unitCount, hardCap uint32) uint32 {
+	if unitCount == 0 {
+		return 0
+	}
+	if requested == 0 || (hardCap > 0 && requested > hardCap) {
+		if hardCap > unitCount {
+			return unitCount
+		}
+		return hardCap
+	}
+	if requested > unitCount {
+		return unitCount
+	}
+	return requested
+}
+
+// canRetryUnit reports whether a unit with attempts retries so far may be retried under maxRetries.
+func canRetryUnit(attempts, maxRetries uint32) bool {
+	return attempts < maxRetries
+}
+
 // swarmTick reconciles running swarm workers against the job hub, captures completed results,
 // retries failed units up to MaxRetries, and dispatches queued pending units up to MaxConcurrent.
 // Serialized by c.swarmTickMu and merges updates back by unit ID so concurrent swarm_dispatch /
@@ -564,21 +590,39 @@ func (c *Controller) swarmTick(ctx context.Context) bool {
 	}
 	c.mu.Unlock()
 
-	if maxConcurrent <= 0 {
-		maxConcurrent = DefaultSwarmMaxConcurrent
+	clampNonNegUint32 := func(n int) uint32 {
+		if n <= 0 {
+			return 0
+		}
+		if uint64(n) > math.MaxUint32 {
+			return math.MaxUint32
+		}
+		return uint32(n)
 	}
+	var reqConc, hardCap uint32
+	if maxConcurrent > 0 {
+		reqConc = clampNonNegUint32(maxConcurrent)
+	} else {
+		hardCap = DefaultSwarmMaxConcurrent
+	}
+	maxConcurrent = int(effectiveSwarmConcurrency(reqConc, clampNonNegUint32(len(unitsSnap)), hardCap))
 
 	updates := make(map[string]SwarmUnit)
 	newRetryAfter := make(map[string]time.Time)
 	clearRetryAfter := make(map[string]struct{})
 	now := time.Now().UTC()
 
-	failOrRetryUnit := func(u *SwarmUnit, errMsg string) {
-		if u.Retries < maxRetries {
+	failOrRetryUnit := func(u *SwarmUnit, errMsg string, clearWorktree bool) {
+		attempts := clampNonNegUint32(u.Retries)
+		maxRet := clampNonNegUint32(maxRetries)
+		if canRetryUnit(attempts, maxRet) {
 			u.Retries++
 			u.Status = "pending"
 			u.WorkerID = ""
-			u.WorktreeBranch = ""
+			if clearWorktree {
+				u.WorktreePath = ""
+				u.WorktreeBranch = ""
+			}
 			u.Error = errMsg
 			backoffUntil := now.Add(swarmInvokeRetryBackoff)
 			newRetryAfter[u.ID] = backoffUntil
@@ -587,7 +631,10 @@ func (c *Controller) swarmTick(ctx context.Context) bool {
 		} else {
 			u.Status = "failed"
 			u.WorkerID = ""
-			u.WorktreeBranch = ""
+			if clearWorktree {
+				u.WorktreePath = ""
+				u.WorktreeBranch = ""
+			}
 			u.Error = errMsg
 			u.CompletedAt = &now
 			clearRetryAfter[u.ID] = struct{}{}
@@ -622,7 +669,7 @@ func (c *Controller) swarmTick(ctx context.Context) bool {
 				}
 				mgr.PreserveWorktree(u.WorkerID, false)
 				mgr.Kill(u.WorkerID)
-				failOrRetryUnit(u, errMsg)
+				failOrRetryUnit(u, errMsg, true)
 				continue
 			}
 			summary := extractLastAssistantText(c.sess.BackgroundJobs().Transcript(u.WorkerID))
@@ -650,7 +697,7 @@ func (c *Controller) swarmTick(ctx context.Context) bool {
 				errMsg = "worker ended with status " + string(job.Status)
 			}
 			mgr.PreserveWorktree(u.WorkerID, false)
-			failOrRetryUnit(u, errMsg)
+			failOrRetryUnit(u, errMsg, true)
 		}
 	}
 
@@ -701,7 +748,7 @@ func (c *Controller) swarmTick(ctx context.Context) bool {
 				retryAfter[u.ID] = newRetryAfter[u.ID]
 				break
 			}
-			failOrRetryUnit(u, err.Error())
+			failOrRetryUnit(u, err.Error(), false)
 			continue
 		}
 		// Guard against shutdown/stop/replacement racing with mgr.Invoke: kill orphaned worker immediately (B3).
@@ -710,7 +757,7 @@ func (c *Controller) swarmTick(ctx context.Context) bool {
 		c.mu.Unlock()
 		if !stillActive {
 			mgr.PreserveWorktree(res.ID, false)
-			mgr.Kill(res.ID)
+			_ = mgr.KillSilent(res.ID)
 			return true
 		}
 		if priorWTPath != "" && priorWTPath != res.WorktreePath && c.sess != nil {
@@ -1326,23 +1373,62 @@ func (c *Controller) retrySwarmUnits(unitID string) int {
 			break
 		}
 	}
+	var prevMode string
 	needDeactivate := hasMatch && c.activeMode != "" && c.activeMode != "swarm"
+	if needDeactivate {
+		prevMode = c.activeMode
+	}
 	c.mu.Unlock()
 
 	if !hasMatch {
 		return 0
 	}
+	deactivatedMode := ""
 	if needDeactivate {
+		deactivatedMode = prevMode
 		c.deactivateOtherModes("swarm")
 	}
+	c.ensureTeamworkChildToolsRegistered()
 
 	requeued := 0
 	reactivated := false
-	c.mu.Lock()
-	if !c.disposed && c.swarm != nil {
+	for {
+		c.mu.Lock()
+		if c.disposed || c.swarm == nil {
+			c.mu.Unlock()
+			return 0
+		}
+		if deactivatedMode != "" && c.activeMode == deactivatedMode {
+			c.mu.Unlock()
+			return 0
+		}
+		hasMatch = false
+		for _, u := range c.swarm.board.Units {
+			if u.Status == "failed" && (targetID == "" || u.ID == targetID) {
+				hasMatch = true
+				break
+			}
+		}
+		if !hasMatch {
+			c.mu.Unlock()
+			return 0
+		}
+		if c.activeMode != "" && c.activeMode != "swarm" {
+			prevMode := c.activeMode
+			deactivatedMode = prevMode
+			c.mu.Unlock()
+			c.deactivateOtherModes("swarm")
+			continue
+		}
+		deactivatedMode = ""
 		if c.swarm.nextRetryAt == nil {
 			c.swarm.nextRetryAt = make(map[string]time.Time)
 		}
+		type staleWT struct {
+			path   string
+			branch string
+		}
+		var staleWorktrees []staleWT
 		for i := range c.swarm.board.Units {
 			u := &c.swarm.board.Units[i]
 			if u.Status != "failed" {
@@ -1351,9 +1437,15 @@ func (c *Controller) retrySwarmUnits(unitID string) int {
 			if targetID != "" && u.ID != targetID {
 				continue
 			}
+			if u.WorktreePath != "" || u.WorktreeBranch != "" {
+				staleWorktrees = append(staleWorktrees, staleWT{path: u.WorktreePath, branch: u.WorktreeBranch})
+			}
 			u.Status = "pending"
 			u.WorkerID = ""
+			u.WorktreePath = ""
+			u.WorktreeBranch = ""
 			u.Error = ""
+			u.StartedAt = nil
 			u.CompletedAt = nil
 			u.Retries = 0
 			delete(c.swarm.nextRetryAt, u.ID)
@@ -1367,10 +1459,18 @@ func (c *Controller) retrySwarmUnits(unitID string) int {
 				reactivated = true
 			}
 			c.swarm.notified = false
+			c.swarm.settleNudges = 0
 			c.persistSwarmLocked()
 		}
+		c.mu.Unlock()
+		if c.sess != nil {
+			cwd := c.sess.CWD()
+			for _, wt := range staleWorktrees {
+				subagents.RemoveWorktree(context.Background(), cwd, wt.path, wt.branch)
+			}
+		}
+		break
 	}
-	c.mu.Unlock()
 
 	if requeued > 0 {
 		if reactivated {

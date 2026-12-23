@@ -123,3 +123,26 @@ func TestTruncateToVisualLinesWithAZeroLimitFollowsSliceMinusZero(t *testing.T) 
 		t.Fatalf("keep start: %d lines, %d skipped; want 0 and 3", len(start.VisualLines), start.SkippedCount)
 	}
 }
+
+func TestTruncateToVisualLinesClampsNegativeLimit(t *testing.T) {
+	end := TruncateToVisualLinesKeeping("a\nb\nc", -5, 20, 0, VisualKeepEnd)
+	if len(end.VisualLines) != 3 || end.SkippedCount != 3 {
+		t.Fatalf("keep end negative limit: %d lines, %d skipped; want 3 and 3", len(end.VisualLines), end.SkippedCount)
+	}
+	start := TruncateToVisualLinesKeeping("a\nb\nc", -5, 20, 0, VisualKeepStart)
+	if len(start.VisualLines) != 0 || start.SkippedCount != 3 {
+		t.Fatalf("keep start negative limit: %d lines, %d skipped; want 0 and 3", len(start.VisualLines), start.SkippedCount)
+	}
+	if got := visualTruncateKeepCount(3, 5); got != 3 {
+		t.Fatalf("visualTruncateKeepCount(3, 5) = %d, want 3", got)
+	}
+	if got := visualTruncateKeepCount(5, 3); got != 3 {
+		t.Fatalf("visualTruncateKeepCount(5, 3) = %d, want 3", got)
+	}
+	if got := visualTruncateSkipped(3, 5); got != 0 {
+		t.Fatalf("visualTruncateSkipped(3, 5) = %d, want 0", got)
+	}
+	if got := visualTruncateSkipped(5, 3); got != 2 {
+		t.Fatalf("visualTruncateSkipped(5, 3) = %d, want 2", got)
+	}
+}

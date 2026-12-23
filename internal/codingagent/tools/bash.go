@@ -94,7 +94,7 @@ func (t *BashTool) schema(borrow bool) ai.ToolSchema {
 	}
 	descriptionExtra := ""
 	if t.ShellState != nil {
-		descriptionExtra = " Working directory and shell state persist across foreground calls."
+		descriptionExtra = " Working directory and shell state persist across foreground calls. Applies only to foreground bash calls, not read/edit/write/search tools."
 	}
 	return shellToolSchemaWithOptions("bash", "bash", guidelines, autoBG, true, t.PTY != nil, descriptionExtra, borrow)
 }
@@ -105,6 +105,17 @@ func (t *BashTool) autoBackgroundSeconds() float64 {
 		return 0
 	}
 	return autoBackgroundSeconds()
+}
+
+// clampPositiveDuration returns fallback when val is 0, else val capped at maxCap when maxCap > 0.
+func clampPositiveDuration(val, fallback, maxCap uint64) uint64 {
+	if val == 0 {
+		return fallback
+	}
+	if maxCap > 0 && val > maxCap {
+		return maxCap
+	}
+	return val
 }
 
 // PrepareArguments implements agent.ArgumentPreparer: Claude Code's run_in_background and Qwen Code's is_background

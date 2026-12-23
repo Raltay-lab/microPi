@@ -69,8 +69,16 @@ func TestPowerShellToolSchema(t *testing.T) {
 	if s.Description != wantDescription {
 		t.Errorf("description = %q\nwant %q", s.Description, wantDescription)
 	}
-	if want := (&BashTool{}).Schema(); !jsonEqual(t, s.Parameters, want.Parameters) {
-		t.Errorf("parameters = %v, want bash's %v", s.Parameters, want.Parameters)
+	// PowerShell does not support background jobs, so its schema omits bash's `background` parameter.
+	props, _ := s.Parameters["properties"].(map[string]any)
+	if _, hasBG := props["background"]; hasBG {
+		t.Errorf("powershell schema unexpectedly advertises background: %v", props)
+	}
+	if _, hasCmd := props["command"]; !hasCmd {
+		t.Errorf("powershell schema missing command property: %v", props)
+	}
+	if _, hasTimeout := props["timeout"]; !hasTimeout {
+		t.Errorf("powershell schema missing timeout property: %v", props)
 	}
 	if cs := s.ConstrainedSampling; cs == nil || cs.Type != "json_schema" || cs.Strict != "prefer" || !jsonEqual(t, cs, &ai.ConstrainedSamplingConfig{Type: "json_schema", Strict: "prefer"}) {
 		t.Errorf("constrained sampling = %+v, want json_schema/prefer", s.ConstrainedSampling)
@@ -283,11 +291,11 @@ func TestShellToolPreservesTruncationSnapshot(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Remove(d.FullOutputPath) })
 	tr := d.Truncation
-	// µPi: the 32 KB shell limit cuts by bytes; the first 40 lines (840 bytes) are kept before the 1520-line tail.
-	if !tr.Truncated || tr.TotalLines != 12000 || tr.TotalBytes != 252000 || tr.OutputLines != 1560 || tr.TruncatedBy != "bytes" {
+	// µPi: the 16 KB shell limit cuts by bytes; the first 40 lines (840 bytes) are kept before the tail.
+	if !tr.Truncated || tr.TotalLines != 12000 || tr.TotalBytes != 252000 || tr.OutputLines != 780 || tr.TruncatedBy != "bytes" {
 		t.Fatalf("snapshot = %+v", *tr)
 	}
-	if !strings.Contains(res.Text(), "[Showing lines 1-40 and 10481-12000 of 12000 (32.0KB limit). Full output:") {
+	if !strings.Contains(res.Text(), "[Showing lines 1-40 and 11261-12000 of 12000 (16.0KB limit). Full output:") {
 		t.Fatalf("missing whole-stream footer: %q", res.Text()[len(res.Text())-200:])
 	}
 }

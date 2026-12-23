@@ -42,7 +42,7 @@ func DefaultToolSnippets() map[string]string {
 		"find":           "Find files by glob pattern (respects .gitignore)",
 		"ls":             "List directory contents",
 		"project_search": "Find definitions (functions, classes) and doc sections by name or keywords; returns path:lines",
-		"wait":           "Wait for a background job to end",
+		"wait":           "Wait for background jobs or subagents to finish",
 		"write_stdin":    "Send input to or poll a running interactive PTY session",
 	}
 }

@@ -1,13 +1,16 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,17 +24,55 @@ import (
 
 // ─── Write Tool ───────────────────────────────────────────────────────────────
 
-const writeRefusalMaxChars = 30000
+const (
+	writeRefusalMaxChars         = 30000
+	writeRefusalMaxFileBytes     = 5 << 20
+	writeRefusalBinaryProbeBytes = 8 * 1024
+)
 
-func unreadWriteRefusal(path, existing string) string {
-	runes := []rune(existing)
-	shown := existing
-	cut := ""
-	if len(runes) > writeRefusalMaxChars {
-		shown = string(runes[:writeRefusalMaxChars])
-		cut = fmt.Sprintf("\n[cut at %d of %d characters: read the rest if it matters]", writeRefusalMaxChars, len(runes))
+func isBinaryPrefix(data []byte) bool {
+	if len(data) > writeRefusalBinaryProbeBytes {
+		data = data[:writeRefusalBinaryProbeBytes]
 	}
-	return fmt.Sprintf("Not written: %s exists and was not read, so writing would replace what is below unseen. It counts as read now: write again to replace it, or edit it.\n\n%s%s", path, shown, cut)
+	return bytes.IndexByte(data, 0) >= 0
+}
+
+func unreadWriteRefusal(path, existing string) (msg string, truncated bool) {
+	runes := []rune(existing)
+	if len(runes) > writeRefusalMaxChars {
+		shown := string(runes[:writeRefusalMaxChars])
+		return fmt.Sprintf("Not written: %s exists and was not read, and only the first %d of %d characters are shown below. Inspect it with read (using offset/limit for large files) before replacing it.\n\n%s\n[cut at %d of %d characters: read the rest with read using offset/limit]", path, writeRefusalMaxChars, len(runes), shown, writeRefusalMaxChars, len(runes)), true
+	}
+	return fmt.Sprintf("Not written: %s exists and was not read, so writing would replace what is below unseen. It counts as read now: write again to replace it, or edit it.\n\n%s", path, existing), false
+}
+
+func formatSize64(size int64) string {
+	switch {
+	case size < 1024:
+		return strconv.FormatInt(size, 10) + "B"
+	case size < 1024*1024:
+		scaled := int64((float64(size)/1024.0)*10 + 0.5)
+		return strconv.FormatInt(scaled/10, 10) + "." + string('0'+byte(scaled%10)) + "KB"
+	default:
+		scaled := int64((float64(size)/(1024.0*1024.0))*10 + 0.5)
+		return strconv.FormatInt(scaled/10, 10) + "." + string('0'+byte(scaled%10)) + "MB"
+	}
+}
+
+func unreadWriteBinaryRefusal(path string, size int64) string {
+	if size > writeRefusalMaxFileBytes {
+		return fmt.Sprintf("Not written: %s exists and was not read (binary file, %s exceeds the %s preview limit). Inspect it with read before replacing it.", path, formatSize64(size), formatSize64(writeRefusalMaxFileBytes))
+	}
+	return fmt.Sprintf("Not written: %s exists and was not read (binary file, %s). Inspect it with read before replacing it.", path, formatSize64(size))
+}
+
+func unreadWriteTooLargeRefusal(path string, size int64) string {
+	sizeStr := formatSize64(size)
+	limitStr := formatSize64(writeRefusalMaxFileBytes)
+	if sizeStr == limitStr {
+		sizeStr = fmt.Sprintf("%d bytes", size)
+	}
+	return fmt.Sprintf("Not written: %s exists and was not read (%s exceeds the %s preview limit). Inspect it with read (using offset/limit for large files) before replacing it.", path, sizeStr, limitStr)
 }
 
 type writeParams struct {
@@ -166,7 +207,7 @@ func (t *WriteTool) FileLockAccess(ctx context.Context, rawParams json.RawMessag
 	var p struct {
 		Path string `json:"path"`
 	}
-	if err := json.Unmarshal(NormalizeToolArguments(rawParams, FilePathAlias), &p); err != nil || strings.TrimSpace(p.Path) == "" {
+	if err := json.Unmarshal(NormalizeToolArguments(rawParams, ReadPathAliases), &p); err != nil || strings.TrimSpace(p.Path) == "" {
 		return agent.FileLockAccess{}, false
 	}
 	activeOps, isRemote := t.activeOperations()
@@ -189,9 +230,9 @@ func (t *WriteTool) FileLockAccess(ctx context.Context, rawParams json.RawMessag
 // tools before it in the batch started, as Pi runs their synchronous prefixes first.
 func (t *WriteTool) RegistersInFileMutationQueue() bool { return true }
 
-// PrepareArguments implements agent.ArgumentPreparer, normalizing file_path -> path.
+// PrepareArguments implements agent.ArgumentPreparer, normalizing file_path/absolute_path -> path.
 func (t *WriteTool) PrepareArguments(raw json.RawMessage) (json.RawMessage, error) {
-	return NormalizeToolArguments(raw, FilePathAlias), nil
+	return NormalizeToolArguments(raw, ReadPathAliases), nil
 }
 
 // ReserveMutationOrder implements agent.QueueOrderable: the parallel
@@ -209,7 +250,7 @@ func (t *WriteTool) ReserveMutationOrder(rawParams json.RawMessage) (*agent.Muta
 		return nil, false
 	}
 	var p writeReservation
-	if err := json.Unmarshal(NormalizeToolArguments(rawParams, FilePathAlias), &p); err != nil {
+	if err := json.Unmarshal(NormalizeToolArguments(rawParams, ReadPathAliases), &p); err != nil {
 		return nil, false
 	}
 	resolved, err := resolvePath(t.CWD, p.Path)
@@ -228,7 +269,7 @@ func (t *WriteTool) ReserveMutationOrder(rawParams json.RawMessage) (*agent.Muta
 // after each step.
 func (t *WriteTool) Execute(ctx context.Context, _ string, rawParams json.RawMessage, _ agent.ToolUpdateCallback) (agent.AgentToolResult, error) {
 	var p writeParams
-	if err := json.Unmarshal(NormalizeToolArguments(rawParams, FilePathAlias), &p); err != nil {
+	if err := json.Unmarshal(NormalizeToolArguments(rawParams, ReadPathAliases), &p); err != nil {
 		return agent.AgentToolResult{}, fmt.Errorf("write: invalid params: %w", err)
 	}
 	cwd, err := toolCWD(ctx, t.CWD)
@@ -270,20 +311,58 @@ func (t *WriteTool) Execute(ctx context.Context, _ string, rawParams json.RawMes
 					}
 					mtimeMs := float64(existingInfo.ModTime().UnixNano()) / 1e6
 					if !t.Tracker.StateTracker().HasBeenRead(trackPath) {
-						existingBytes, readErr := os.ReadFile(trackPath)
-						if ctx.Err() != nil {
-							failure = "Operation aborted"
-							return nil
-						}
-						if readErr == nil {
-							existing := string(existingBytes)
-							if !utf8.Valid(existingBytes) {
-								existing = string([]rune(existing))
+						if existingInfo.Size() > writeRefusalMaxFileBytes {
+							// µPi: cap unread-refusal reads so multi-GB files are not loaded into memory;
+							// probe the first 8 KiB so large binary files still report as binary.
+							// If opening/reading fails (e.g. EACCES or directory), fall through to AssertCanModifyExistingFile.
+							if f, openErr := os.Open(trackPath); openErr == nil {
+								probe, readErr := io.ReadAll(io.LimitReader(f, writeRefusalBinaryProbeBytes))
+								_ = f.Close()
+								if ctx.Err() != nil {
+									failure = "Operation aborted"
+									return nil
+								}
+								if readErr == nil {
+									reminder := t.Tracker.DiscoverNestedInstructions(trackPath, cwd)
+									if isBinaryPrefix(probe) {
+										failure = unreadWriteBinaryRefusal(p.Path, existingInfo.Size()) + reminder
+									} else {
+										failure = unreadWriteTooLargeRefusal(p.Path, existingInfo.Size()) + reminder
+									}
+									return nil
+								}
+							} else if ctx.Err() != nil {
+								failure = "Operation aborted"
+								return nil
 							}
-							// µPi: preserve nested instruction reminder returned on unread existing file refusal.
-							reminder := t.Tracker.OnFileRead(trackPath, existing, mtimeMs, cwd, existingBytes, true)
-							failure = unreadWriteRefusal(p.Path, existing) + reminder
-							return nil
+						} else {
+							existingBytes, readErr := os.ReadFile(trackPath)
+							if ctx.Err() != nil {
+								failure = "Operation aborted"
+								return nil
+							}
+							if readErr == nil {
+								if isBinaryPrefix(existingBytes) {
+									reminder := t.Tracker.DiscoverNestedInstructions(trackPath, cwd)
+									failure = unreadWriteBinaryRefusal(p.Path, existingInfo.Size()) + reminder
+									return nil
+								}
+								existing := string(existingBytes)
+								if !utf8.Valid(existingBytes) {
+									existing = string([]rune(existing))
+								}
+								msg, truncated := unreadWriteRefusal(p.Path, existing)
+								// µPi: preserve nested instruction reminder returned on unread existing file refusal;
+								// do not mark truncated previews as read so an immediate retry cannot overwrite unseen bytes.
+								var reminder string
+								if truncated {
+									reminder = t.Tracker.DiscoverNestedInstructions(trackPath, cwd)
+								} else {
+									reminder = t.Tracker.OnFileRead(trackPath, existing, mtimeMs, cwd, existingBytes, true)
+								}
+								failure = msg + reminder
+								return nil
+							}
 						}
 					}
 					var currentContent *string
@@ -314,16 +393,33 @@ func (t *WriteTool) Execute(ctx context.Context, _ string, rawParams json.RawMes
 				}
 				if readErr == nil && exists {
 					if !t.Tracker.StateTracker().HasBeenRead(trackPath) {
+						if isBinaryPrefix([]byte(existing)) {
+							reminder := ""
+							if !isRemote {
+								reminder = t.Tracker.DiscoverNestedInstructions(trackPath, cwd)
+							}
+							failure = unreadWriteBinaryRefusal(p.Path, int64(len(existing))) + reminder
+							return nil
+						}
 						trackCWD := cwd
 						if isRemote {
 							trackCWD = trackPath
 						}
-						// µPi: preserve nested instruction reminder for local custom-ops writes; suppress for remote.
-						reminder := t.Tracker.OnFileRead(trackPath, existing, float64(time.Now().UnixMilli()), trackCWD, []byte(existing), true)
-						if isRemote {
-							reminder = ""
+						msg, truncated := unreadWriteRefusal(p.Path, existing)
+						// µPi: preserve nested instruction reminder for local custom-ops writes; suppress for remote;
+						// do not mark truncated previews as read so an immediate retry cannot overwrite unseen bytes.
+						var reminder string
+						if truncated {
+							if !isRemote {
+								reminder = t.Tracker.DiscoverNestedInstructions(trackPath, cwd)
+							}
+						} else {
+							reminder = t.Tracker.OnFileRead(trackPath, existing, float64(time.Now().UnixMilli()), trackCWD, []byte(existing), true)
+							if isRemote {
+								reminder = ""
+							}
 						}
-						failure = unreadWriteRefusal(p.Path, existing) + reminder
+						failure = msg + reminder
 						return nil
 					}
 					if err := t.Tracker.AssertCanModifyExistingFile(trackPath, nil, &existing); err != nil {

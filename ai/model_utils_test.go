@@ -225,6 +225,7 @@ func TestCalculateCost(t *testing.T) {
 		{"input+output base rates", base, &Usage{Input: 1_000_000, Output: 1_000_000}, 18},
 		{"separate cache rates", base, &Usage{CacheRead: 1_000_000, CacheWrite: 1_000_000}, 4.05},
 		{"1h write at 2x input rate", base, &Usage{CacheWrite: 1_000_000, CacheWrite1h: intPtr(1_000_000)}, 6.0},
+		{"1h write exceeding total cache write clamps short write to zero", base, &Usage{CacheWrite: 400_000, CacheWrite1h: intPtr(1_000_000)}, 6.0},
 		{"mixed short/long write", base, &Usage{CacheWrite: 1_000_000, CacheWrite1h: intPtr(400_000)}, 4.65},
 		{"below tier uses base", tiered, &Usage{Input: 50_000}, 0.15},
 		{"above tier uses tier rate", tiered, &Usage{Input: 300_000}, 1.2},
@@ -244,6 +245,16 @@ func TestCalculateCost(t *testing.T) {
 	if got := CalculateCost(base, nil); got != (UsageCost{}) {
 		t.Fatalf("CalculateCost(nil usage) = %#v", got)
 	}
+	t.Run("input token sum does not wrap signed int when picking tier", func(t *testing.T) {
+		const maxInt = int(^uint(0) >> 1)
+		u := &Usage{Input: maxInt, CacheRead: 1}
+		got := CalculateCost(tiered, u)
+		// Tier 500_000 must match (InputCostPer1M = 6, CacheReadCostPer1M = 0.6).
+		wantInput := float64((6.0 / 1_000_000) * float64(maxInt))
+		if got.Input != wantInput {
+			t.Fatalf("got Input cost %v, want tier rate %v", got.Input, wantInput)
+		}
+	})
 }
 
 // TestCalculateCostTierBoundaryMatchesUpstream pins Pi 0.87.1 calculateCost
@@ -286,6 +297,16 @@ func TestNextThinkingLevel(t *testing.T) {
 		{"off absent from the model: the last level wraps to the lowest", &Model{Capabilities: ModelCapabilities{MaxThinking: ThinkingLevelHigh}, ThinkingLevelMap: noOff}, ThinkingHigh, ThinkingMinimal, true},
 		{"reasoning flag without a highest level", &Model{ProviderMeta: ProviderMetadata{Reasoning: true}}, ThinkingMedium, ThinkingHigh, true},
 		{"not a reasoning model", &Model{}, ThinkingOff, "", false},
+		{"all levels disabled returns false without panic", &Model{
+			ProviderMeta: ProviderMetadata{Reasoning: true},
+			ThinkingLevelMap: ThinkingLevelMap{
+				ThinkingOff:     nil,
+				ThinkingMinimal: nil,
+				ThinkingLow:     nil,
+				ThinkingMedium:  nil,
+				ThinkingHigh:    nil,
+			},
+		}, ThinkingOff, "", false},
 		{"no model", nil, ThinkingOff, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

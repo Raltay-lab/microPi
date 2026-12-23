@@ -104,9 +104,9 @@ func TestClientExecuteAndCaching(t *testing.T) {
 	if hits3[0].Excerpt != "useful & readable" {
 		t.Fatalf("expected cached excerpt, got %+v", hits3)
 	}
-	// b.example returned 403 so it wasn't cached, a.example was cached -> only 1 extra call instead of 2.
-	if pageCalls.Load() != callsAfterFirstFetch+1 {
-		t.Fatalf("expected excerpt cache hit for a.example: before=%d after=%d", callsAfterFirstFetch, pageCalls.Load())
+	// Both a.example (positive cache) and b.example (negative cache for 403) hit the cache on repeat.
+	if pageCalls.Load() != callsAfterFirstFetch {
+		t.Fatalf("expected positive and negative excerpt cache hits: before=%d after=%d", callsAfterFirstFetch, pageCalls.Load())
 	}
 }
 
@@ -191,6 +191,9 @@ func TestEnrichStopsEarlyAtThreeAndCleansUp(t *testing.T) {
 	}
 	if enriched != 3 {
 		t.Fatalf("enriched=%d, want 3", enriched)
+	}
+	if _, ok := client.getCachedExcerpt("https://slow1.example/"); ok {
+		t.Fatal("cancelled excerpt fetch should not be negatively cached")
 	}
 }
 

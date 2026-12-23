@@ -1286,7 +1286,6 @@ func Main(args []string, options *MainOptions) {
 		reportCLIStartupFailure(err)
 		exitProcess(1)
 	}
-	extensionDiagnostics := build.ExtensionDiagnostics
 	// pig additive (D109): extensions written for an older SDK are upgraded here, before piped input is read. When every one of them builds, this process loads the resources again: the Session selection, its fork and name, and the project trust answer stay as they were made.
 	if len(build.SDKDrift) > 0 && !flags.Help && flags.ListModels == "" && !flags.ListModelsAll {
 		interactive := processAppMode(flags) == appModeInteractive && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd()))
@@ -1298,7 +1297,6 @@ func Main(args []string, options *MainOptions) {
 				reportCLIStartupFailure(err)
 				exitProcess(1)
 			}
-			extensionDiagnostics = build.ExtensionDiagnostics
 		}
 	}
 
@@ -1386,7 +1384,7 @@ func Main(args []string, options *MainOptions) {
 		}
 	}
 	// Only an error diagnostic stops startup; warnings are reported and startup goes on (main.ts:908-916).
-	hasRuntimeErrors := modelErr != nil || slices.ContainsFunc(extensionDiagnostics, func(diagnostic codingagent.AgentSessionRuntimeDiagnostic) bool { return diagnostic.Type == "error" })
+	hasRuntimeErrors := modelErr != nil || slices.ContainsFunc(startupDiagnostics, func(diagnostic codingagent.AgentSessionRuntimeDiagnostic) bool { return diagnostic.Type == "error" })
 	if hasRuntimeErrors {
 		reportExtensionLoadFailures(startupDiagnostics)
 		if len(build.SDKDrift) > 0 {
@@ -1585,6 +1583,8 @@ func Main(args []string, options *MainOptions) {
 		printCLIError("construct request auth runtime: %v", err)
 		exitProcess(1)
 	}
+	registerBuiltinNativeRequestAuthProviders(requestAuthRuntime)
+	requestAuthRuntime.Refresh(ctx)
 	interactiveRegistryAllowed, _ := toolRegistryFilters(flags)
 	iopts := codingagent.InteractiveModeOptions{
 		ContextUsage: func() (*int, int) {
@@ -1675,6 +1675,9 @@ func Main(args []string, options *MainOptions) {
 			auth, err := codingagent.NewRequestAuthRuntime(ctx, codingagent.RequestAuthRuntimeOptions{Credentials: next.Services.Auth(), AgentDir: agentDir})
 			if err != nil {
 				auth = requestAuthRuntime
+			} else {
+				registerBuiltinNativeRequestAuthProviders(auth)
+				auth.Refresh(ctx)
 			}
 			return builder.interactiveReplacement(next, current, auth)
 		},

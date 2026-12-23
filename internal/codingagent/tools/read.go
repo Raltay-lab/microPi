@@ -114,7 +114,7 @@ func (t *ReadTool) schema(borrow bool) ai.ToolSchema {
 		"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},
 		"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},
 		"limit":{"type":"number","description":"Maximum number of lines to read"},
-		"question":{"type":"string","description":"Optional question for an isolated single-turn vision check of an image file. Returns only the text answer so repeated screenshot/render checks do not inflate the main context or prompt cache. Omit to attach the image directly."}
+		"question":{"type":"string","description":"Optional question for an isolated single-turn vision check of an image file (returns only text — 0 image tokens in main context). Prefer this for repeated screenshot/render checks, and batch multiple read calls in one response when inspecting several images/files. Omit to attach the image directly."}
 	}}`, borrow)
 }
 
@@ -457,7 +457,29 @@ func (t *ReadTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 	}
 	data, mime := src.data, src.mime
 	if mime != "" {
-		result := t.readImage(ctx, p.Path, data, mime, strings.TrimSpace(p.Question))
+		mtimeMs := float64(time.Now().UnixMilli())
+		if t.Tracker != nil && activeOps == nil {
+			if info, statErr := os.Stat(trackPath); statErr == nil {
+				mtimeMs = float64(info.ModTime().UnixNano()) / 1e6
+			}
+		}
+		result, imageOK := t.readImage(ctx, p.Path, data, mime, strings.TrimSpace(p.Question))
+		if imageOK && !result.IsError && t.Tracker != nil {
+			recordImageRead := func() {
+				t.Tracker.StateTracker().RecordFileRead(trackPath, "", mtimeMs, false)
+			}
+			if agent.StartedEarly(ctx) {
+				result.StructuredContent = readStructuredContent(result.Content)
+				agent.DeferEarlyCommit(ctx, func(res *agent.AgentToolResult) {
+					if res == nil || res.IsError {
+						return
+					}
+					recordImageRead()
+				})
+				return result, nil
+			}
+			recordImageRead()
+		}
 		result.StructuredContent = readStructuredContent(result.Content)
 		return result, nil
 	}
@@ -916,7 +938,7 @@ var processReadImage = imageprocessing.ProcessImage
 
 // readImage uses the execution model profile before the standalone fallback,
 // matching createReadToolDefinition's ctx.model.inputLimits precedence.
-func (t *ReadTool) readImage(ctx context.Context, displayPath string, data []byte, mime, question string) agent.AgentToolResult {
+func (t *ReadTool) readImage(ctx context.Context, displayPath string, data []byte, mime, question string) (agent.AgentToolResult, bool) {
 	env, _ := agent.ToolEnvironmentFrom(ctx)
 	options := t.ResizeOptions
 	if env.InputLimits != nil && env.InputLimits.Images != nil && env.InputLimits.Images.Resize != nil {
@@ -927,7 +949,7 @@ func (t *ReadTool) readImage(ctx context.Context, displayPath string, data []byt
 	var text string
 	if err != nil {
 		text = fmt.Sprintf("Read image file [%s]\n%s", mime, err)
-		return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}}}
+		return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: text}}}, false
 	}
 	img := ai.ImageContent{MimeType: processedMIME, Data: base64Encode(processed)}
 	text = fmt.Sprintf("Read image file [%s]", processedMIME)
@@ -942,10 +964,10 @@ func (t *ReadTool) readImage(ctx context.Context, displayPath string, data []byt
 				if hints != "" {
 					body = fmt.Sprintf("Image inspection [%s, %s]\n%s\nQuestion: %s\n\n%s", displayPath, processedMIME, hints, question, strings.TrimSpace(answer))
 				}
-				return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: body}}}
+				return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: body}}}, true
 			}
 			if ctx.Err() != nil {
-				return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Operation aborted"}}, Details: map[string]any{}, IsError: true, Thrown: true}
+				return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Operation aborted"}}, Details: map[string]any{}, IsError: true, Thrown: true}, false
 			}
 			text += fmt.Sprintf("\n(Vision sidecall failed: %s; attached image directly.)", inspectErr.Error())
 		} else {
@@ -958,6 +980,7 @@ func (t *ReadTool) readImage(ctx context.Context, displayPath string, data []byt
 	if env.SupportsImages != nil && !*env.SupportsImages {
 		model := env.Model
 		result.Details = &ReadDetails{ImageUnsupportedByModel: &model}
+		return result, false
 	}
-	return result
+	return result, true
 }

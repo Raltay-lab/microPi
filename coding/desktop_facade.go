@@ -230,9 +230,11 @@ type GoalSnapshot struct {
 	MaxRounds         int                     `json:"maxRounds"`
 	MaxDurationMin    int                     `json:"maxDurationMin,omitempty"`
 	MaxCostUSD        float64                 `json:"maxCostUSD,omitempty"`
+	MaxTokens         int                     `json:"maxTokens,omitempty"`
 	ElapsedSec        int                     `json:"elapsedSec,omitempty"`
 	StartedAt         *time.Time              `json:"startedAt,omitempty"`
 	InitialCostUSD    float64                 `json:"initialCostUSD,omitempty"`
+	InitialTokens     int                     `json:"initialTokens,omitempty"`
 	VerifyCommands    []string                `json:"verifyCommands,omitempty"`
 	Criteria          []GoalCriterionSnapshot `json:"criteria,omitempty"`
 	VerifierStatus    string                  `json:"verifierStatus,omitempty"`

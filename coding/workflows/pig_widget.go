@@ -284,13 +284,18 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 	// ASCII stars when a GIF is available and the terminal supports inline graphics.
 	gifFrames, gifName, useGIF := loadActiveNyanGIF()
 
-	c.stopPigWidget()
+	c.pigMu.Lock()
+	defer c.pigMu.Unlock()
+
+	c.stopPigWidgetLocked()
 
 	c.mu.Lock()
 	if c.disposed {
 		c.mu.Unlock()
 		return
 	}
+	c.pigGen++
+	gen := c.pigGen
 	pCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	meter := newTokMeter(time.Now())
@@ -302,7 +307,19 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 	opts := &extension.ExtensionWidgetOptions{Placement: extension.WidgetPlacementAboveEditor}
 	if useGIF {
 		comp := newNyanGIFWidgetComponent(gifFrames, gifName, cancel)
-		ui.SetWidgetFactory(pigWidgetKey, nyanGIFWidgetFactory(comp), opts)
+		c.pigWidgetMu.Lock()
+		c.mu.Lock()
+		active := !c.disposed && c.pigGen == gen && pCtx.Err() == nil
+		c.mu.Unlock()
+		if active {
+			ui.SetWidgetFactory(pigWidgetKey, nyanGIFWidgetFactory(comp), opts)
+		}
+		c.pigWidgetMu.Unlock()
+		if !active {
+			cancel()
+			close(done)
+			return
+		}
 		frameCount := len(gifFrames)
 
 		go func() {
@@ -315,6 +332,12 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 				case <-pCtx.Done():
 					return
 				case now := <-timer.C:
+					c.mu.Lock()
+					stillCurrent := !c.disposed && c.pigGen == gen && pCtx.Err() == nil
+					c.mu.Unlock()
+					if !stillCurrent {
+						return
+					}
 					tps := meter.sample(now)
 					frame = (frame + 1) % frameCount
 					tick++
@@ -327,7 +350,19 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 		return
 	}
 
-	ui.SetWidget(pigWidgetKey, renderNyanWidgetFrame(0, 0), opts)
+	c.pigWidgetMu.Lock()
+	c.mu.Lock()
+	active := !c.disposed && c.pigGen == gen && pCtx.Err() == nil
+	c.mu.Unlock()
+	if active {
+		ui.SetWidget(pigWidgetKey, renderNyanWidgetFrame(0, 0), opts)
+	}
+	c.pigWidgetMu.Unlock()
+	if !active {
+		cancel()
+		close(done)
+		return
+	}
 
 	go func() {
 		defer close(done)
@@ -341,7 +376,17 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 			case now := <-timer.C:
 				tps := meter.sample(now)
 				frame = (frame + 1) % 64
-				ui.SetWidget(pigWidgetKey, renderNyanWidgetFrame(frame, tps), opts)
+				c.pigWidgetMu.Lock()
+				c.mu.Lock()
+				stillCurrent := !c.disposed && c.pigGen == gen && pCtx.Err() == nil
+				c.mu.Unlock()
+				if stillCurrent {
+					ui.SetWidget(pigWidgetKey, renderNyanWidgetFrame(frame, tps), opts)
+				}
+				c.pigWidgetMu.Unlock()
+				if !stillCurrent {
+					return
+				}
 				timer.Reset(nyanIntervalForTPS(tps))
 			}
 		}
@@ -349,10 +394,20 @@ func (c *Controller) startPigWidget(ctx context.Context) {
 }
 
 func (c *Controller) stopPigWidget() {
+	c.pigMu.Lock()
+	defer c.pigMu.Unlock()
+	c.stopPigWidgetLocked()
+}
+
+// stopPigWidgetLocked stops any active pig widget goroutine and clears the widget.
+// Caller must hold c.pigMu.
+func (c *Controller) stopPigWidgetLocked() {
 	c.mu.Lock()
 	stop := c.pigStop
 	done := c.pigDone
 	ui := c.lastUI
+	c.pigGen++
+	gen := c.pigGen
 	c.pigStop = nil
 	c.pigDone = nil
 	c.pigMeter = nil
@@ -368,6 +423,13 @@ func (c *Controller) stopPigWidget() {
 		}
 	}
 	if isRealUI(ui) {
-		ui.SetWidget(pigWidgetKey, nil, &extension.ExtensionWidgetOptions{Placement: extension.WidgetPlacementAboveEditor})
+		c.pigWidgetMu.Lock()
+		c.mu.Lock()
+		stillLatest := c.pigGen == gen
+		c.mu.Unlock()
+		if stillLatest {
+			ui.SetWidget(pigWidgetKey, nil, &extension.ExtensionWidgetOptions{Placement: extension.WidgetPlacementAboveEditor})
+		}
+		c.pigWidgetMu.Unlock()
 	}
 }

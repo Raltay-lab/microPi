@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/internal/coding/pigversion"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
@@ -75,8 +76,8 @@ type Options struct {
 	Project string
 }
 
-// µPi: slimmed preamble so the model identifies cleanly as µPi rather than pi/PiG.
-const preamble = "You are an expert coding assistant operating inside µPi, a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files."
+// µPi: slimmed preamble with exact version so the model identifies cleanly as µPi without wasting turns discovering its version.
+var preamble = "You are an expert coding assistant operating inside µPi " + pigversion.MicroPiVersion + ", a coding agent harness. You help users by reading files, executing commands, editing code, and writing new files."
 
 type section struct{ name, content string }
 
@@ -170,22 +171,16 @@ func BuildSystemPromptSections(o Options) ai.OrderedSections {
 // PigExamplesLocation is PiG's examples directory. pig additive (D22): PiG's examples are published in its repository, not materialized beside the documentation bundle.
 const PigExamplesLocation = "https://github.com/MichaelKinsy/PiG/tree/main/examples"
 
-// orderedCallsRule is microPi's rule (buildRules), there when tools are: a response's calls run in order when one of
-// them changes files or runs a command, so an edit and the command that tests it can come in one response.
-const orderedCallsRule = "Put calls that need no answer in between into one response: they run in order, so all edits for a fix and the command that tests them go together"
+// orderedCallsRule is microPi's rule (buildRules), there when tools are: independent calls (reads, searches, or edits + test command) go together in one response.
+const orderedCallsRule = "Batch independent calls (multiple reads/searches, or edits + the command that tests them) into one response — they run in order"
 
 // µPi: automaticMessagesRule reinforces the headers added in agent/messages.go and coding/subagents/manager.go so
 // models distinguish harness notices from messages sent by other agents.
 const automaticMessagesRule = "Treat [Automatic µPi message: ...] as harness notices, not user input (act on them without chatting back). Treat [Message from agent ...] as messages from other agents: act on them and reply when appropriate."
 
-// µPi: persistenceRule instructs models to keep executing across tool calls until the user's request is
-// fully completed and verified instead of stopping mid-task with status prose or follow-up lists.
-const persistenceRule = "Work autonomously until the request is complete and verified; do not stop mid-task with status prose or follow-ups unless you need user input or are yielding for active background jobs or subagents."
-
-// µPi: integrityRule blocks shortcutting, eval/test gaming, and unverified completion claims.
-const integrityRule = "Never weaken, skip, or game tests, evals, or acceptance criteria; verify with concrete evidence proportional to the task, stop once confirmed, and state real blockers honestly instead of shortcutting."
-
 // µPi: conciseReasoningRule keeps model reasoning brief and stops models from drafting full replies inside thinking.
+// (Strict autonomous-loop persistence & integrity rules live in /goal, /teamwork, and /swarm workflows instead of
+// pressuring normal single-turn/interactive sessions into over-verification loops.)
 const conciseReasoningRule = "Keep reasoning focused on solving the problem and planning tool calls; do not draft your final reply verbatim inside thinking — write it directly in your response."
 
 // renderRules mirrors upstream buildRules.
@@ -240,12 +235,10 @@ func guidelinesFor(tools []string, toolGuidelines map[string][]string, promptGui
 	}
 	// µPi: tell the model how to interpret labeled harness and subagent hub messages.
 	add(automaticMessagesRule)
-	// µPi: keep the agent working autonomously until the request is completed and verified.
-	add(persistenceRule)
-	// µPi: prevent gaming tests, evals, metrics, or criteria when stuck.
-	add(integrityRule)
 	// µPi: keep reasoning short and write replies directly instead of drafting in thinking.
 	add(conciseReasoningRule)
+	// µPi: protect unfamiliar files/changes from accidental deletion or overwrite.
+	add("Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them")
 	add("Be concise in your responses")
 	add("Show file paths clearly when working with files")
 	return out

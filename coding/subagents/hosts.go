@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ type HostStatus struct {
 	Target        string `json:"target"`
 	Active        int    `json:"active"`
 	MaxConcurrent int    `json:"maxConcurrent"`
-	Free          int    `json:"free"`
+	Free          int    `json:"free"` // -1 when MaxConcurrent <= 0 (unbounded)
 	Available     bool   `json:"available"`
 }
 
@@ -56,13 +57,20 @@ type resolvedHost struct {
 // activeHostCountsLocked counts running + in-flight subagents per normalized host name.
 // Caller must hold m.mu.
 func (m *Manager) activeHostCountsLocked() map[string]int {
+	return m.activeHostCountsExcludingLocked("")
+}
+
+func (m *Manager) activeHostCountsExcludingLocked(excludeID string) map[string]int {
 	counts := make(map[string]int, len(m.hostInFlight)+4)
 	for k, n := range m.hostInFlight {
 		if n > 0 {
 			counts[k] += n
 		}
 	}
-	for _, inst := range m.instances {
+	for id, inst := range m.instances {
+		if excludeID != "" && id == excludeID {
+			continue
+		}
 		inst.mu.Lock()
 		isActive := inst.running && !inst.closed
 		hKey := strings.ToLower(strings.TrimSpace(inst.hostName))
@@ -74,14 +82,37 @@ func (m *Manager) activeHostCountsLocked() map[string]int {
 	return counts
 }
 
+// hostHasCapacity reports whether a host with maxConcurrent slots (0 = unbounded)
+// can accept another subagent given active running/in-flight subagents.
+func hostHasCapacity(active, maxConcurrent uint32) bool {
+	return maxConcurrent == 0 || active < maxConcurrent
+}
+
+func checkHostCapacity(active, maxConcurrent int) bool {
+	if active < 0 {
+		active = 0
+	}
+	if maxConcurrent <= 0 {
+		return hostHasCapacity(0, 0)
+	}
+	if uint64(active) > math.MaxUint32 || uint64(maxConcurrent) > math.MaxUint32 {
+		return active < maxConcurrent
+	}
+	return hostHasCapacity(uint32(active), uint32(maxConcurrent))
+}
+
 // resolveHostLocked selects the target host and validates per-host concurrency.
 // Caller must hold m.mu.
 func (m *Manager) resolveHostLocked(cfg Config, requested string) (resolvedHost, error) {
+	return m.resolveHostExcludingLocked(cfg, requested, "")
+}
+
+func (m *Manager) resolveHostExcludingLocked(cfg Config, requested, excludeID string) (resolvedHost, error) {
 	req := strings.TrimSpace(requested)
 	if req == "" || strings.EqualFold(req, "inherit") {
 		return resolvedHost{}, nil
 	}
-	counts := m.activeHostCountsLocked()
+	counts := m.activeHostCountsExcludingLocked(excludeID)
 
 	if strings.EqualFold(req, "auto") {
 		if len(cfg.Hosts) == 0 {
@@ -89,13 +120,21 @@ func (m *Manager) resolveHostLocked(cfg Config, requested string) (resolvedHost,
 		}
 		var best *HostSpec
 		bestFree := 0
+		bestActive := 0
 		for i := range cfg.Hosts {
 			h := &cfg.Hosts[i]
 			active := counts[strings.ToLower(h.Name)]
+			if !checkHostCapacity(active, h.MaxConcurrent) {
+				continue
+			}
 			free := h.MaxConcurrent - active
-			if free > bestFree {
+			if h.MaxConcurrent <= 0 {
+				free = math.MaxInt
+			}
+			if best == nil || free > bestFree || (free == bestFree && active < bestActive) {
 				best = h
 				bestFree = free
+				bestActive = active
 			}
 		}
 		if best == nil {
@@ -108,7 +147,7 @@ func (m *Manager) resolveHostLocked(cfg Config, requested string) (resolvedHost,
 	for _, h := range cfg.Hosts {
 		if strings.EqualFold(h.Name, req) || strings.EqualFold(h.Target, req) {
 			active := counts[strings.ToLower(h.Name)]
-			if h.MaxConcurrent > 0 && active >= h.MaxConcurrent {
+			if !checkHostCapacity(active, h.MaxConcurrent) {
 				return resolvedHost{}, fmt.Errorf("host %q is at capacity (%d/%d running)", h.Name, active, h.MaxConcurrent)
 			}
 			return resolvedHost{name: h.Name, target: h.Target, maxConcurrent: h.MaxConcurrent}, nil
@@ -121,6 +160,14 @@ func (m *Manager) resolveHostLocked(cfg Config, requested string) (resolvedHost,
 
 	// Ad-hoc SSH target (e.g. "user@host:/dir" or "host").
 	return resolvedHost{name: req, target: req}, nil
+}
+
+func hostFreeAndAvailable(active, maxConcurrent int) (free int, available bool) {
+	if maxConcurrent <= 0 {
+		return -1, true
+	}
+	free = max(maxConcurrent-active, 0)
+	return free, free > 0
 }
 
 // Hosts returns live capacity and availability for every configured host in
@@ -140,26 +187,26 @@ func (m *Manager) Hosts() []HostStatus {
 		key := strings.ToLower(h.Name)
 		seen[key] = true
 		active := counts[key]
-		free := max(h.MaxConcurrent-active, 0)
+		free, available := hostFreeAndAvailable(active, h.MaxConcurrent)
 		out = append(out, HostStatus{
 			Name:          h.Name,
 			Target:        h.Target,
 			Active:        active,
 			MaxConcurrent: h.MaxConcurrent,
 			Free:          free,
-			Available:     free > 0,
+			Available:     available,
 		})
 	}
 	if !seen["local"] {
 		active := counts["local"]
-		free := max(cfg.MaxConcurrent-active, 0)
+		free, available := hostFreeAndAvailable(active, cfg.MaxConcurrent)
 		out = append(out, HostStatus{
 			Name:          "local",
 			Target:        "local",
 			Active:        active,
 			MaxConcurrent: cfg.MaxConcurrent,
 			Free:          free,
-			Available:     free > 0,
+			Available:     available,
 		})
 		seen["local"] = true
 	}
@@ -173,14 +220,14 @@ func (m *Manager) Hosts() []HostStatus {
 	slices.Sort(extraKeys)
 	for _, k := range extraKeys {
 		active := counts[k]
-		free := max(cfg.MaxConcurrent-active, 0)
+		free, available := hostFreeAndAvailable(active, cfg.MaxConcurrent)
 		out = append(out, HostStatus{
 			Name:          k,
 			Target:        k,
 			Active:        active,
 			MaxConcurrent: cfg.MaxConcurrent,
 			Free:          free,
-			Available:     free > 0,
+			Available:     available,
 		})
 	}
 	return out
@@ -287,6 +334,18 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 	targetThinking := strings.TrimSpace(spec.ThinkingLevel)
 	if targetThinking == "" {
 		targetThinking = prevThinking
+	}
+
+	// Validate depth and target host capacity BEFORE compacting or killing the source subagent.
+	cfg := m.Config()
+	if prevDepth > cfg.MaxDepth {
+		return MigrateResult{OldID: oldID}, fmt.Errorf("subagent depth limit reached (depth %d > maxDepth %d)", prevDepth, cfg.MaxDepth)
+	}
+	m.mu.Lock()
+	_, hostErr := m.resolveHostExcludingLocked(cfg, targetHost, oldID)
+	m.mu.Unlock()
+	if hostErr != nil {
+		return MigrateResult{OldID: oldID}, hostErr
 	}
 
 	crossHost := targetHost != "" && !strings.EqualFold(targetHost, prevHost)

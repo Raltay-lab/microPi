@@ -199,3 +199,79 @@ func TestSubagentMigrateCompactAndMove(t *testing.T) {
 		t.Fatal("expected old subagent to be stopped after migration")
 	}
 }
+
+func TestHostHasCapacityAndAutoSelectionUnbounded(t *testing.T) {
+	if !hostHasCapacity(0, 0) || !hostHasCapacity(100, 0) {
+		t.Fatal("maxConcurrent=0 must be treated as unbounded capacity")
+	}
+	if !hostHasCapacity(1, 2) || hostHasCapacity(2, 2) || hostHasCapacity(3, 2) {
+		t.Fatal("unexpected hostHasCapacity result for bounded host")
+	}
+
+	localDir := t.TempDir()
+	agentDir := t.TempDir()
+	cfg := Config{
+		MaxConcurrent: 6,
+		Hosts: []HostSpec{
+			{Name: "bounded-full", Target: "hosta:/tmp", MaxConcurrent: 1},
+			{Name: "unbounded-busy", Target: "hostb:/tmp", MaxConcurrent: 0},
+			{Name: "unbounded-idle", Target: "hostc:/tmp", MaxConcurrent: 0},
+		},
+	}
+	rootSess, _ := newTestRootSession(t, localDir, agentDir)
+	mgr := ForSession(rootSess)
+
+	mgr.mu.Lock()
+	mgr.hostInFlight = map[string]int{
+		"bounded-full":   1,
+		"unbounded-busy": 3,
+	}
+	got, err := mgr.resolveHostLocked(cfg, "auto")
+	mgr.mu.Unlock()
+	if err != nil {
+		t.Fatalf("resolveHostLocked(auto) with unbounded hosts failed: %v", err)
+	}
+	if got.name != "unbounded-idle" {
+		t.Fatalf("resolveHostLocked(auto) picked %q, want unbounded-idle", got.name)
+	}
+
+	// Single unbounded host with active sessions must still be selected by auto.
+	cfgSingle := Config{
+		MaxConcurrent: 6,
+		Hosts: []HostSpec{
+			{Name: "unbounded-only", Target: "hostu:/tmp", MaxConcurrent: 0},
+		},
+	}
+	mgr.mu.Lock()
+	mgr.hostInFlight = map[string]int{"unbounded-only": 5}
+	got, err = mgr.resolveHostLocked(cfgSingle, "auto")
+	mgr.mu.Unlock()
+	if err != nil || got.name != "unbounded-only" {
+		t.Fatalf("resolveHostLocked(auto) single unbounded = (%+v, %v), want unbounded-only", got, err)
+	}
+
+	// Negative MaxConcurrent is also treated as unbounded in resolveHostLocked and hostFreeAndAvailable.
+	cfgNeg := Config{
+		MaxConcurrent: 6,
+		Hosts: []HostSpec{
+			{Name: "bounded-two", Target: "hosta:/tmp", MaxConcurrent: 2},
+			{Name: "negative-unbounded", Target: "hostn:/tmp", MaxConcurrent: -1},
+		},
+	}
+	mgr.mu.Lock()
+	mgr.hostInFlight = map[string]int{"negative-unbounded": 3}
+	got, err = mgr.resolveHostLocked(cfgNeg, "auto")
+	mgr.mu.Unlock()
+	if err != nil || got.name != "negative-unbounded" {
+		t.Fatalf("resolveHostLocked(auto) negative maxConcurrent = (%+v, %v), want negative-unbounded", got, err)
+	}
+	for _, mc := range []int{0, -1} {
+		free, avail := hostFreeAndAvailable(5, mc)
+		if !avail || free != -1 {
+			t.Fatalf("hostFreeAndAvailable(5, %d) = (%d, %v), want (-1, true)", mc, free, avail)
+		}
+	}
+	if free, avail := hostFreeAndAvailable(2, 2); avail || free != 0 {
+		t.Fatalf("hostFreeAndAvailable(2, 2) = (%d, %v), want (0, false)", free, avail)
+	}
+}

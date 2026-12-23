@@ -5,6 +5,7 @@ package workflows
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/draw"
@@ -35,7 +36,8 @@ const (
 	nyanGIFTotalLines   = 8
 	nyanGIFImageRows    = 6
 	nyanGIFMaxCols      = 36
-	nyanGIFMaxFrames    = 24
+	nyanGIFMaxFrames    = 16 // matches altMaxCachedOffscreenImages = 16 so Kitty doesn't thrash
+	nyanGIFMaxPixels    = 1024 * 1024
 	nyanGIFMaxFileBytes = 10 << 20 // 10 MiB safety cap before decoding frames into RAM
 
 	ansiStarBright = "\x1b[38;5;255m"
@@ -109,7 +111,127 @@ func resolveNyanGIFPath() string {
 	return filepath.Join(home, ".micropi", "sprites", nyanGIFDefaultName)
 }
 
+// capNyanGIFFrames bounds decoded GIF frames to maxFrames when maxFrames > 0.
+func capNyanGIFFrames(frameCount, maxFrames uint32) uint32 {
+	if maxFrames > 0 && frameCount > maxFrames {
+		return maxFrames
+	}
+	return frameCount
+}
+
+// nyanGIFDimensionsAllowed checks w > 0, h > 0, and w*h <= 1048576 (nyanGIFMaxPixels)
+// without uint64 overflow: guarding w <= 1048576 && h <= 1048576 bounds w*h <= 2^40 < 2^64.
+func nyanGIFDimensionsAllowed(w, h uint64) bool {
+	if w == 0 || h == 0 {
+		return false
+	}
+	if w > 1048576 || h > 1048576 {
+		return false
+	}
+	return w*h <= 1048576
+}
+
+// validateGIFImageDescriptors scans every image descriptor (0x2c) in a GIF87a/89a stream
+// up to the trailer (0x3b) without decoding pixel data, validating each frame's dimensions
+// with nyanGIFDimensionsAllowed. Bounded safely against malformed or truncated input.
+func validateGIFImageDescriptors(data []byte) error {
+	if len(data) < 13 {
+		return nil
+	}
+	pos := 13
+	if packed := data[10]; (packed & 0x80) != 0 {
+		gctSize := 3 << ((uint(packed) & 0x07) + 1)
+		if len(data)-pos < gctSize {
+			return nil
+		}
+		pos += gctSize
+	}
+	for pos < len(data) {
+		switch data[pos] {
+		case 0x21: // Extension introducer
+			if len(data)-pos < 2 {
+				return nil
+			}
+			pos += 2
+			for {
+				if pos >= len(data) {
+					return nil
+				}
+				blockLen := int(data[pos])
+				pos++
+				if blockLen == 0 {
+					break
+				}
+				if len(data)-pos < blockLen {
+					return nil
+				}
+				pos += blockLen
+			}
+		case 0x2c: // Image descriptor
+			if len(data)-pos < 9 {
+				return nil
+			}
+			fw := int(binary.LittleEndian.Uint16(data[pos+5 : pos+7]))
+			fh := int(binary.LittleEndian.Uint16(data[pos+7 : pos+9]))
+			if !nyanGIFDimensionsAllowed(uint64(fw), uint64(fh)) {
+				if fw <= 0 || fh <= 0 {
+					return fmt.Errorf("gif has invalid dimensions %dx%d", fw, fh)
+				}
+				return fmt.Errorf("gif dimensions %dx%d exceed max pixels %d", fw, fh, nyanGIFMaxPixels)
+			}
+			if len(data)-pos < 10 {
+				return nil
+			}
+			packed := data[pos+9]
+			pos += 10
+			if (packed & 0x80) != 0 {
+				lctSize := 3 << ((uint(packed) & 0x07) + 1)
+				if len(data)-pos < lctSize {
+					return nil
+				}
+				pos += lctSize
+			}
+			if pos >= len(data) {
+				return nil
+			}
+			pos++ // LZW minimum code size byte
+			for {
+				if pos >= len(data) {
+					return nil
+				}
+				blockLen := int(data[pos])
+				pos++
+				if blockLen == 0 {
+					break
+				}
+				if len(data)-pos < blockLen {
+					return nil
+				}
+				pos += blockLen
+			}
+		case 0x3b: // Trailer
+			return nil
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 func decodeNyanGIFFrames(data []byte, maxFrames int) ([]nyanGIFFrame, error) {
+	cfg, err := gif.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width > 0 && cfg.Height > 0 {
+		if !nyanGIFDimensionsAllowed(uint64(cfg.Width), uint64(cfg.Height)) {
+			return nil, fmt.Errorf("gif dimensions %dx%d exceed max pixels %d", cfg.Width, cfg.Height, nyanGIFMaxPixels)
+		}
+	}
+	if err := validateGIFImageDescriptors(data); err != nil {
+		return nil, err
+	}
+
 	g, err := gif.DecodeAll(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -119,19 +241,34 @@ func decodeNyanGIFFrames(data []byte, maxFrames int) ([]nyanGIFFrame, error) {
 	}
 
 	w, h := g.Config.Width, g.Config.Height
+	var origin image.Point
 	if w <= 0 || h <= 0 {
 		bounds := g.Image[0].Bounds()
+		origin = bounds.Min
 		w, h = bounds.Dx(), bounds.Dy()
 	}
 	if w <= 0 || h <= 0 {
 		return nil, fmt.Errorf("gif has invalid dimensions %dx%d", w, h)
 	}
-
-	limit := len(g.Image)
-	if maxFrames > 0 && limit > maxFrames {
-		// Keep the first consecutive frames so cyclic animations loop cleanly.
-		limit = maxFrames
+	if !nyanGIFDimensionsAllowed(uint64(w), uint64(h)) {
+		return nil, fmt.Errorf("gif dimensions %dx%d exceed max pixels %d", w, h, nyanGIFMaxPixels)
 	}
+
+	var frameCount uint32
+	if uint64(len(g.Image)) > math.MaxUint32 {
+		frameCount = math.MaxUint32
+	} else {
+		frameCount = uint32(len(g.Image))
+	}
+	var maxF uint32
+	if maxFrames > 0 {
+		if uint64(maxFrames) > math.MaxUint32 {
+			maxF = math.MaxUint32
+		} else {
+			maxF = uint32(maxFrames)
+		}
+	}
+	limit := int(capNyanGIFFrames(frameCount, maxF))
 
 	canvas := image.NewRGBA(image.Rect(0, 0, w, h))
 	frames := make([]nyanGIFFrame, 0, limit)
@@ -149,7 +286,8 @@ func decodeNyanGIFFrames(data []byte, maxFrames int) ([]nyanGIFFrame, error) {
 			copy(prevPix, canvas.Pix)
 		}
 
-		draw.Draw(canvas, src.Bounds(), src, src.Bounds().Min, draw.Over)
+		dst := src.Bounds().Sub(origin)
+		draw.Draw(canvas, dst, src, src.Bounds().Min, draw.Over)
 
 		var pngBuf bytes.Buffer
 		if err := pngEnc.Encode(&pngBuf, canvas); err != nil {
@@ -163,7 +301,7 @@ func decodeNyanGIFFrames(data []byte, maxFrames int) ([]nyanGIFFrame, error) {
 
 		switch disp {
 		case gif.DisposalBackground:
-			draw.Draw(canvas, src.Bounds(), image.Transparent, image.Point{}, draw.Src)
+			draw.Draw(canvas, dst, image.Transparent, image.Point{}, draw.Src)
 		case gif.DisposalPrevious:
 			copy(canvas.Pix, prevPix)
 		}
@@ -302,7 +440,7 @@ func renderNyanStarRow(row, width, startCol, starOffset, tick int, tps float64) 
 		}
 
 		// Subtle speed streak directly to the right of bright stars at high tok/s.
-		if tps >= 90 {
+		if tps >= 90 && x > startCol {
 			prevWorld := (x - 1) + starOffset + shift
 			if prevWorld >= 0 && prevWorld%period == 0 {
 				starID := prevWorld / period

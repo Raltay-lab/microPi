@@ -111,9 +111,10 @@ func (t *LsTool) ExecutionMode() agent.ToolExecutionMode { return agent.ToolMode
 
 // µPi: lsPrepareAliases normalizes common LLM directory/path aliases before validation.
 var lsPrepareAliases = map[string]string{
-	"file_path": "path",
-	"dir":       "path",
-	"directory": "path",
+	"file_path":     "path",
+	"absolute_path": "path",
+	"dir":           "path",
+	"directory":     "path",
 }
 
 // PrepareArguments implements agent.ArgumentPreparer, normalizing common ls aliases before validation.

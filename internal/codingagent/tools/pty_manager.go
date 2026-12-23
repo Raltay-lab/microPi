@@ -43,6 +43,7 @@ type ptyStepResult struct {
 
 type ptySession struct {
 	id         string
+	cwd        string
 	cmd        *exec.Cmd
 	master     *os.File
 	closeOnce  sync.Once
@@ -123,13 +124,36 @@ func (s *ptySession) takePending() (string, bool, int) {
 	return cleanPTYOutput(raw), exited, code
 }
 
+// takePendingOrFinish drains pending output without waiting when still running.
+// When the process has exited, it gives readLoop a brief moment to drain final
+// buffered bytes before closing master and waiting for readLoop to finish
+// BEFORE taking the final pending output, preventing a tail-drop race.
+func (s *ptySession) takePendingOrFinish() (string, bool, int) {
+	s.mu.Lock()
+	if !s.exited {
+		raw := string(s.pending)
+		s.pending = s.pending[:0]
+		s.mu.Unlock()
+		return cleanPTYOutput(raw), false, 0
+	}
+	s.mu.Unlock()
+	drainTimer := time.NewTimer(ptyExitDrainTimeout)
+	select {
+	case <-s.readerDone:
+		drainTimer.Stop()
+	case <-drainTimer.C:
+		s.closeMaster()
+		<-s.readerDone
+	}
+	return s.takePending()
+}
+
 func (s *ptySession) waitForYield(ctx context.Context, yield time.Duration) {
-	if yield <= 0 {
-		yield = defaultPTYWriteYield
+	var yieldNs uint64
+	if yield > 0 {
+		yieldNs = uint64(yield)
 	}
-	if yield > maxPTYYield {
-		yield = maxPTYYield
-	}
+	yield = time.Duration(clampPositiveDuration(yieldNs, uint64(defaultPTYWriteYield), uint64(maxPTYYield)))
 	maxTimer := time.NewTimer(yield)
 	defer maxTimer.Stop()
 
@@ -189,12 +213,30 @@ func (s *ptySession) waitForYield(ctx context.Context, yield time.Duration) {
 	}
 }
 
+// boundedDropBytes returns how many leading bytes to drop so totalBytes - drop <= maxBytes,
+// returning 0 when totalBytes <= maxBytes without underflowing.
+func boundedDropBytes(totalBytes, maxBytes uint64) uint64 {
+	if totalBytes <= maxBytes {
+		return 0
+	}
+	return totalBytes - maxBytes
+}
+
 func appendBounded(dst, src []byte, limit int) []byte {
 	dst = append(dst, src...)
-	if len(dst) > limit {
-		excess := len(dst) - limit
+	var capBytes uint64
+	if limit > 0 {
+		capBytes = uint64(limit)
+	}
+	excess := int(boundedDropBytes(uint64(len(dst)), capBytes))
+	if excess > 0 {
+		// Advance past UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte rune.
+		for excess < len(dst) && dst[excess]&0xc0 == 0x80 {
+			excess++
+		}
+		remaining := len(dst) - excess
 		copy(dst, dst[excess:])
-		dst = dst[:limit]
+		dst = dst[:remaining]
 	}
 	return dst
 }
@@ -293,6 +335,7 @@ func (m *PTYManager) Start(ctx context.Context, shell ShellConfig, command, cwd 
 
 	sess := &ptySession{
 		id:         id,
+		cwd:        cwd,
 		cmd:        cmd,
 		master:     master,
 		outputCh:   make(chan struct{}, 1),
@@ -315,15 +358,15 @@ func (m *PTYManager) Start(ctx context.Context, shell ShellConfig, command, cwd 
 	go sess.readLoop()
 	go sess.waitLoop()
 
-	if initialYield <= 0 {
-		initialYield = defaultPTYInitialYield
+	var initNs uint64
+	if initialYield > 0 {
+		initNs = uint64(initialYield)
 	}
+	initialYield = time.Duration(clampPositiveDuration(initNs, uint64(defaultPTYInitialYield), 0))
 	sess.waitForYield(ctx, initialYield)
 
-	out, exited, code := sess.takePending()
+	out, exited, code := sess.takePendingOrFinish()
 	if exited {
-		sess.closeMaster()
-		<-sess.readerDone
 		m.mu.Lock()
 		delete(m.sessions, id)
 		m.mu.Unlock()
@@ -369,13 +412,14 @@ func (m *PTYManager) WriteAndRead(ctx context.Context, sessionID, chars string, 
 	}
 
 	sess.waitForYield(ctx, yield)
-	out, exited, code := sess.takePending()
+	out, exited, code := sess.takePendingOrFinish()
 	if exited {
-		sess.closeMaster()
-		<-sess.readerDone
 		m.mu.Lock()
 		delete(m.sessions, sessionID)
 		m.mu.Unlock()
+		if sess.cwd != "" {
+			InvalidateSearchCache(sess.cwd)
+		}
 		return ptyStepResult{SessionID: sessionID, Output: out, Exited: true, ExitCode: code}, nil
 	}
 	if err := ctx.Err(); err != nil {

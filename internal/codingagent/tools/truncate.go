@@ -207,3 +207,37 @@ func TruncateLine(line string, maxChars int) TruncateLineResult {
 
 // truncatedLineSuffix ends a line TruncateLine shortened (truncate.ts truncateLine).
 const truncatedLineSuffix = "... [truncated]"
+
+// truncateHeadBytes clamps a requested head byte budget to maxBytes.
+func truncateHeadBytes(maxBytes, requestedHead uint64) uint64 {
+	if requestedHead > maxBytes {
+		return maxBytes
+	}
+	return requestedHead
+}
+
+// truncateTailBytes returns the remaining tail byte budget after reserving headBytes
+// within maxBytes, never underflowing.
+func truncateTailBytes(maxBytes, headBytes uint64) uint64 {
+	if headBytes >= maxBytes {
+		return 0
+	}
+	return maxBytes - headBytes
+}
+
+// tailBudgetMin1 returns max(1, maxBytes-headBytes) without underflowing.
+func tailBudgetMin1(maxBytes, headBytes uint64) uint64 {
+	if headBytes >= maxBytes {
+		return 1
+	}
+	return maxBytes - headBytes
+}
+
+// headTailOmittedBytes returns the omitted byte span between headEnd and tailStart
+// without underflowing when headEnd >= tailStart.
+func headTailOmittedBytes(headEnd, tailStart uint64) uint64 {
+	if tailStart <= headEnd {
+		return 0
+	}
+	return tailStart - headEnd
+}

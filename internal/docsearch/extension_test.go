@@ -225,3 +225,46 @@ func TestSaveSettingsPatchKeepsTheFileAndItsOrder(t *testing.T) {
 		t.Fatalf("settings %+v", s)
 	}
 }
+
+func TestProjectSearchPrepareArgumentsAndAliases(t *testing.T) {
+	dir := setupDocsearchProject(t)
+	writeProjectFile(t, dir, "sub/alpha.go", "package sub\n\nfunc AlphaTarget() {}\n")
+	writeProjectFile(t, dir, "other/alpha.go", "package other\n\nfunc AlphaTarget() {}\n")
+	waitForProject(t, dir)
+
+	tool := NewToolForce(dir).(*agentTool)
+	prepared, err := tool.PrepareArguments([]byte(`{"query":"AlphaTarget","limit":1,"dir":"sub"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prepared), `"k":1`) || !strings.Contains(string(prepared), `"path":"sub"`) {
+		t.Fatalf("PrepareArguments = %s", prepared)
+	}
+	// Canonical k/path win over aliases limit/file_path.
+	preparedWin, err := tool.PrepareArguments([]byte(`{"query":"AlphaTarget","k":2,"limit":1,"path":"sub","file_path":"other"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(preparedWin), `"k":2`) || !strings.Contains(string(preparedWin), `"path":"sub"`) || strings.Contains(string(preparedWin), `"limit"`) || strings.Contains(string(preparedWin), `"file_path"`) {
+		t.Fatalf("PrepareArguments canonical preservation = %s", preparedWin)
+	}
+	// When both aliases compete without canonical path, file_path wins over dir deterministically.
+	for i := range 20 {
+		preparedPrec, err := tool.PrepareArguments([]byte(`{"query":"AlphaTarget","dir":"other","file_path":"sub"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(preparedPrec), `"path":"sub"`) || strings.Contains(string(preparedPrec), `"file_path"`) || strings.Contains(string(preparedPrec), `"dir"`) {
+			t.Fatalf("iter %d: PrepareArguments alias precedence = %s", i, preparedPrec)
+		}
+	}
+	// Execute directly normalizes aliases even if PrepareArguments was skipped.
+	res, err := tool.Execute(context.Background(), "", []byte(`{"query":"AlphaTarget","limit":1,"file_path":"sub"}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := res.Content[0].(ai.TextContent).Text
+	if !strings.Contains(text, "sub/alpha.go") || strings.Contains(text, "other/alpha.go") {
+		t.Fatalf("unexpected Execute result: %q", text)
+	}
+}

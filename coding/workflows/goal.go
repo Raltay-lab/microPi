@@ -22,8 +22,11 @@ func (c *Controller) startGoalWithCriteria(objective string, criteria []coding.G
 	c.deactivateOtherModes("goal")
 	cfg := c.config().Goal
 	var baseCost float64
+	var baseTokens int
 	if c.sess != nil {
-		baseCost = c.sess.GetSessionStats().Cost
+		stats := c.sess.GetSessionStats()
+		baseCost = stats.Cost
+		baseTokens = stats.Tokens.Total
 	}
 	now := time.Now()
 	c.mu.Lock()
@@ -38,13 +41,16 @@ func (c *Controller) startGoalWithCriteria(objective string, criteria []coding.G
 			MaxRounds:         cfg.MaxRounds,
 			MaxDurationMin:    cfg.MaxDurationMin,
 			MaxCostUSD:        cfg.MaxCostUSD,
+			MaxTokens:         cfg.MaxTokens,
 			StartedAt:         &now,
 			InitialCostUSD:    baseCost,
+			InitialTokens:     baseTokens,
 			VerifyCommands:    verifyCmds,
 			Criteria:          criteria,
 		},
-		startedAt:   now,
-		initialCost: baseCost,
+		startedAt:     now,
+		initialCost:   baseCost,
+		initialTokens: baseTokens,
 	}
 	c.persistGoalLocked()
 	c.mu.Unlock()
@@ -89,6 +95,12 @@ func formatGoalRound(round, maxRounds int) string {
 	return fmt.Sprintf("Round %d", round)
 }
 
+// goalDurationExceeded reports whether elapsedMs has reached or exceeded maxDurationMin minutes
+// without overflowing 64-bit integer multiplication.
+func goalDurationExceeded(elapsedMs, maxDurationMin uint64) bool {
+	return maxDurationMin > 0 && elapsedMs/60000 >= maxDurationMin
+}
+
 func formatGoalPrompt(g coding.GoalSnapshot) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[WORKFLOW: /goal AUTONOMOUS LOOP — %s]\n", formatGoalRound(g.Round, g.MaxRounds))
@@ -131,8 +143,12 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 		return extension.AgentBeforeSettleEventResult{}, false
 	}
 	if evt.Outcome == extension.AgentActivityAborted {
+		summary := "Aborted by user"
+		if c.sess != nil && c.sess.MaxTokens() > 0 && c.sess.GetSessionStats().Tokens.Total >= c.sess.MaxTokens() {
+			summary = "reached session token budget"
+		}
 		c.goal.snap.Active = false
-		c.goal.snap.VerifierSummary = "Aborted by user"
+		c.goal.snap.VerifierSummary = summary
 		c.activeMode = ""
 		c.persistGoalLocked()
 		c.mu.Unlock()
@@ -185,7 +201,15 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 		}
 		return extension.AgentBeforeSettleEventResult{}, false
 	}
-	if g.MaxDurationMin > 0 && elapsed >= time.Duration(g.MaxDurationMin)*time.Minute {
+	var elapsedMs uint64
+	if elapsed > 0 {
+		elapsedMs = uint64(elapsed.Milliseconds())
+	}
+	var maxDurationMin uint64
+	if g.MaxDurationMin > 0 {
+		maxDurationMin = uint64(g.MaxDurationMin)
+	}
+	if goalDurationExceeded(elapsedMs, maxDurationMin) {
 		reason := fmt.Sprintf("reached max duration (%dm)", g.MaxDurationMin)
 		g.Active = false
 		g.VerifierSummary = reason
@@ -204,6 +228,24 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 		spent := c.sess.GetSessionStats().Cost - c.goal.initialCost
 		if spent >= g.MaxCostUSD {
 			reason := fmt.Sprintf("reached max cost budget ($%.2f / $%.2f)", spent, g.MaxCostUSD)
+			g.Active = false
+			g.VerifierSummary = reason
+			c.activeMode = ""
+			c.persistGoalLocked()
+			ui := c.lastUI
+			c.mu.Unlock()
+			c.syncActiveWorkflowTools()
+			c.notify()
+			if ui != nil {
+				ui.Notify("Goal paused: "+reason, "warning")
+			}
+			return extension.AgentBeforeSettleEventResult{}, false
+		}
+	}
+	if g.MaxTokens > 0 && c.sess != nil {
+		spentTokens := c.sess.GetSessionStats().Tokens.Total - c.goal.initialTokens
+		if spentTokens >= g.MaxTokens {
+			reason := fmt.Sprintf("reached max token budget (%d / %d tokens)", spentTokens, g.MaxTokens)
 			g.Active = false
 			g.VerifierSummary = reason
 			c.activeMode = ""
@@ -315,14 +357,60 @@ func goalUpdateTool(pi extension.API) extension.ToolDefinition {
 			if err := json.Unmarshal(args, &input); err != nil {
 				return extension.AgentToolResult{}, fmt.Errorf("invalid goal_update arguments: %w", err)
 			}
+			if len(input.Criteria) > 0 {
+				for i := range input.Criteria {
+					if strings.TrimSpace(input.Criteria[i].ID) == "" {
+						input.Criteria[i].ID = fmt.Sprintf("c%d", i+1)
+					}
+				}
+			}
+			var verifyCmds []string
+			if input.VerifyCommands != nil {
+				verifyCmds = make([]string, 0, len(input.VerifyCommands))
+				for _, cmd := range input.VerifyCommands {
+					if trimmed := strings.TrimSpace(cmd); trimmed != "" {
+						verifyCmds = append(verifyCmds, trimmed)
+					}
+				}
+			}
+
 			autoInit := false
 			ctrl.mu.Lock()
+			var prevCriteria []coding.GoalCriterionSnapshot
+			var prevVerifyCmds []string
+			if ctrl.goal != nil && ctrl.goal.snap.Active {
+				prevCriteria = ctrl.goal.snap.Criteria
+				prevVerifyCmds = ctrl.goal.snap.VerifyCommands
+			}
+			// µPi: validate criteria and verify_commands BEFORE mutating ctrl.goal / ctrl.activeMode / Objective / Criteria.
+			if len(input.Criteria) > 0 {
+				if dropped := droppedIncompleteCriteria(prevCriteria, input.Criteria); len(dropped) > 0 {
+					ctrl.mu.Unlock()
+					var fb strings.Builder
+					fb.WriteString("goal_update REJECTED: cannot drop incomplete acceptance criteria:\n")
+					for _, cr := range dropped {
+						fmt.Fprintf(&fb, "- [ ] (%s) %s\n", cr.ID, cr.Text)
+					}
+					fb.WriteString("Keep every incomplete criterion in the list until it is genuinely implemented and verified.")
+					return textResult(fb.String(), map[string]any{"rejected": true, "droppedCriteria": dropped}), nil
+				}
+			}
+			if input.VerifyCommands != nil && len(verifyCmds) == 0 && len(prevVerifyCmds) > 0 {
+				ctrl.mu.Unlock()
+				return textResult(
+					"goal_update REJECTED: cannot wipe non-empty verify_commands to an empty list. Keep existing verification commands or replace them with valid commands.",
+					map[string]any{"rejected": true, "reason": "empty_verify_commands"},
+				), nil
+			}
 			if ctrl.goal == nil {
 				cfg := ctrl.config().Goal
 				now := time.Now()
 				var baseCost float64
+				var baseTokens int
 				if ctrl.sess != nil {
-					baseCost = ctrl.sess.GetSessionStats().Cost
+					stats := ctrl.sess.GetSessionStats()
+					baseCost = stats.Cost
+					baseTokens = stats.Tokens.Total
 				}
 				ctrl.goal = &goalState{
 					snap: coding.GoalSnapshot{
@@ -331,11 +419,14 @@ func goalUpdateTool(pi extension.API) extension.ToolDefinition {
 						MaxRounds:      cfg.MaxRounds,
 						MaxDurationMin: cfg.MaxDurationMin,
 						MaxCostUSD:     cfg.MaxCostUSD,
+						MaxTokens:      cfg.MaxTokens,
 						StartedAt:      &now,
 						InitialCostUSD: baseCost,
+						InitialTokens:  baseTokens,
 					},
-					startedAt:   now,
-					initialCost: baseCost,
+					startedAt:     now,
+					initialCost:   baseCost,
+					initialTokens: baseTokens,
 				}
 				ctrl.activeMode = "goal"
 				autoInit = true
@@ -349,32 +440,10 @@ func goalUpdateTool(pi extension.API) extension.ToolDefinition {
 				}
 			}
 			if len(input.Criteria) > 0 {
-				for i := range input.Criteria {
-					if strings.TrimSpace(input.Criteria[i].ID) == "" {
-						input.Criteria[i].ID = fmt.Sprintf("c%d", i+1)
-					}
-				}
-				// µPi: prevent dropping incomplete acceptance criteria to shortcut goal_complete.
-				if dropped := droppedIncompleteCriteria(ctrl.goal.snap.Criteria, input.Criteria); len(dropped) > 0 {
-					ctrl.mu.Unlock()
-					var fb strings.Builder
-					fb.WriteString("goal_update REJECTED: cannot drop incomplete acceptance criteria:\n")
-					for _, cr := range dropped {
-						fmt.Fprintf(&fb, "- [ ] (%s) %s\n", cr.ID, cr.Text)
-					}
-					fb.WriteString("Keep every incomplete criterion in the list until it is genuinely implemented and verified.")
-					return textResult(fb.String(), map[string]any{"rejected": true, "droppedCriteria": dropped}), nil
-				}
 				ctrl.goal.snap.Criteria = input.Criteria
 			}
 			if input.VerifyCommands != nil {
-				cmds := make([]string, 0, len(input.VerifyCommands))
-				for _, cmd := range input.VerifyCommands {
-					if trimmed := strings.TrimSpace(cmd); trimmed != "" {
-						cmds = append(cmds, trimmed)
-					}
-				}
-				ctrl.goal.snap.VerifyCommands = cmds
+				ctrl.goal.snap.VerifyCommands = verifyCmds
 			}
 			ctrl.syncPlanProgressFromGoalLocked()
 			ctrl.persistGoalLocked()
@@ -690,7 +759,8 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 }
 
 // µPi: droppedIncompleteCriteria returns any incomplete criterion from prev that is missing
-// from next (matched by normalized ID or normalized Text), preventing silent scope shrinkage.
+// from next. Matching requires normalized Text so an agent cannot rewrite an incomplete
+// criterion's requirement simply by reusing its ID.
 func droppedIncompleteCriteria(prev, next []coding.GoalCriterionSnapshot) []coding.GoalCriterionSnapshot {
 	if len(prev) == 0 {
 		return nil
@@ -712,7 +782,11 @@ func droppedIncompleteCriteria(prev, next []coding.GoalCriterionSnapshot) []codi
 		}
 		id := strings.ToLower(strings.TrimSpace(cr.ID))
 		txt := strings.ToLower(strings.TrimSpace(cr.Text))
-		if (id != "" && nextIDs[id]) || (txt != "" && nextTexts[txt]) {
+		if txt != "" {
+			if nextTexts[txt] {
+				continue
+			}
+		} else if id != "" && nextIDs[id] {
 			continue
 		}
 		dropped = append(dropped, cr)
@@ -776,7 +850,7 @@ func registerGoalCommand(pi extension.API) {
 					return nil
 				}
 				if ui != nil {
-					ui.Notify(fmt.Sprintf("Active /goal (round %d/%d): %s", snap.Goal.Round, snap.Goal.MaxRounds, snap.Goal.Objective), "info")
+					ui.Notify(fmt.Sprintf("Active /goal (%s): %s", strings.ToLower(formatGoalRound(snap.Goal.Round, snap.Goal.MaxRounds)), snap.Goal.Objective), "info")
 				}
 				return nil
 			}

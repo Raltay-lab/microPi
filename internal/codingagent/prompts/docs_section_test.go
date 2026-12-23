@@ -29,9 +29,8 @@ func TestBuildDefaultPromptMatchesUpstreamLayout(t *testing.T) {
 		"- Use bash for file operations like ls, rg, find\n- Use read to examine files instead of cat or sed.\n- Use write only for new files or complete rewrites.\n" +
 		"- " + orderedCallsRule + "\n" + // µPi: microPi's ordered-calls rule.
 		"- " + automaticMessagesRule + "\n" + // µPi: microPi's automatic-messages rule.
-		"- " + persistenceRule + "\n" + // µPi: microPi's persistence rule.
-		"- " + integrityRule + "\n" + // µPi: microPi's integrity rule.
 		"- " + conciseReasoningRule + "\n" + // µPi: keep reasoning short.
+		"- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them\n" +
 		"- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>\n\n<docs>\n" + docsSectionAt(docs, "", "") + "\n</docs>\n\n<cwd>\n/work/app\n</cwd>"
 	if got != want {
 		t.Fatalf("prompt mismatch\n--- got ---\n%s\n--- want ---\n%s", got, want)

@@ -127,6 +127,7 @@ type Job struct {
 	KillOrigin     KillOrigin `json:"killOrigin,omitempty"`
 	Signal         string     `json:"signal,omitempty"`
 	Error          string     `json:"error,omitempty"`
+	silent         bool
 	// PendingAddressed holds hub messages addressed to this agent that no scoped take has claimed yet.
 	// µPi: 'Hardened wait' D6: an addressed SendMessage records the message here so the recipient's
 	// next scoped wait can claim it; inbox delivery is separate and unchanged.
@@ -176,7 +177,7 @@ func (h *JobHandle) End(status JobStatus, exitCode *int, tail string) {
 	if h == nil || h.mgr == nil || h.Job == nil {
 		return
 	}
-	h.mgr.endJob(h.Job.ID, status, exitCode, tail, EndDetails{})
+	h.mgr.endJob(h.Job.ID, status, exitCode, tail, EndDetails{}, false)
 }
 
 // EndWithDetails marks the job as finished with the given status, exit code, tail, and structured metadata.
@@ -184,7 +185,45 @@ func (h *JobHandle) EndWithDetails(status JobStatus, exitCode *int, tail string,
 	if h == nil || h.mgr == nil || h.Job == nil {
 		return
 	}
-	h.mgr.endJob(h.Job.ID, status, exitCode, tail, details)
+	h.mgr.endJob(h.Job.ID, status, exitCode, tail, details, false)
+}
+
+// EndSilent marks the job as finished and already reported under m.mu without emitting
+// listener events or waking waiters for this job.
+func (h *JobHandle) EndSilent(status JobStatus, exitCode *int, tail string) {
+	if h == nil || h.mgr == nil || h.Job == nil {
+		return
+	}
+	h.mgr.endJob(h.Job.ID, status, exitCode, tail, EndDetails{}, true)
+}
+
+// SetSilent marks the job as permanently silenced under m.mu so subsequent
+// NotifyParent and outbound SendMessage calls cannot enqueue reports, clear
+// ReportedBy, or wake listeners/waiters.
+func (h *JobHandle) SetSilent() {
+	if h == nil || h.mgr == nil || h.Job == nil {
+		return
+	}
+	h.mgr.SetSilent(h.Job.ID)
+}
+
+// SetSilent marks job id as permanently silenced under m.mu, setting ReportedBy
+// to ReportedMessage and clearing PendingReport so subsequent NotifyParent and
+// outbound SendMessage calls are no-ops.
+func (m *Manager) SetSilent(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	m.mu.Lock()
+	for _, j := range m.jobs {
+		if j.ID == id {
+			j.silent = true
+			j.ReportedBy = ReportedMessage
+			j.PendingReport = ""
+			break
+		}
+	}
+	m.mu.Unlock()
 }
 
 // Event is emitted on job start, update, end, or hub message delivery.
@@ -364,7 +403,7 @@ func signalNameFromExitCode(code int) string {
 	}
 }
 
-func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string, details EndDetails) {
+func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string, details EndDetails, silent bool) {
 	m.mu.Lock()
 	var target *Job
 	for _, j := range m.jobs {
@@ -399,6 +438,13 @@ func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string
 	target.KillOrigin = details.KillOrigin
 	target.Signal = details.Signal
 	target.Error = details.Error
+	if target.silent {
+		silent = true
+	}
+	if silent {
+		target.silent = true
+		target.ReportedBy = ReportedMessage
+	}
 	delete(m.specs, id)
 	delete(m.lastActivity, id)
 	var endCh chan struct{}
@@ -409,13 +455,24 @@ func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string
 	m.pruneLocked()
 	lis := m.copyListenersLocked()
 	snap := *target
-	// µPi: 'Hardened wait' D4: only waiters whose audience includes this job are signaled;
-	// hub-wide legacy waiters (empty scope) still see every event.
-	waiters := m.waitersForJobLocked(target)
+	var waiters []*waiterEntry
+	if !silent {
+		// µPi: 'Hardened wait' D4: only waiters whose audience includes this job are signaled;
+		// hub-wide legacy waiters (empty scope) still see every event.
+		waiters = m.waitersForJobLocked(target)
+	}
 	m.mu.Unlock()
 
 	if endCh != nil {
 		close(endCh)
+	}
+	if silent {
+		// Emit a non-wake UI refresh event so footer/drawer status redraws immediately
+		// without triggering JobReporter (which filters "end"/"update") or waking waiters.
+		for _, fn := range lis {
+			fn(Event{Type: "silent_end", Job: snap})
+		}
+		return
 	}
 	for _, fn := range lis {
 		fn(Event{Type: "end", Job: snap})
@@ -461,6 +518,21 @@ func (m *Manager) pruneLocked() {
 			i++
 		}
 	}
+}
+
+// IsSilent reports whether job id was marked permanently silent via SetSilent or EndSilent.
+func (m *Manager) IsSilent(id string) bool {
+	if m == nil || id == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, j := range m.jobs {
+		if j.ID == id {
+			return j.silent
+		}
+	}
+	return false
 }
 
 // List returns snapshots of all tracked jobs, oldest first.
@@ -543,7 +615,7 @@ func (m *Manager) Kill(id string) bool {
 func (m *Manager) KillWithOrigin(id string, origin KillOrigin) bool {
 	m.mu.Lock()
 	spec, ok := m.specs[id]
-	if !ok {
+	if !ok || spec.Kill == nil {
 		m.mu.Unlock()
 		return false
 	}
@@ -554,9 +626,7 @@ func (m *Manager) KillWithOrigin(id string, origin KillOrigin) bool {
 		m.killing[id] = origin
 	}
 	m.mu.Unlock()
-	if spec.Kill != nil {
-		spec.Kill()
-	}
+	spec.Kill()
 	return true
 }
 

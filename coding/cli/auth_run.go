@@ -26,8 +26,16 @@ import (
 // builtinNativeLoginProviders returns µPi's built-in native login-capable providers
 // (radiance, ollama-cloud, and llama.cpp unless stripped).
 func builtinNativeLoginProviders() []*ai.ModelsProvider {
+	return builtinNativeLoginProvidersWith(false)
+}
+
+func builtinNativeLoginProvidersWith(offlineRadiance bool) []*ai.ModelsProvider {
+	radianceCtrl := radianceext.NewController()
+	if offlineRadiance {
+		radianceCtrl.DisableBackgroundRefresh()
+	}
 	providers := []*ai.ModelsProvider{
-		radianceext.NewController().ModelsProvider(),
+		radianceCtrl.ModelsProvider(),
 		ollamacloudext.NewModelsProvider(ollamacloudext.Options{}),
 	}
 	if llamaProvider := llamaNativeProvider(); llamaProvider != nil {
@@ -60,7 +68,7 @@ func registerBuiltinNativeModelProviders(modelRuntime interface {
 }
 
 func registerBuiltinNativeRequestAuthProviders(runtime *codingagent.RequestAuthRuntime) {
-	for _, provider := range builtinNativeLoginProviders() {
+	for _, provider := range builtinNativeLoginProvidersWith(true) {
 		runtime.RegisterNativeProvider(provider)
 	}
 }

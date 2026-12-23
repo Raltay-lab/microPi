@@ -75,7 +75,7 @@ func (m *Manager) notifyParent(id, summary string) {
 			break
 		}
 	}
-	if target == nil {
+	if target == nil || target.silent {
 		m.mu.Unlock()
 		return
 	}
@@ -114,6 +114,17 @@ func (m *Manager) SendMessage(from, to, body string) (HubMessage, error) {
 	}
 
 	m.mu.Lock()
+	var sender *Job
+	for _, j := range m.jobs {
+		if j.ID == from {
+			sender = j
+			break
+		}
+	}
+	if sender != nil && sender.silent {
+		m.mu.Unlock()
+		return HubMessage{}, nil
+	}
 	m.msgSeq++
 	msg := HubMessage{
 		ID:        fmt.Sprintf("msg%d", m.msgSeq),
@@ -125,13 +136,6 @@ func (m *Manager) SendMessage(from, to, body string) (HubMessage, error) {
 	}
 
 	if to == RootAgentID {
-		var sender *Job
-		for _, j := range m.jobs {
-			if j.ID == from {
-				sender = j
-				break
-			}
-		}
 		m.appendMessageLocked(msg)
 		var snap Job
 		var waiters []*waiterEntry

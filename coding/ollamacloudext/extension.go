@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -224,6 +225,24 @@ func fetchModels(refresh ai.RefreshModelsContext, defaultBaseURL string, client 
 		return nil, nil
 	}
 
+	fallbacks := make(map[string]*ai.Model, len(defaultBaselineModels))
+	for _, spec := range defaultBaselineModels {
+		fallbacks[spec.id] = buildChatModel(spec.id, baseURL, spec.contextWindow, spec.reasoning, spec.vision)
+	}
+	if refresh.Stored != nil {
+		for _, anyModel := range refresh.Stored.Models {
+			if m, ok := anyModel.(*ai.Model); ok && m != nil && m.ID != "" {
+				if _, exists := fallbacks[m.ID]; exists {
+					continue
+				}
+				cp := *m
+				cp.Input = slices.Clone(m.Input)
+				cp.ProviderMeta.BaseURL = baseURL
+				fallbacks[m.ID] = &cp
+			}
+		}
+	}
+
 	type showResult struct {
 		model *ai.Model
 		keep  bool
@@ -243,8 +262,14 @@ func fetchModels(refresh ai.RefreshModelsContext, defaultBaseURL string, client 
 			}
 			info, err := fetchShowInfo(ctx, client, apiRoot, apiKey, modelName)
 			if err != nil {
-				// Fall back to safe defaults on transient per-model /api/show errors
-				// so a single hiccup does not drop the model from discovery.
+				// Preserve cached/baseline capability metadata on transient per-model
+				// /api/show errors so a single hiccup does not degrade capabilities.
+				if fb, ok := fallbacks[modelName]; ok {
+					cp := *fb
+					cp.Input = slices.Clone(fb.Input)
+					results[idx] = showResult{model: &cp, keep: true}
+					return
+				}
 				results[idx] = showResult{
 					model: buildChatModel(modelName, baseURL, defaultContextWindow, false, false),
 					keep:  true,
@@ -355,19 +380,35 @@ func fetchShowInfo(ctx context.Context, client *http.Client, apiRoot, apiKey, mo
 }
 
 func extractContextLength(modelInfo map[string]any) int {
-	for k, v := range modelInfo {
-		if !strings.HasSuffix(k, ".context_length") && k != "context_length" {
-			continue
-		}
+	parsePositive := func(v any) (int, bool) {
 		switch n := v.(type) {
 		case float64:
-			if n > 0 {
-				return int(n)
+			if n >= 1 && !math.IsInf(n, 0) && !math.IsNaN(n) && n <= float64(math.MaxInt32) {
+				return int(n), true
 			}
 		case int:
 			if n > 0 {
-				return n
+				return n, true
 			}
+		}
+		return 0, false
+	}
+	if v, ok := modelInfo["context_length"]; ok {
+		if n, valid := parsePositive(v); valid {
+			return n
+		}
+	}
+	keys := make([]string, 0, len(modelInfo))
+	for k := range modelInfo {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !strings.HasSuffix(k, ".context_length") {
+			continue
+		}
+		if n, valid := parsePositive(modelInfo[k]); valid {
+			return n
 		}
 	}
 	return defaultContextWindow

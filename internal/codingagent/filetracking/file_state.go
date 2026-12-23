@@ -67,7 +67,7 @@ type UnsavedOverlay struct {
 }
 
 // ErrUnreadFile is returned when modifying an existing file that has not been read yet.
-var ErrUnreadFile = errors.New("File has not been read yet. Read it first before writing to it.")
+var ErrUnreadFile = errors.New("File has not been read yet. Read it first before modifying it.")
 
 // ErrStaleFile is returned when an existing file changed on disk since the agent last read or wrote it.
 var ErrStaleFile = errors.New("File has been modified since it was last read (either by the user or an external tool). Read the file again before editing it.")

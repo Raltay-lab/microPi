@@ -94,6 +94,9 @@ type Args struct {
 	ExcludeTools []string
 	// Remote specifies an SSH remote target (host:dir) for --remote.
 	Remote string
+	// MaxTokens is an opt-in session token budget cap (0 = disabled/unlimited).
+	MaxTokens    int
+	maxTokensSet bool
 	// ListModels prints available models and exits. Optional search pattern.
 	// Mirrors upstream --list-models (args.ts:147).
 	ListModels    string
@@ -296,6 +299,26 @@ func parseArgs(args []string) Args {
 			flags.Remote = args[i]
 		case strings.HasPrefix(arg, "--remote="):
 			flags.Remote = strings.TrimPrefix(arg, "--remote=")
+		case arg == "--max-tokens":
+			if i+1 >= len(args) {
+				flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: "--max-tokens requires a value (e.g. 4000000, 4M, 500k; 0 disables)"})
+			} else {
+				i++
+				if limit, err := coding.ParseTokenBudget(args[i]); err != nil {
+					flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: fmt.Sprintf("Invalid --max-tokens value %q: %v. Expected non-negative integer or k/m suffix (e.g. 4M, 500k, 4_000_000; 0 disables).", args[i], err)})
+				} else {
+					flags.MaxTokens = limit
+					flags.maxTokensSet = true
+				}
+			}
+		case strings.HasPrefix(arg, "--max-tokens="):
+			raw := strings.TrimPrefix(arg, "--max-tokens=")
+			if limit, err := coding.ParseTokenBudget(raw); err != nil {
+				flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: fmt.Sprintf("Invalid --max-tokens value %q: %v. Expected non-negative integer or k/m suffix (e.g. 4M, 500k, 4_000_000; 0 disables).", raw, err)})
+			} else {
+				flags.MaxTokens = limit
+				flags.maxTokensSet = true
+			}
 		case arg == "--session" && i+1 < len(args):
 			i++
 			flags.Session = args[i]
@@ -579,11 +602,16 @@ func microPiHelp(text string) string {
 	if !strings.Contains(out, "--remote ") {
 		out = strings.Replace(out, "\nExamples:\n", "\nµPi Options:\n"+remoteOpt+"\nExamples:\n", 1)
 	}
+	const maxTokensOpt = "  --max-tokens <N>                 Opt-in session token budget cap (e.g. 4M, 500k, 4_000_000; default: 0/unlimited)\n"
+	if !strings.Contains(out, "--max-tokens ") {
+		out = strings.Replace(out, remoteOpt, remoteOpt+maxTokensOpt, 1)
+	}
 	const extraEnv = "" +
 		"  PI_CHECKS                        - Background compiler/linter checks (off/0/false or comma-separated list)\n" +
 		"  PI_CHECKS_WAIT                   - Seconds to wait for edit checks before settling (default: 30)\n" +
 		"  PI_DOCSEARCH                     - Set to off/0/false to disable project docsearch indexing\n" +
 		"  PI_REMOTE                        - Initial SSH remote target (<host>[:<folder>])\n" +
+		"  MICROPI_MAX_TOKENS               - Opt-in session token budget cap (same format as --max-tokens; default: 0/unlimited)\n" +
 		"  MICROPI_USE_PI_DIRS              - Set to 1 to read legacy ~/.pi directories\n"
 	if !strings.Contains(out, "PI_CHECKS") {
 		out = strings.Replace(out, "  MICROPI_CODING_AGENT_DIR         - Config directory (default: ~/.micropi/agent)\n",

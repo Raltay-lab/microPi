@@ -80,11 +80,12 @@ func (t *FindTool) ExecutionMode() agent.ToolExecutionMode { return agent.ToolMo
 
 // µPi: findPrepareAliases normalizes common LLM path and pattern aliases before validation.
 var findPrepareAliases = map[string]string{
-	"file_path": "path",
-	"dir":       "path",
-	"directory": "path",
-	"glob":      "pattern",
-	"query":     "pattern",
+	"file_path":     "path",
+	"absolute_path": "path",
+	"dir":           "path",
+	"directory":     "path",
+	"glob":          "pattern",
+	"query":         "pattern",
 }
 
 // PrepareArguments implements agent.ArgumentPreparer, normalizing common find aliases before validation.

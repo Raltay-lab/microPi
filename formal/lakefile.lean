@@ -10,6 +10,18 @@ lean_lib «Teamwork» where
   srcDir := "."
   globs := #[.submodules `Teamwork, .submodules `Swarm, .submodules `Hub, .submodules `Autoresearch]
 
+/-- Opt-in token-budget hard-stop lifecycle model and invariants. -/
+@[default_target]
+lean_lib «TokenBudget» where
+  srcDir := "."
+  globs := #[.one `TokenBudget]
+
+/-- Cross-harness regression invariants from formal/code audits. -/
+@[default_target]
+lean_lib «HarnessInvariants» where
+  srcDir := "."
+  globs := #[.one `HarnessInvariants]
+
 /-- Spec coverage registry consumed by the `spec-manifest` generator. -/
 lean_lib «Spec» where
   srcDir := "."

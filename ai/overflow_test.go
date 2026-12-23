@@ -74,4 +74,19 @@ func TestIsContextOverflowSilentUsage(t *testing.T) {
 	if IsContextOverflow(message, 0) {
 		t.Error("without a context window the usage cases are disabled")
 	}
+	if IsContextOverflow(message, -128000) {
+		t.Error("negative context window must disable usage-based overflow checks")
+	}
+	const maxInt = int(^uint(0) >> 1)
+	wrapStop := AssistantMessage{StopReason: StopReasonStop, Usage: Usage{Input: maxInt, CacheRead: 100}}
+	if !IsContextOverflow(wrapStop, 128000) {
+		t.Error("Input+CacheRead wrapping signed int must still detect stop overflow")
+	}
+	wrapLength := AssistantMessage{StopReason: StopReasonLength, Usage: Usage{Input: maxInt, CacheRead: 100, Output: 0}}
+	if !IsContextOverflow(wrapLength, 128000) {
+		t.Error("Input+CacheRead wrapping signed int must still detect zero-output length overflow")
+	}
+	if IsContextOverflow(wrapLength, -1) {
+		t.Error("negative context window must disable length-stop overflow check")
+	}
 }

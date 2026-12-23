@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
@@ -68,21 +69,55 @@ func (t *WriteStdinTool) Execute(ctx context.Context, _ string, rawParams json.R
 		if math.IsNaN(*p.YieldTimeMs) || math.IsInf(*p.YieldTimeMs, 0) || *p.YieldTimeMs < 0 {
 			return shellToolError("write_stdin: invalid yield_time_ms"), nil
 		}
-		yield = time.Duration(*p.YieldTimeMs * float64(time.Millisecond))
-		if yield > maxPTYYield {
-			yield = maxPTYYield
+		ms := *p.YieldTimeMs
+		if maxMs := float64(maxPTYYield / time.Millisecond); ms > maxMs {
+			ms = maxMs
+		}
+		yield = time.Duration(ms * float64(time.Millisecond))
+		if yield > 0 {
+			yield = time.Duration(clampPositiveDuration(uint64(yield), 0, uint64(maxPTYYield)))
 		}
 	}
 
 	res, err := t.PTY.WriteAndRead(ctx, sessionID, p.Chars, yield)
 	if err != nil {
-		return shellToolError(err.Error()), nil
+		msg := err.Error()
+		if strings.HasPrefix(sessionID, "bg") && strings.Contains(msg, "unknown PTY session") {
+			msg += " (background bash jobs use wait, not write_stdin)"
+		}
+		return shellToolError(msg), nil
 	}
 	return formatPTYStepResult(res), nil
 }
 
+// capPTYOutput limits returned PTY output to shellMaxBytes using a UTF-8-safe head/tail split.
+func capPTYOutput(text string) string {
+	if len(text) <= shellMaxBytes {
+		return text
+	}
+	headLimit := int(truncateHeadBytes(uint64(shellMaxBytes), uint64(shellHeadBytes)))
+	tailLimit := int(truncateTailBytes(uint64(shellMaxBytes), uint64(headLimit)))
+	headEnd := headLimit
+	for headEnd > 0 && !utf8.RuneStart(text[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(text) - tailLimit
+	for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+		tailStart++
+	}
+	if headEnd >= tailStart {
+		return text
+	}
+	omitted := int(headTailOmittedBytes(uint64(headEnd), uint64(tailStart)))
+	notice := fmt.Sprintf("\n\n[... %s omitted from PTY output (exceeded %s limit) ...]\n\n", FormatSize(omitted), FormatSize(shellMaxBytes))
+	if omitted <= len(notice) {
+		return text
+	}
+	return text[:headEnd] + notice + text[tailStart:]
+}
+
 func formatPTYStepResult(res ptyStepResult) agent.AgentToolResult {
-	text := res.Output
+	text := capPTYOutput(res.Output)
 	if text == "" {
 		text = "(no output)"
 	}

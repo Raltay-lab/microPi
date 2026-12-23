@@ -253,27 +253,138 @@ func (c *cutOffResponses) applyLearnedThinking(model *ai.Model) *ai.Model {
 	return &cloned
 }
 
+// thinkingLevelRank maps a canonical thinking level to its 0..6 rank in allThinkingLevels.
+func thinkingLevelRank(level ai.ModelThinkingLevel) (uint8, bool) {
+	switch level {
+	case ai.ThinkingOff:
+		return 0, true
+	case ai.ThinkingMinimal:
+		return 1, true
+	case ai.ThinkingLow:
+		return 2, true
+	case ai.ThinkingMedium:
+		return 3, true
+	case ai.ThinkingHigh:
+		return 4, true
+	case ai.ThinkingXHigh:
+		return 5, true
+	case ai.ThinkingMax:
+		return 6, true
+	default:
+		return 0, false
+	}
+}
+
+// thinkingLevelsMask encodes canonical thinking levels into bits 0..6 (off..max).
+func thinkingLevelsMask(levels []ai.ModelThinkingLevel) uint8 {
+	var mask uint8
+	for _, l := range levels {
+		if r, ok := thinkingLevelRank(l); ok {
+			mask |= 1 << r
+		}
+	}
+	return mask
+}
+
+// hasStepDownThinkingLevel reports whether mask (bits 0..6 for off..max) includes
+// at least one step-down thinking level (bits 1..6: minimal..max).
+func hasStepDownThinkingLevel(mask uint8) bool {
+	return (mask % 128) >= 2
+}
+
+// stepDownThinkingRank steps a 0-based thinking rank down by inARow consecutive
+// cut-offs, saturating at 0 so it never underflows and terminates at rank 0.
+func stepDownThinkingRank(at, inARow uint32) uint32 {
+	if inARow >= at {
+		return 0
+	}
+	return at - inARow
+}
+
+// nearestSupportedThinkingRank picks the rank (0..6 for off..max) from mask
+// matching target when supported, otherwise the nearest lower supported rank,
+// otherwise the nearest higher supported rank. Returns target when mask is 0
+// and fallback when target > 6 or no bit in 0..6 is set.
+func nearestSupportedThinkingRank(target, mask, fallback uint8) uint8 {
+	if mask == 0 {
+		return target
+	}
+	if target > 6 {
+		return fallback
+	}
+	// Exact match or nearest lower supported level.
+	if target >= 6 && (mask/64)%2 == 1 {
+		return 6
+	}
+	if target >= 5 && (mask/32)%2 == 1 {
+		return 5
+	}
+	if target >= 4 && (mask/16)%2 == 1 {
+		return 4
+	}
+	if target >= 3 && (mask/8)%2 == 1 {
+		return 3
+	}
+	if target >= 2 && (mask/4)%2 == 1 {
+		return 2
+	}
+	if target >= 1 && (mask/2)%2 == 1 {
+		return 1
+	}
+	if mask%2 == 1 {
+		return 0
+	}
+	// Nearest higher supported level.
+	if target < 1 && (mask/2)%2 == 1 {
+		return 1
+	}
+	if target < 2 && (mask/4)%2 == 1 {
+		return 2
+	}
+	if target < 3 && (mask/8)%2 == 1 {
+		return 3
+	}
+	if target < 4 && (mask/16)%2 == 1 {
+		return 4
+	}
+	if target < 5 && (mask/32)%2 == 1 {
+		return 5
+	}
+	if target < 6 && (mask/64)%2 == 1 {
+		return 6
+	}
+	return fallback
+}
+
 func (c *cutOffResponses) allowedStepDownLevels(model *ai.Model) []ai.ModelThinkingLevel {
 	if model != nil {
 		if wire := c.learnedWireFor(model); len(wire) > 0 {
-			filtered := make([]ai.ModelThinkingLevel, 0, len(wire))
+			var mask uint8
 			for _, l := range cutOffThinkingLevels {
 				if _, ok := wire[l]; ok {
-					filtered = append(filtered, l)
+					if r, valid := thinkingLevelRank(l); valid {
+						mask |= 1 << r
+					}
 				}
 			}
-			if len(filtered) > 0 {
+			if hasStepDownThinkingLevel(mask) {
+				filtered := make([]ai.ModelThinkingLevel, 0, len(wire))
+				for _, l := range cutOffThinkingLevels {
+					if _, ok := wire[l]; ok {
+						filtered = append(filtered, l)
+					}
+				}
 				return filtered
 			}
 		}
 		if supported := ai.GetSupportedThinkingLevels(model); len(supported) > 0 {
-			filtered := make([]ai.ModelThinkingLevel, 0, len(supported))
-			for _, l := range cutOffThinkingLevels {
-				if slices.Contains(supported, l) {
-					filtered = append(filtered, l)
+			if hasStepDownThinkingLevel(thinkingLevelsMask(supported)) {
+				filtered := make([]ai.ModelThinkingLevel, 0, len(supported))
+				for _, l := range cutOffThinkingLevels {
+					if slices.Contains(supported, l) {
+						filtered = append(filtered, l)
+					}
 				}
-			}
-			if len(filtered) > 0 {
 				return filtered
 			}
 		}
@@ -307,32 +418,25 @@ func (c *cutOffResponses) thinkingLevelForModel(level ai.ModelThinkingLevel, mod
 	}
 	at := slices.Index(levels, effective)
 	inARow := int(c.inARow.Load())
-	if inARow == 0 || at <= 0 {
+	if inARow <= 0 || at <= 0 {
 		return effective
 	}
-	return levels[max(0, at-inARow)]
+	return levels[int(stepDownThinkingRank(uint32(at), uint32(inARow)))]
 }
 
 func nearestSupportedThinking(target ai.ModelThinkingLevel, supported []ai.ModelThinkingLevel) ai.ModelThinkingLevel {
 	if len(supported) == 0 {
 		return target
 	}
-	idx := slices.Index(allThinkingLevels, target)
-	if idx < 0 {
+	targetRank, ok := thinkingLevelRank(target)
+	if !ok {
 		return supported[0]
 	}
-	// Prefer stepping down to the nearest lower supported level, else up.
-	for i := idx; i >= 0; i-- {
-		if slices.Contains(supported, allThinkingLevels[i]) {
-			return allThinkingLevels[i]
-		}
+	mask := thinkingLevelsMask(supported)
+	if mask == 0 {
+		return supported[0]
 	}
-	for i := idx + 1; i < len(allThinkingLevels); i++ {
-		if slices.Contains(supported, allThinkingLevels[i]) {
-			return allThinkingLevels[i]
-		}
-	}
-	return supported[0]
+	return allThinkingLevels[nearestSupportedThinkingRank(targetRank, mask, 0)]
 }
 
 // answer returns the notice to put ahead of the next request when message did nothing (cut off at the output limit, maxTokens being the
@@ -345,16 +449,23 @@ func (c *cutOffResponses) answerForModel(message *agent.AssistantMessage, maxTok
 	if message == nil {
 		return nil
 	}
+	contextWindow := 0
+	if model != nil {
+		contextWindow = model.Capabilities.ContextWindow
+	}
 	switch message.StopReason {
 	case ai.StopReasonLength:
-		return c.answerCutOff(message, maxTokens)
+		return c.answerCutOff(message, maxTokens, contextWindow)
 	case ai.StopReasonStop:
 		if message.ErrorMessage == "" && thinkingOnly(message) {
 			return c.answerSilentStop()
 		}
-	case ai.StopReasonError:
+		if isEmptyStopResponse(message) {
+			return nil
+		}
+	case ai.StopReasonError, ai.StopReasonAborted:
 		// Unsupported-thinking recovery runs in session_recovery.go (handlePostAgentRun + omitRecoveryAttempt).
-		// Do not reset inARow or silentInARow on errors so alternating cut-offs and errors still terminate.
+		// Do not reset inARow, silentInARow, or unsupportedInARow on errors or aborts so alternating failures still terminate.
 		return nil
 	}
 	// The response did something: the counts start over. Both reset only here, so alternating cut-offs and silent stops still end.
@@ -365,20 +476,13 @@ func (c *cutOffResponses) answerForModel(message *agent.AssistantMessage, maxTok
 }
 
 // answerCutOff handles a response stopped at the output limit.
-func (c *cutOffResponses) answerCutOff(message *agent.AssistantMessage, maxTokens int) *agent.AgentMessage {
-	// Only a response that did nothing but think: one cut off in its answer text ends as before (Pi's behaviour).
-	for _, block := range message.Content {
-		switch block := block.(type) {
-		case ai.ToolCall:
-			return nil
-		case ai.TextContent:
-			if strings.TrimSpace(block.Text) != "" {
-				return nil
-			}
-		}
+func (c *cutOffResponses) answerCutOff(message *agent.AssistantMessage, maxTokens, contextWindow int) *agent.AgentMessage {
+	// Only a response that did nothing but think: one cut off in its answer text (or with no thinking content at all) ends as before (Pi's behaviour).
+	if !thinkingOnly(message) {
+		return nil
 	}
-	// Cut off below the output limit: the context ran out, which compact-and-retry handles.
-	if maxTokens > 0 && icodingagent.IsRecoverableLength(message, maxTokens) {
+	// Cut off below the output limit or on context overflow: compact-and-retry handles it.
+	if (maxTokens > 0 && icodingagent.IsRecoverableLength(message, maxTokens)) || icodingagent.IsContextOverflow(message, contextWindow) {
 		return nil
 	}
 	if c.inARow.Load() >= maxCutOffNotices {
@@ -386,6 +490,21 @@ func (c *cutOffResponses) answerCutOff(message *agent.AssistantMessage, maxToken
 	}
 	c.inARow.Add(1)
 	return noticeMessage(CutOffMessageType, cutOffNotice)
+}
+
+// isEmptyStopResponse reports whether a StopReasonStop message contains no non-whitespace text and no tool calls.
+func isEmptyStopResponse(message *agent.AssistantMessage) bool {
+	for _, block := range message.Content {
+		switch block := block.(type) {
+		case ai.ToolCall:
+			return false
+		case ai.TextContent:
+			if strings.TrimSpace(block.Text) != "" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // answerSilentStop handles a normal stop with thinking only.

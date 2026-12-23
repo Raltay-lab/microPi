@@ -7,6 +7,7 @@ package ai
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"strings"
 )
 
@@ -111,7 +112,14 @@ const zaiNoPlanHint = "Z.AI code 1113: no GLM Coding Plan or account balance is 
 
 // isZaiHost reports whether a request went to Z.AI: the international API or the China endpoint open.bigmodel.cn.
 func isZaiHost(host string) bool {
-	return host == "api.z.ai" || strings.HasSuffix(host, ".bigmodel.cn")
+	host = strings.ToLower(strings.TrimSpace(host))
+	if strings.IndexByte(host, ':') >= 0 {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+	}
+	host = strings.TrimSuffix(host, ".")
+	return host == "api.z.ai" || host == "bigmodel.cn" || strings.HasSuffix(host, ".bigmodel.cn")
 }
 
 // explainZaiPlanRefusal appends zaiNoPlanHint to a failed request's error when a Z.AI host answered code 1113, so the

@@ -128,16 +128,16 @@ func (q *stdoutQueue) drain() {
 			q.spare = batch[:0]
 			continue
 		}
-		q.writing = true
-		q.mu.Unlock()
 		if hasDeadline {
 			_ = conn.SetWriteDeadline(time.Now().Add(stdoutConnWriteTimeout)) //portlint:allow clock a socket write deadline is a wall-clock bound on the peer, not session time
 		}
+		q.writing = true
+		q.mu.Unlock()
 		_, err := q.w.Write(batch)
-		if hasDeadline && err == nil {
+		q.mu.Lock()
+		if hasDeadline && err == nil && !q.failed {
 			_ = conn.SetWriteDeadline(time.Time{})
 		}
-		q.mu.Lock()
 		report := false
 		if err != nil {
 			report = q.failLocked()

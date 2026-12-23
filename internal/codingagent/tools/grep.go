@@ -100,15 +100,17 @@ func (t *GrepTool) ExecutionMode() agent.ToolExecutionMode { return agent.ToolMo
 // µPi: grepPrepareAliases normalizes Claude/Qwen grep flags plus common LLM path/pattern
 // aliases before schema validation so stringified numbers/booleans are coerced automatically.
 var grepPrepareAliases = map[string]string{
-	"-i":         "ignoreCase",
-	"-C":         "context",
-	"head_limit": "limit",
-	"include":    "glob",
-	"file_path":  "path",
-	"dir":        "path",
-	"directory":  "path",
-	"regex":      "pattern",
-	"query":      "pattern",
+	"-i":            "ignoreCase",
+	"ignore_case":   "ignoreCase",
+	"-C":            "context",
+	"head_limit":    "limit",
+	"include":       "glob",
+	"file_path":     "path",
+	"absolute_path": "path",
+	"dir":           "path",
+	"directory":     "path",
+	"regex":         "pattern",
+	"query":         "pattern",
 }
 
 // PrepareArguments implements agent.ArgumentPreparer, normalizing common grep aliases before validation.

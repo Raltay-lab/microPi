@@ -246,16 +246,19 @@ func (s *Session) runPostAgentRuns(ctx context.Context, messages []agent.AgentMe
 // runPostAgentRunsWith is runPostAgentRuns with the continuation supplied by
 // the caller, which decides whether the Session lock is held across it.
 func (s *Session) runPostAgentRunsWith(ctx context.Context, messages []agent.AgentMessage, runErr error, resume func(context.Context) ([]agent.AgentMessage, error)) ([]agent.AgentMessage, error) {
-	for !s.agentRunAborted(ctx) {
+	for !s.agentRunAborted(ctx) && !s.tokenBudgetStopped() {
 		continueRun, err := s.handlePostAgentRun(ctx)
 		if err != nil {
 			return messages, err
+		}
+		if s.tokenBudgetStopped() {
+			break
 		}
 		if !continueRun && !s.agentRunAborted(ctx) {
 			// µPi: errors the checks of this run's edits report come as queued messages, which make the run go on (agent-session.ts
 			// _startRun, _waitForChecks).
 			s.waitForChecks(ctx)
-			if s.agentRunAborted(ctx) {
+			if s.agentRunAborted(ctx) || s.tokenBudgetStopped() {
 				break
 			}
 			continueRun, err = s.runBeforeSettleBoundary(ctx)
@@ -263,12 +266,12 @@ func (s *Session) runPostAgentRunsWith(ctx context.Context, messages []agent.Age
 				return messages, err
 			}
 		}
-		if !continueRun || s.agentRunAborted(ctx) {
+		if !continueRun || s.agentRunAborted(ctx) || s.tokenBudgetStopped() {
 			break
 		}
 		messages, runErr = resume(ctx)
 	}
-	if s.agentRunAborted(ctx) {
+	if s.agentRunAborted(ctx) || s.tokenBudgetStopped() {
 		s.finishCancelledRetry()
 	}
 	return messages, runErr
@@ -280,13 +283,14 @@ func (s *Session) runPostAgentRunsWith(ctx context.Context, messages []agent.Age
 func (s *Session) handlePostAgentRun(ctx context.Context) (bool, error) {
 	message := s.lastAssistantMessage
 	s.lastAssistantMessage = nil
-	if s.agentRunAborted(ctx) {
+	if s.tokenBudgetStopped() || s.agentRunAborted(ctx) {
 		s.finishCancelledRetry()
 		return false, nil
 	}
 	if message == nil {
 		return s.agent.HasQueuedMessages(), nil
 	}
+	unsupportedThinkingMatched := message.StopReason == ai.StopReasonError && len(parseSupportedThinkingLevelWire(message.ErrorMessage)) > 0
 	if s.canRecoverUnsupportedThinking(message) {
 		model := s.modelForMessage(message)
 		if model == nil {
@@ -299,7 +303,20 @@ func (s *Session) handlePostAgentRun(ctx context.Context) (bool, error) {
 			return !s.agentRunAborted(ctx), nil
 		}
 	}
-	if s.isRetryableSessionError(message) {
+	mediaLimitMatched := message.StopReason == ai.StopReasonError && parseMediaLimitMessage(message).kind != mediaLimitNone
+	if s.canRecoverMediaLimit(message) {
+		model := s.modelForMessage(message)
+		if model == nil {
+			model = s.limitsModel()
+		}
+		if s.mediaLimits.learn(message, model) {
+			if err := s.omitRecoveryAttempt(message); err != nil {
+				return false, err
+			}
+			return !s.agentRunAborted(ctx), nil
+		}
+	}
+	if !unsupportedThinkingMatched && !mediaLimitMatched && s.isRetryableSessionError(message) {
 		retrying, err := s.prepareRetry(ctx, message)
 		if err != nil {
 			return false, err
@@ -477,13 +494,14 @@ type assistantEndNote struct {
 func (s *Session) noteAssistantMessageEnd(message *agent.AssistantMessage) assistantEndNote {
 	// µPi: include empty StopReasonStop retries in willRetry and guard retryAttempt so it
 	// is not reset to 0 while an empty-response retry sequence is active or exhausting.
-	retryEmpty := s.willRetryEmptyResponse(message)
+	retryEmpty := !s.tokenBudgetStopped() && s.willRetryEmptyResponse(message)
 	note := assistantEndNote{willRetry: s.willRetryAfterAgentEnd(message) || retryEmpty}
 	if message.StopReason != ai.StopReasonError && message.StopReason != ai.StopReasonLength {
 		s.overflowRecoveryAttempted.Store(false)
 	}
 	if message.StopReason != ai.StopReasonError && !s.isRetryableEmptyResponse(message) {
 		note.retryEnded = s.retryAttempt.Swap(0)
+		s.mediaLimits.resetRetries()
 	}
 	return note
 }

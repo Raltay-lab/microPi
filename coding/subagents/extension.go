@@ -365,6 +365,9 @@ func (m *Manager) executeSendMessage(fromID string, args json.RawMessage) (exten
 	if err != nil {
 		return extension.AgentToolResult{}, err
 	}
+	if msg.ID == "" {
+		return textToolResult("Message suppressed (subagent is shutting down silently).", msg), nil
+	}
 	return textToolResult(fmt.Sprintf("Delivered hub message %s (%s -> %s).", msg.ID, msg.From, msg.To), msg), nil
 }
 

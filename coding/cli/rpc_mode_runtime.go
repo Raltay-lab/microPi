@@ -54,6 +54,7 @@ func (b *cliRuntimeBuilder) rpcInputs(owner context.Context, build *cliBuild, st
 		NoTools:                build.NoTools,
 		ExcludedTools:          build.ExcludedTools,
 		SkipBuiltinTools:       build.SkipBuiltinTools,
+		MaxTokens:              build.MaxTokens,
 	}
 	if startup != nil {
 		start.SessionManager = startup.Manager

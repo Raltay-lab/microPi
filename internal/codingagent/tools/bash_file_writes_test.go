@@ -116,8 +116,8 @@ func TestFilesShownByCat(t *testing.T) {
 func TestFileWriteRefusalAndWatchFiles(t *testing.T) {
 	writes := FileWritesInCommand("sed -i 's/a/b/' dir/file.go")
 	refusal := FileWriteRefusal(writes)
-	// µPi: microPi's fileWriteRefusal wording.
-	want := "Not run: the command changes dir/file.go (sed -i). Change files with edit (exact replacement with background compiler checks) or write (whole files). Appending (`>>`), files under /tmp, and a program's output redirected into a file run."
+	// µPi: remote refusal directs models to edit/write without listing bypasses or claiming background checks.
+	want := "Not run: the command changes dir/file.go (sed -i). Change files with edit (exact replacement) or write (whole files)."
 	if refusal != want {
 		t.Fatalf("refusal = %q, want %q", refusal, want)
 	}

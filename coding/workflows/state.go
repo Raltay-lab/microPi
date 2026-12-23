@@ -40,8 +40,11 @@ type Controller struct {
 	plan     *coding.PlanSnapshot
 	goal     *goalState
 	teamwork *teamworkState
-	swarm    *swarmState
-	steps    []coding.StepSnapshot
+	// teamworkOrchIDs tracks orchestrator subagent IDs launched by /teamwork so stop/pause/resume
+	// never kills unrelated user-invoked subagents by matching generic Type/Role strings.
+	teamworkOrchIDs map[string]struct{}
+	swarm           *swarmState
+	steps           []coding.StepSnapshot
 	// autoresearch holds the /autoresearch loop state (coding/workflows/autoresearch.go).
 	autoresearch         *AutoresearchState
 	autoresearchPlanning bool
@@ -50,6 +53,9 @@ type Controller struct {
 	swarmTickMu               sync.Mutex
 	teamworkToolsOnce         sync.Once
 	updateStepsDisabledByMode bool
+	pigMu                     sync.Mutex // serializes startPigWidget/stopPigWidget lifecycle
+	pigWidgetMu               sync.Mutex // serializes pigGen/disposed check + ui.SetWidget* calls
+	pigGen                    uint64
 	pigStop                   context.CancelFunc
 	pigDone                   chan struct{}
 	pigMeter                  *tokMeter
@@ -61,9 +67,10 @@ type Controller struct {
 }
 
 type goalState struct {
-	snap        coding.GoalSnapshot
-	startedAt   time.Time
-	initialCost float64
+	snap          coding.GoalSnapshot
+	startedAt     time.Time
+	initialCost   float64
+	initialTokens int
 }
 
 type teamworkState struct {
@@ -72,6 +79,7 @@ type teamworkState struct {
 	skipInterview    bool
 	victoryConfirmed bool
 	nextTaskNum      int
+	nextBoardNoteNum int
 	lastProgress     time.Time
 	idleNudgedAt     time.Time
 	settleNudges     int
@@ -179,9 +187,10 @@ func (c *Controller) loadArtifacts() {
 				goalReconciled = true
 			}
 			c.goal = &goalState{
-				snap:        g,
-				startedAt:   startedAt,
-				initialCost: g.InitialCostUSD,
+				snap:          g,
+				startedAt:     startedAt,
+				initialCost:   g.InitialCostUSD,
+				initialTokens: g.InitialTokens,
 			}
 			if goalReconciled {
 				c.persistGoalLocked()
@@ -668,7 +677,7 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 		}
 	case "goal":
 		if s.Goal != nil {
-			parts = append(parts, fmt.Sprintf("goal %d/%d", s.Goal.Round, s.Goal.MaxRounds))
+			parts = append(parts, "goal "+strings.TrimPrefix(formatGoalRound(s.Goal.Round, s.Goal.MaxRounds), "Round "))
 		} else {
 			parts = append(parts, "goal")
 		}
@@ -856,8 +865,11 @@ func (c *Controller) Dispose() {
 	}
 	pigStop = c.pigStop
 	pigDone = c.pigDone
+	c.pigGen++
+	pigUI := c.lastUI
 	c.pigStop = nil
 	c.pigDone = nil
+	c.pigMeter = nil
 	sess := c.sess
 	c.mu.Unlock()
 
@@ -877,6 +889,11 @@ func (c *Controller) Dispose() {
 			case <-time.After(2 * time.Second):
 			}
 		}
+	}
+	if isRealUI(pigUI) {
+		c.pigWidgetMu.Lock()
+		pigUI.SetWidget(pigWidgetKey, nil, &extension.ExtensionWidgetOptions{Placement: extension.WidgetPlacementAboveEditor})
+		c.pigWidgetMu.Unlock()
 	}
 
 	// Reconcile and persist orphaned workflow states after background loops have drained.
@@ -912,6 +929,7 @@ func (c *Controller) Dispose() {
 			c.persistTeamworkLocked()
 		}
 	}
+	c.teamworkOrchIDs = nil
 	if c.swarm != nil {
 		c.swarm.board.Active = false
 		if reconcileInterruptedSwarmUnits(

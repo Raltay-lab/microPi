@@ -4,6 +4,7 @@ package docsearch
 // for rg and grep, and /docs. µPi: the Rust addon's index is this package's Go index.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -620,9 +621,65 @@ func (t *agentTool) Schema() ai.ToolSchema {
 
 func (t *agentTool) BorrowedSchema() ai.ToolSchema { return t.Schema() }
 
+var projectSearchAliases = []struct {
+	alias     string
+	canonical string
+}{
+	{"limit", "k"},
+	{"file_path", "path"},
+	{"dir", "path"},
+}
+
+func normalizeProjectSearchArgs(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	if !bytes.Contains(raw, []byte(`\u`)) {
+		hasAlias := false
+		for _, a := range projectSearchAliases {
+			if bytes.Contains(raw, []byte(`"`+a.alias+`"`)) {
+				hasAlias = true
+				break
+			}
+		}
+		if !hasAlias {
+			return raw
+		}
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return raw
+	}
+	changed := false
+	for _, a := range projectSearchAliases {
+		val, hasAlias := m[a.alias]
+		if !hasAlias {
+			continue
+		}
+		if _, hasCanonical := m[a.canonical]; !hasCanonical {
+			m[a.canonical] = val
+		}
+		delete(m, a.alias)
+		changed = true
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// PrepareArguments implements agent.ArgumentPreparer, normalizing limit -> k and file_path/dir -> path.
+func (t *agentTool) PrepareArguments(raw json.RawMessage) (json.RawMessage, error) {
+	return normalizeProjectSearchArgs(raw), nil
+}
+
 func (t *agentTool) Execute(ctx context.Context, _ string, rawParams json.RawMessage, _ agent.ToolUpdateCallback) (agent.AgentToolResult, error) {
 	var p ToolParams
-	if err := json.Unmarshal(rawParams, &p); err != nil {
+	if err := json.Unmarshal(normalizeProjectSearchArgs(rawParams), &p); err != nil {
 		return agent.AgentToolResult{}, fmt.Errorf("project_search: invalid params: %w", err)
 	}
 	return ExecuteTool(ctx, t.cwd, p)

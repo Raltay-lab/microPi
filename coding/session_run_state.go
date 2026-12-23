@@ -248,6 +248,9 @@ func (s *Session) BeginRunStart() (*RunStart, error) {
 	if s.IsStreaming() {
 		return nil, errAgentAlreadyProcessing
 	}
+	if s.tokenBudgetStopped() {
+		return nil, s.tokenBudgetExceededError()
+	}
 	return s.beginRunStartLocked(), nil
 }
 

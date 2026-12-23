@@ -151,6 +151,7 @@ func (s *Session) Clone() (*Session, error) {
 		runnerShared:           true,
 		SessionDir:             s.sessionDir,
 		NoSession:              s.noSession.Load(),
+		MaxTokens:              s.MaxTokens(),
 		EventBufferSize:        s.callerHooks.eventBufferSize,
 		Transport:              s.callerHooks.transport,
 		existing:               cloned,

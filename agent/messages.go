@@ -88,6 +88,8 @@ var automaticMessageLabels = map[string]string{
 	"micropi-workflow-context": "workflow context",
 	"micropi-goal-continue":    "goal continuation",
 	"micropi-deep-critic":      "critic review",
+	"token-meter":              "token meter",
+	"token-budget":             "token budget",
 }
 
 // labelAutomaticMessage puts a header ahead of a harness message.

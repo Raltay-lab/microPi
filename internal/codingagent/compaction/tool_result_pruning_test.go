@@ -160,6 +160,10 @@ func TestTokensAfterPruning(t *testing.T) {
 	if got := TokensAfterPruning(52_000, messages, len(messages)-2, off); got != 52_000 {
 		t.Fatalf("disabled: %d", got)
 	}
+	// usageIndex past len(messages) clamps cleanly instead of panicking; cleared - cleared == 0.
+	if got := TokensAfterPruning(52_000, messages, len(messages)+5, settings); got != 52_000 {
+		t.Fatalf("usageIndex > len(messages): got %d, want 52000", got)
+	}
 }
 
 // µPi: the results of a batch of parallel calls the model is waiting for are not cleared, however many there are: 7 earlier results and one
@@ -291,6 +295,21 @@ func TestPruneToolResultsHighImageCountWithoutTextThreshold(t *testing.T) {
 	}
 	if clearedImages != 4 {
 		t.Fatalf("clearedImages = %d, want 4", clearedImages)
+	}
+	if prunedImagePlaceholder != evictedImageNotice {
+		t.Fatalf("prunedImagePlaceholder (%q) != evictedImageNotice (%q)", prunedImagePlaceholder, evictedImageNotice)
+	}
+}
+
+func TestToolResultSizeIgnoresNilImagePointer(t *testing.T) {
+	var nilImg *ai.ImageContent
+	chars, images := toolResultSize([]ai.ToolResultMessageContent{
+		ai.TextContent{Text: "hello"},
+		nilImg,
+		&ai.ImageContent{Data: "AAAA", MimeType: "image/png"},
+	})
+	if chars != 5 || images != 1 {
+		t.Fatalf("toolResultSize = (%d, %d), want (5, 1)", chars, images)
 	}
 }
 

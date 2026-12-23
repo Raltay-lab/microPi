@@ -840,6 +840,28 @@ func (r *RequestAuthRuntime) refreshCatalogs(ctx context.Context) {
 			return true, nil
 		}})
 	}
+	for _, providerID := range slices.Sorted(maps.Keys(r.native)) {
+		provider := r.native[providerID]
+		if provider == nil || provider.RefreshModels == nil {
+			continue
+		}
+		stored, err := r.modelsStore.Read(ctx, providerID)
+		if err != nil {
+			continue
+		}
+		credential, err := r.credentials.Read(ctx, providerID)
+		if err != nil {
+			continue
+		}
+		_ = provider.RefreshModels(ai.RefreshModelsContext{Signal: ctx, Credential: credential, Stored: stored, Publish: func(publication ai.ModelsPublication) (bool, error) {
+			// RequestAuthRuntime.refreshCatalogs runs offline (AllowNetwork: false);
+			// never mutate or delete cached catalogs on disk during an offline read pass.
+			if publication.Update != nil {
+				publication.Update()
+			}
+			return true, nil
+		}})
+	}
 	r.rebuildProviders()
 }
 

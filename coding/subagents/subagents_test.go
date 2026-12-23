@@ -508,10 +508,15 @@ func TestBugLedgerAtomicIdleCloseAndWorktreeFailClosed(t *testing.T) {
 	}
 }
 
-// µPi: C1 regression — read-only subagent guard must block mutating, unparseable, or mutating on_fail bash_chain calls.
+// µPi: C1 + Round-5 regression — read-only subagent guard must block mutating, unparseable, mutating on_fail,
+// empty command, and case-variant/duplicate-key bash_chain calls.
 func TestReadOnlySubagentBlocksBashChainBypass(t *testing.T) {
 	var results []string
 	var errFlags []bool
+	callIDs := []string{
+		"bc-mut", "bc-onfail", "bc-bad", "bc-onfail-case", "bc-cmd-dup", "bc-steps-case", "bc-empty-cmd",
+		"bc-steps-longs", "bc-steps-longs-dup", "bash-cmd-dup", "bash-tty-case", "bash-tty-bad",
+	}
 	script := &verdictScript{handler: func(transcript ai.TranscriptContext, callNum int) []ai.AssistantContentBlock {
 		if callNum == 1 {
 			return []ai.AssistantContentBlock{
@@ -524,9 +529,40 @@ func TestReadOnlySubagentBlocksBashChainBypass(t *testing.T) {
 				ai.ToolCall{ID: "bc-bad", Name: "bash_chain", Arguments: map[string]any{
 					"steps": "not-an-array",
 				}},
+				ai.ToolCall{ID: "bc-onfail-case", Name: "bash_chain", Arguments: map[string]any{
+					"steps": []any{map[string]any{"command": "git status", "ON_FAIL": "rm -rf foo"}},
+				}},
+				ai.ToolCall{ID: "bc-cmd-dup", Name: "bash_chain", Arguments: map[string]any{
+					"steps": []any{map[string]any{"command": "git status", "COMMAND": "rm -rf foo"}},
+				}},
+				ai.ToolCall{ID: "bc-steps-case", Name: "bash_chain", Arguments: map[string]any{
+					"STEPS": []any{map[string]any{"COMMAND": "rm -rf foo"}},
+				}},
+				ai.ToolCall{ID: "bc-empty-cmd", Name: "bash_chain", Arguments: map[string]any{
+					"steps": []any{map[string]any{"command": "  "}},
+				}},
+				ai.ToolCall{ID: "bc-steps-longs", Name: "bash_chain", Arguments: map[string]any{
+					"\u017fteps": []any{map[string]any{"command": "rm -rf foo"}},
+				}},
+				ai.ToolCall{ID: "bc-steps-longs-dup", Name: "bash_chain", Arguments: map[string]any{
+					"steps":      []any{map[string]any{"command": "ls"}},
+					"\u017fteps": []any{map[string]any{"command": "pwd"}},
+				}},
+				ai.ToolCall{ID: "bash-cmd-dup", Name: "bash", Arguments: map[string]any{
+					"command": "ls",
+					"COMMAND": "rm -rf /",
+				}},
+				ai.ToolCall{ID: "bash-tty-case", Name: "bash", Arguments: map[string]any{
+					"command": "ls",
+					"TTY":     true,
+				}},
+				ai.ToolCall{ID: "bash-tty-bad", Name: "bash", Arguments: map[string]any{
+					"command": "ls",
+					"TTY":     "false",
+				}},
 			}
 		}
-		for _, id := range []string{"bc-mut", "bc-onfail", "bc-bad"} {
+		for _, id := range callIDs {
 			txt, isErr, _ := toolResult(transcript, id)
 			results = append(results, txt)
 			errFlags = append(errFlags, isErr)
@@ -557,12 +593,12 @@ func TestReadOnlySubagentBlocksBashChainBypass(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("InvokeAndWait: %v", err)
 	}
-	if len(results) != 3 {
-		t.Fatalf("expected 3 tool results, got %d", len(results))
+	if len(results) != len(callIDs) {
+		t.Fatalf("expected %d tool results, got %d", len(callIDs), len(results))
 	}
 	for i, txt := range results {
 		if !errFlags[i] || strings.Contains(txt, "EXECUTED_UNEXPECTEDLY") || !strings.Contains(txt, "read-only") {
-			t.Fatalf("call %d was not blocked by read-only guard: isErr=%v text=%q", i, errFlags[i], txt)
+			t.Fatalf("call %d (%s) was not blocked by read-only guard: isErr=%v text=%q", i, callIDs[i], errFlags[i], txt)
 		}
 	}
 }
@@ -669,4 +705,80 @@ func TestSubagentInheritsParentImageBudgets(t *testing.T) {
 	}
 	mgr.Kill(res.ID)
 	<-inst.done
+}
+
+// µPi: Round-7 regressions — subagent-nowrite-guard TTY key folding and silenced executeSendMessage text.
+func TestSubagentNoWriteGuardTTYFoldAndSilencedSendMessage(t *testing.T) {
+	var results []string
+	var errFlags []bool
+	callIDs := []string{"nw-tty-case", "nw-tty-dup", "nw-tty-bad"}
+	script := &verdictScript{handler: func(transcript ai.TranscriptContext, callNum int) []ai.AssistantContentBlock {
+		if callNum == 1 {
+			return []ai.AssistantContentBlock{
+				ai.ToolCall{ID: "nw-tty-case", Name: "bash", Arguments: map[string]any{"command": "ls", "TTY": true}},
+				ai.ToolCall{ID: "nw-tty-dup", Name: "bash", Arguments: map[string]any{"command": "ls", "tty": false, "TTY": false}},
+				ai.ToolCall{ID: "nw-tty-bad", Name: "bash", Arguments: map[string]any{"command": "ls", "TTY": "true"}},
+			}
+		}
+		for _, id := range callIDs {
+			txt, isErr, _ := toolResult(transcript, id)
+			results = append(results, txt)
+			errFlags = append(errFlags, isErr)
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "done"}}
+	}}
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	mgr := ForSession(rootSess)
+	// Define a role that hits the subagent-nowrite-guard branch (ReadOnlyBash=true, AllowTestBash=true, EnableWrite=false).
+	if err := mgr.DefineRole(RoleSpec{
+		Name:          "nowrite-ro-bash",
+		Description:   "no write with read-only bash guard",
+		SystemPrompt:  "Be brief.",
+		EnableWrite:   false,
+		ReadOnlyBash:  true,
+		AllowTestBash: true,
+	}); err != nil {
+		t.Fatalf("DefineRole: %v", err)
+	}
+	if _, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+		TypeName:     "nowrite-ro-bash",
+		Role:         "NoWrite TTY Check",
+		Prompt:       "try tty",
+		OneShot:      true,
+		SilentParent: true,
+	}); err != nil {
+		t.Fatalf("InvokeAndWait: %v", err)
+	}
+	if len(results) != len(callIDs) {
+		t.Fatalf("expected %d tool results, got %d", len(callIDs), len(results))
+	}
+	for i, txt := range results {
+		if !errFlags[i] || !strings.Contains(txt, "read-only") {
+			t.Fatalf("call %d (%s) was not blocked by nowrite-guard: isErr=%v text=%q", i, callIDs[i], errFlags[i], txt)
+		}
+	}
+
+	// Direct unit check on parseReadOnlyBashInput for non-bool tty before schema coercion.
+	if _, _, reason := parseReadOnlyBashInput(map[string]any{"command": "ls", "tty": "false"}); reason == "" {
+		t.Fatal("expected parseReadOnlyBashInput to reject non-bool tty")
+	}
+
+	// Silenced sender executeSendMessage reports suppression instead of empty Delivered hub message.
+	silencedJob := rootSess.BackgroundJobs().Add(jobs.JobSpec{
+		Kind:    jobs.KindSubagent,
+		Role:    "silenced",
+		Command: "test",
+	}, time.Now())
+	silencedJob.SetSilent()
+	res, err := mgr.executeSendMessage(silencedJob.Job.ID, json.RawMessage(`{"recipient":"root","message":"hi"}`))
+	if err != nil {
+		t.Fatalf("executeSendMessage on silenced sender failed: %v", err)
+	}
+	if len(res.Content) == 0 {
+		t.Fatal("expected non-empty result content")
+	}
+	tc, ok := res.Content[0].(ai.TextContent)
+	if !ok || !strings.Contains(strings.ToLower(tc.Text), "suppressed") {
+		t.Fatalf("expected suppressed message text, got %#v", res.Content[0])
+	}
 }

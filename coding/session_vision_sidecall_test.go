@@ -48,35 +48,42 @@ func TestInspectImageSidecallMaxTokensAndLengthNotice(t *testing.T) {
 	sess := &Session{agent: ag}
 	img := ai.ImageContent{MimeType: "image/png", Data: "AAAA"}
 
-	// Default session keeps upstream 512-token vision sidecall limit.
+	// Default session keeps upstream 2048-token vision sidecall limit (since 0.5.18).
 	stopReason = ai.StopReasonStop
 	out, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1")
 	if err != nil {
 		t.Fatalf("inspectImageSidecall (default): %v", err)
 	}
-	if gotMaxTokens != 512 {
-		t.Fatalf("default MaxTokens = %d, want 512", gotMaxTokens)
+	if gotMaxTokens != 2048 {
+		t.Fatalf("default MaxTokens = %d, want 2048", gotMaxTokens)
 	}
 	if out != "Table 1 shows accuracy 92.4%." {
 		t.Fatalf("unexpected normal output: %q", out)
 	}
 
-	// Per-session override raises MaxTokens (e.g. builtin:feynman -> 1536).
+	// Lower override never downgrades upstream's 2048-token floor; higher override raises MaxTokens.
 	sess.SetImageBudgets(ImageBudgetOverrides{VisionSidecallMaxTokens: 1536})
 	if _, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1"); err != nil {
-		t.Fatalf("inspectImageSidecall (override): %v", err)
+		t.Fatalf("inspectImageSidecall (lower override): %v", err)
 	}
-	if gotMaxTokens != 1536 {
-		t.Fatalf("overridden MaxTokens = %d, want 1536", gotMaxTokens)
+	if gotMaxTokens != 2048 {
+		t.Fatalf("lower override MaxTokens = %d, want 2048", gotMaxTokens)
+	}
+	sess.SetImageBudgets(ImageBudgetOverrides{VisionSidecallMaxTokens: 3072})
+	if _, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1"); err != nil {
+		t.Fatalf("inspectImageSidecall (higher override): %v", err)
+	}
+	if gotMaxTokens != 3072 {
+		t.Fatalf("higher override MaxTokens = %d, want 3072", gotMaxTokens)
 	}
 
-	// Clearing overrides restores upstream 512-token default.
+	// Clearing overrides restores upstream 2048-token default.
 	sess.SetImageBudgets(ImageBudgetOverrides{})
 	if _, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1"); err != nil {
 		t.Fatalf("inspectImageSidecall (reset): %v", err)
 	}
-	if gotMaxTokens != 512 {
-		t.Fatalf("reset MaxTokens = %d, want 512", gotMaxTokens)
+	if gotMaxTokens != 2048 {
+		t.Fatalf("reset MaxTokens = %d, want 2048", gotMaxTokens)
 	}
 
 	// StopReasonLength appends truncation guidance regardless of budget.

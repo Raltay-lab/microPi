@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -953,5 +954,119 @@ func TestBugLedgerWatchdogRestartCapAndMergeSkipVerifyGate(t *testing.T) {
 	}
 	if ledger.HasPassedGate("M2") {
 		t.Fatal("passed M1 gate must not satisfy M2")
+	}
+}
+
+// µPi: guards normalizeGateIteration against uint32 narrowing (1<<32 wrapping to 0 -> 1)
+// and ensures renderGateStatusMarkdown normalizes iterations consistently.
+func TestTeamworkGateNormalizeIterationNoNarrowing(t *testing.T) {
+	if got := normalizeGateIteration(0); got != 1 {
+		t.Fatalf("normalizeGateIteration(0) = %d, want 1", got)
+	}
+	if got := normalizeGateIteration(-3); got != 1 {
+		t.Fatalf("normalizeGateIteration(-3) = %d, want 1", got)
+	}
+	const huge = 1 << 32
+	if got := normalizeGateIteration(huge); got != huge {
+		t.Fatalf("normalizeGateIteration(1<<32) = %d, want %d", got, huge)
+	}
+
+	ledger := &TeamworkGateLedger{
+		Verdicts: []TeamworkGateVerdict{
+			{Milestone: "M1", Iteration: 1, Role: "reviewer", Verdict: "APPROVE"},
+			{Milestone: "M1", Iteration: huge, Role: "challenger", Verdict: "REJECT", Summary: "huge iter"},
+			{Milestone: "M1", Iteration: huge, Role: "auditor", Verdict: "CLEAN"},
+		},
+	}
+	if eval := ledger.EvaluateMilestoneGate("M1", 1); eval.VerdictCount != 1 {
+		t.Fatalf("iter 1 verdict count = %d, want 1 (huge iter must not collide with iter 1)", eval.VerdictCount)
+	}
+	md := renderGateStatusMarkdown(ledger)
+	if !strings.Contains(md, fmt.Sprintf("## M1 — Iteration %d (FAIL)", huge)) {
+		t.Fatalf("renderGateStatusMarkdown missing huge iteration section:\n%s", md)
+	}
+	if !strings.Contains(md, "## M1 — Iteration 1 (FAIL)") {
+		t.Fatalf("renderGateStatusMarkdown missing iteration 1 section:\n%s", md)
+	}
+}
+
+// µPi: guards team_merge_worktree against bypassing depsSatisfied when marking task_id done.
+func TestTeamworkMergeWorktreeEnforcesDepsSatisfied(t *testing.T) {
+	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "ok"}}
+	}, newFakeAskUI(), nil)
+	gitInit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = sess.CWD()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %s (%v)", args, out, err)
+		}
+	}
+	gitInit("init")
+	gitInit("config", "user.name", "test")
+	gitInit("config", "user.email", "test@local")
+	if err := os.WriteFile(filepath.Join(sess.CWD(), "README.md"), []byte("seed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitInit("add", "README.md")
+	gitInit("commit", "-m", "init")
+
+	ctrl := forSession(sess, nil)
+	ctrl.mu.Lock()
+	ctrl.activeMode = "teamwork"
+	ctrl.teamwork = &teamworkState{
+		snap: coding.TeamworkSnapshot{
+			Active: true,
+			Tasks: []coding.TeamTaskSnapshot{
+				{ID: "T1", Title: "prereq", Status: "in_progress"},
+				{ID: "T2", Title: "dependent", Status: "review", DependsOn: []string{"T1"}},
+			},
+		},
+		gates: &TeamworkGateLedger{Verdicts: []TeamworkGateVerdict{
+			{Milestone: "M1", Iteration: 1, Role: "reviewer", Verdict: "APPROVE"},
+			{Milestone: "M1", Iteration: 1, Role: "challenger", Verdict: "APPROVE"},
+			{Milestone: "M1", Iteration: 1, Role: "auditor", Verdict: "CLEAN"},
+		}},
+	}
+	ctrl.mu.Unlock()
+
+	mgr := subagents.ForSession(sess)
+	resSub, err := mgr.Invoke(context.Background(), subagents.InvokeSpec{
+		TypeName:     "implementer",
+		Role:         "WT Worker",
+		Prompt:       "noop",
+		Workspace:    "worktree",
+		KeepWorktree: true,
+		SilentParent: true,
+	})
+	if err != nil {
+		t.Fatalf("failed to invoke worktree worker: %v", err)
+	}
+	defer mgr.Kill(resSub.ID)
+	defer subagents.RemoveWorktree(context.Background(), sess.CWD(), resSub.WorktreePath, resSub.WorktreeBranch)
+
+	mergeTool := ctrl.makeTeamMergeWorktreeTool("orch-1")
+	_, mErr := mergeTool.Execute(context.Background(), "m-dep", json.RawMessage(`{"subagent_id":"`+resSub.ID+`","task_id":"T2","milestone":"M1","skip_verify":true}`), nil)
+	if mErr == nil || !strings.Contains(mErr.Error(), "dependencies are unfinished") {
+		t.Fatalf("expected unfinished dependency error from team_merge_worktree, got %v", mErr)
+	}
+	if status := ctrl.Snapshot().Teamwork.Tasks[1].Status; status != "review" {
+		t.Fatalf("T2 status = %q after blocked merge, want review", status)
+	}
+
+	// Atomic markTaskDoneIfDepsSatisfied also refuses if deps are unfinished and leaves task in review.
+	if err := ctrl.markTaskDoneIfDepsSatisfied("T2", "merged"); err == nil {
+		t.Fatal("expected markTaskDoneIfDepsSatisfied to fail while T1 is in_progress")
+	}
+	if status := ctrl.Snapshot().Teamwork.Tasks[1].Status; status != "review" {
+		t.Fatalf("T2 status = %q, want review", status)
+	}
+	ctrl.updateTaskStatus("T1", "done", "finished")
+	if err := ctrl.markTaskDoneIfDepsSatisfied("T2", "merged"); err != nil {
+		t.Fatalf("expected markTaskDoneIfDepsSatisfied to succeed once T1 is done: %v", err)
+	}
+	if status := ctrl.Snapshot().Teamwork.Tasks[1].Status; status != "done" {
+		t.Fatalf("T2 status = %q, want done", status)
 	}
 }

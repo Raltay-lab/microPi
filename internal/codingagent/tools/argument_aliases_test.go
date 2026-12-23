@@ -96,4 +96,20 @@ func TestNormalizeToolArguments(t *testing.T) {
 			}
 		})
 	}
+
+	// Repeat competing alias normalization to verify deterministic winner and deletion of losing aliases.
+	for i := 0; i < 50; i++ {
+		out := NormalizeToolArguments(json.RawMessage(`{"file_path":"b.txt","absolute_path":"a.txt"}`), ReadPathAliases)
+		if string(out) != `{"path":"a.txt"}` {
+			t.Fatalf("iter %d: competing path aliases = %s, want %s", i, out, `{"path":"a.txt"}`)
+		}
+		editOut := NormalizeToolArguments(json.RawMessage(`{"old_text":"o2","old_string":"o1","new_text":"n2","new_string":"n1"}`), EditReplacementAliases)
+		var em map[string]any
+		if err := json.Unmarshal(editOut, &em); err != nil {
+			t.Fatalf("iter %d: unmarshal %s: %v", i, editOut, err)
+		}
+		if len(em) != 2 || em["oldText"] != "o1" || em["newText"] != "n1" {
+			t.Fatalf("iter %d: competing edit aliases = %s, want oldText=o1 newText=n1 only", i, editOut)
+		}
+	}
 }

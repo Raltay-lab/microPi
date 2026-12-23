@@ -33,11 +33,43 @@ func CalculateCost(m AnyModel, usage *Usage) UsageCost {
 // twice the input rate. The explicit float64 conversions keep each product
 // rounded before any later sum, as JavaScript evaluates it, instead of
 // letting the compiler fuse a multiply-add across statements.
+// shortCacheWriteTokens returns non-1h cache write tokens (cacheWrite - longWrite),
+// clamped at 0 when longWrite >= cacheWrite.
+func shortCacheWriteTokens(cacheWrite, longWrite uint64) uint64 {
+	if longWrite >= cacheWrite {
+		return 0
+	}
+	return cacheWrite - longWrite
+}
+
+// saturatingAdd3U64 returns a + b + c, saturating at ^uint64(0) on overflow.
+func saturatingAdd3U64(a, b, c uint64) uint64 {
+	maxU64 := uint64(18446744073709551615)
+	if b > maxU64-a {
+		return maxU64
+	}
+	ab := a + b
+	if c > maxU64-ab {
+		return maxU64
+	}
+	return ab + c
+}
+
 func calculateUsageCost(rates ModelCost, usage *Usage) UsageCost {
 	if usage == nil {
 		return UsageCost{}
 	}
-	inputTokens := usage.Input + usage.CacheRead + usage.CacheWrite
+	var inputU, cacheReadU, cacheWriteU uint64
+	if usage.Input > 0 {
+		inputU = uint64(usage.Input)
+	}
+	if usage.CacheRead > 0 {
+		cacheReadU = uint64(usage.CacheRead)
+	}
+	if usage.CacheWrite > 0 {
+		cacheWriteU = uint64(usage.CacheWrite)
+	}
+	inputTokens := saturatingAdd3U64(inputU, cacheReadU, cacheWriteU)
 	input, output, cacheRead, cacheWrite := rates.Input, rates.Output, rates.CacheRead, rates.CacheWrite
 	matchedThreshold := float64(-1)
 	for _, tier := range rates.Tiers {
@@ -49,15 +81,15 @@ func calculateUsageCost(rates ModelCost, usage *Usage) UsageCost {
 	}
 
 	// Anthropic charges 2x base input for 1h cache writes.
-	longWrite := 0
-	if usage.CacheWrite1h != nil {
-		longWrite = *usage.CacheWrite1h
+	var longWriteU uint64
+	if usage.CacheWrite1h != nil && *usage.CacheWrite1h > 0 {
+		longWriteU = uint64(*usage.CacheWrite1h)
 	}
-	shortWrite := usage.CacheWrite - longWrite
+	shortWrite := shortCacheWriteTokens(cacheWriteU, longWriteU)
 	usage.Cost.Input = float64((input / 1000000) * float64(usage.Input))
 	usage.Cost.Output = float64((output / 1000000) * float64(usage.Output))
 	usage.Cost.CacheRead = float64((cacheRead / 1000000) * float64(usage.CacheRead))
-	usage.Cost.CacheWrite = (float64(cacheWrite*float64(shortWrite)) + float64(input*2*float64(longWrite))) / 1000000
+	usage.Cost.CacheWrite = (float64(cacheWrite*float64(shortWrite)) + float64(input*2*float64(longWriteU))) / 1000000
 	usage.Cost.Total = usage.Cost.Input + usage.Cost.Output + usage.Cost.CacheRead + usage.Cost.CacheWrite
 	usage.Cost.TotalFromProvider = new(false)
 	return usage.Cost
@@ -92,6 +124,9 @@ func NextThinkingLevel(m *Model, current ModelThinkingLevel) (ModelThinkingLevel
 		return "", false
 	}
 	levels := GetSupportedThinkingLevels(m)
+	if len(levels) == 0 {
+		return "", false
+	}
 	return levels[(slices.Index(levels, current)+1)%len(levels)], true
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,13 +50,34 @@ type TeamworkGateLedger struct {
 	Verdicts []TeamworkGateVerdict `json:"verdicts"`
 }
 
+// effectiveGateIteration normalizes a 0 iteration to 1 so gate evaluations are always 1-indexed.
+func effectiveGateIteration(iter uint32) uint32 {
+	if iter == 0 {
+		return 1
+	}
+	return iter
+}
+
+// teamworkGatePassed reports whether the unanimous 3-role gate passed with zero blockers.
+func teamworkGatePassed(hasReviewer, hasChallenger, hasAuditor bool, blockerCount uint32) bool {
+	return hasReviewer && hasChallenger && hasAuditor && blockerCount == 0
+}
+
+func normalizeGateIteration(iter int) int {
+	if iter <= 0 {
+		return int(effectiveGateIteration(0))
+	}
+	if uint64(iter) > math.MaxUint32 {
+		return iter
+	}
+	return int(effectiveGateIteration(uint32(iter)))
+}
+
 // EvaluateMilestoneGate checks whether (milestone, iteration) satisfies the unanimous 3-role gate:
 // at least one reviewer APPROVE, one challenger APPROVE, and one auditor CLEAN, with zero REJECT/FAIL.
 func (l *TeamworkGateLedger) EvaluateMilestoneGate(milestone string, iteration int) TeamworkGateEvaluation {
 	milestone = strings.TrimSpace(milestone)
-	if iteration <= 0 {
-		iteration = 1
-	}
+	iteration = normalizeGateIteration(iteration)
 	eval := TeamworkGateEvaluation{
 		Milestone: milestone,
 		Iteration: iteration,
@@ -66,7 +88,8 @@ func (l *TeamworkGateLedger) EvaluateMilestoneGate(milestone string, iteration i
 	}
 	var blockers []string
 	for _, v := range l.Verdicts {
-		if !strings.EqualFold(v.Milestone, milestone) || v.Iteration != iteration {
+		vIter := normalizeGateIteration(v.Iteration)
+		if !strings.EqualFold(strings.TrimSpace(v.Milestone), milestone) || vIter != iteration {
 			continue
 		}
 		eval.VerdictCount++
@@ -104,34 +127,36 @@ func (l *TeamworkGateLedger) EvaluateMilestoneGate(milestone string, iteration i
 		blockers = append(blockers, "missing auditor CLEAN")
 	}
 	eval.BlockingReasons = blockers
-	eval.Passed = len(blockers) == 0
+	eval.Passed = teamworkGatePassed(eval.HasReviewer, eval.HasChallenger, eval.HasAuditor, uint32(len(blockers)))
 	return eval
 }
 
-// HasPassedGate reports whether the ledger has a unanimous passed 3-role gate
-// for the given milestone (or for any milestone when milestone is empty).
+// HasPassedGate reports whether the ledger's latest recorded iteration satisfies
+// the unanimous 3-role gate for the given milestone (or for any milestone when
+// milestone is empty). Earlier passed iterations do not satisfy the gate if a
+// newer iteration was recorded and has not passed.
 // µPi: backs Option A skip_verify enforcement in team_merge_worktree.
 func (l *TeamworkGateLedger) HasPassedGate(milestone string) bool {
 	if l == nil || len(l.Verdicts) == 0 {
 		return false
 	}
 	target := strings.TrimSpace(milestone)
-	type key struct {
-		milestone string
-		iteration int
-	}
-	seen := make(map[key]struct{})
+	latestIter := make(map[string]int)
+	latestName := make(map[string]string)
 	for _, v := range l.Verdicts {
 		ms := strings.TrimSpace(v.Milestone)
 		if target != "" && !strings.EqualFold(ms, target) {
 			continue
 		}
-		k := key{milestone: strings.ToUpper(ms), iteration: v.Iteration}
-		if _, ok := seen[k]; ok {
-			continue
+		iter := normalizeGateIteration(v.Iteration)
+		key := strings.ToUpper(ms)
+		if iter >= latestIter[key] {
+			latestIter[key] = iter
+			latestName[key] = ms
 		}
-		seen[k] = struct{}{}
-		if l.EvaluateMilestoneGate(ms, v.Iteration).Passed {
+	}
+	for key, iter := range latestIter {
+		if l.EvaluateMilestoneGate(latestName[key], iter).Passed {
 			return true
 		}
 	}
@@ -188,7 +213,8 @@ func renderGateStatusMarkdown(ledger *TeamworkGateLedger) string {
 	seen := map[key]struct{}{}
 	var keys []key
 	for _, v := range ledger.Verdicts {
-		k := key{milestone: strings.ToUpper(strings.TrimSpace(v.Milestone)), iteration: v.Iteration}
+		vIter := normalizeGateIteration(v.Iteration)
+		k := key{milestone: strings.ToUpper(strings.TrimSpace(v.Milestone)), iteration: vIter}
 		if _, ok := seen[k]; !ok {
 			seen[k] = struct{}{}
 			keys = append(keys, k)
@@ -208,7 +234,8 @@ func renderGateStatusMarkdown(ledger *TeamworkGateLedger) string {
 		}
 		fmt.Fprintf(&b, "## %s — Iteration %d (%s)\n\n", k.milestone, k.iteration, status)
 		for _, v := range ledger.Verdicts {
-			if !strings.EqualFold(strings.TrimSpace(v.Milestone), k.milestone) || v.Iteration != k.iteration {
+			vIter := normalizeGateIteration(v.Iteration)
+			if !strings.EqualFold(strings.TrimSpace(v.Milestone), k.milestone) || vIter != k.iteration {
 				continue
 			}
 			line := fmt.Sprintf("- **%s**: `%s`", v.Role, v.Verdict)

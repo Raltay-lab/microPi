@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,19 @@ func normalizeBoardNoteKind(raw string) string {
 	}
 }
 
+func maxBoardNoteNum(notes []coding.BoardNote) int {
+	maxN := len(notes)
+	for _, n := range notes {
+		id := strings.TrimSpace(n.ID)
+		if len(id) > 1 && (id[0] == 'N' || id[0] == 'n') {
+			if v, err := strconv.Atoi(id[1:]); err == nil && v > maxN {
+				maxN = v
+			}
+		}
+	}
+	return maxN
+}
+
 // postBoardNote appends a note to the active /teamwork or /swarm board, persists it, and notifies subscribers.
 func (c *Controller) postBoardNote(kind, topic, body, author string) (coding.BoardNote, error) {
 	body = strings.TrimSpace(body)
@@ -47,12 +61,14 @@ func (c *Controller) postBoardNote(kind, topic, body, author string) (coding.Boa
 
 	c.mu.Lock()
 	var target *[]coding.BoardNote
+	var counter *int
 	var persist func()
 	var notifyOrchID string
 
 	switch {
 	case c.activeMode == "teamwork" && c.teamwork != nil:
 		target = &c.teamwork.snap.BoardNotes
+		counter = &c.teamwork.nextBoardNoteNum
 		persist = c.persistTeamworkLocked
 		c.teamwork.lastProgress = time.Now()
 		if k == "user" && c.teamwork.snap.Active {
@@ -60,9 +76,11 @@ func (c *Controller) postBoardNote(kind, topic, body, author string) (coding.Boa
 		}
 	case c.activeMode == "swarm" && c.swarm != nil:
 		target = &c.swarm.board.BoardNotes
+		counter = &c.swarm.nextBoardNoteNum
 		persist = c.persistSwarmLocked
 	case c.teamwork != nil && c.teamwork.snap.Active:
 		target = &c.teamwork.snap.BoardNotes
+		counter = &c.teamwork.nextBoardNoteNum
 		persist = c.persistTeamworkLocked
 		c.teamwork.lastProgress = time.Now()
 		if k == "user" {
@@ -70,14 +88,19 @@ func (c *Controller) postBoardNote(kind, topic, body, author string) (coding.Boa
 		}
 	case c.swarm != nil && c.swarm.board.Active:
 		target = &c.swarm.board.BoardNotes
+		counter = &c.swarm.nextBoardNoteNum
 		persist = c.persistSwarmLocked
 	default:
 		c.mu.Unlock()
 		return coding.BoardNote{}, errors.New("no active /teamwork or /swarm board")
 	}
 
+	if min := maxBoardNoteNum(*target); *counter < min {
+		*counter = min
+	}
+	*counter++
 	note := coding.BoardNote{
-		ID:        fmt.Sprintf("N%d", len(*target)+1),
+		ID:        fmt.Sprintf("N%d", *counter),
 		Kind:      k,
 		Topic:     topic,
 		Body:      body,

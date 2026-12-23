@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/rpcclient"
 	"github.com/MichaelKinsy/PiG/extensions/sdk/clihook"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
+	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 	"github.com/MichaelKinsy/PiG/internal/handleryield"
 	"github.com/MichaelKinsy/PiG/internal/jsstring"
@@ -624,7 +626,7 @@ func runPrintModeIn(ctx context.Context, rt *coding.Runtime, opts printModeOptio
 	// A termination signal ends the run where it is: upstream's handler
 	// disposes the runtime and exits, so no later prompt starts.
 	send := func(message string, images []ai.ImageContent) {
-		if runErr != nil || ctx.Err() != nil || disposalStarted.Load() {
+		if runErr != nil || ctx.Err() != nil || disposalStarted.Load() || current().TokenBudgetStopped() {
 			return
 		}
 		promptsInFlight.Add(1)
@@ -638,18 +640,31 @@ func runPrintModeIn(ctx context.Context, rt *coding.Runtime, opts printModeOptio
 		send(message, nil)
 	}
 	// Wait for any background jobs started during the prompt to finish and deliver their wakeup turn.
-	for runErr == nil && ctx.Err() == nil && !disposalStarted.Load() {
+	for runErr == nil && ctx.Err() == nil && !disposalStarted.Load() && !current().TokenBudgetStopped() {
 		bg := current().BackgroundJobs()
 		if bg == nil || (len(bg.Running()) == 0 && !bg.HasUnreported()) {
 			break
 		}
-		for len(bg.Running()) > 0 && ctx.Err() == nil && !disposalStarted.Load() {
-			bg.WaitForEnd(ctx, 250*time.Millisecond)
+		for len(bg.Running()) > 0 && ctx.Err() == nil && !disposalStarted.Load() && !current().TokenBudgetStopped() {
+			if bg.WaitForEnd(ctx, 250*time.Millisecond) == jobs.OutcomeEnded && len(bg.Running()) > 0 && bg.HasUnreported() {
+				t := time.NewTimer(25 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+				case <-t.C:
+				}
+			}
+		}
+		if current().TokenBudgetStopped() {
+			break
 		}
 		// Give JobReporter up to 3s to take unreported jobs and start the wakeup turn.
 		deadline := time.Now().Add(3 * time.Second)
-		for bg.HasUnreported() && time.Now().Before(deadline) && ctx.Err() == nil && !disposalStarted.Load() {
+		for bg.HasUnreported() && time.Now().Before(deadline) && ctx.Err() == nil && !disposalStarted.Load() && !current().TokenBudgetStopped() {
 			time.Sleep(50 * time.Millisecond)
+		}
+		if current().TokenBudgetStopped() {
+			break
 		}
 		_ = current().WaitForIdle(ctx)
 	}
@@ -675,15 +690,26 @@ func runPrintModeIn(ctx context.Context, rt *coding.Runtime, opts printModeOptio
 	if runErr != nil {
 		return nil // reported by the teardown above
 	}
-	if opts.Mode != "text" {
-		return nil
-	}
+	messages := current().Messages()
+	budgetStopped, budgetNotice := sessionTokenBudgetStop(current(), messages)
 	resultStderr := opts.stderr
 	if opts.ownOutput {
 		// pig additive (D653): a fused member that owns the print output words a failed run's error itself.
 		resultStderr = io.Discard
 	}
-	return writePrintModeResult(current().Messages(), opts.stdout, resultStderr)
+	if opts.Mode != "text" {
+		if budgetStopped {
+			if budgetNotice != "" {
+				_, _ = fmt.Fprintln(resultStderr, jsstring.StreamText(budgetNotice))
+			}
+			return errPrintModeHandled
+		}
+		return nil
+	}
+	if budgetStopped {
+		return writePrintModeBudgetStopResult(messages, opts.stdout, resultStderr, budgetNotice)
+	}
+	return writePrintModeResult(messages, opts.stdout, resultStderr)
 }
 
 // sendPrintPrompt mirrors AgentSession.prompt for print and JSON mode's input
@@ -711,6 +737,72 @@ func sendPrintPrompt(ctx context.Context, sess *coding.Session, commands headles
 	// The command check above is the only one: AgentSession.prompt does not dispatch a command on text an input handler or template produced (agent-session.ts:2067-2074, 2138).
 	_, err = sess.SendContentWithPreflight(ctx, coding.BuildUserContent(text, images), nil)
 	return false, err
+}
+
+// sessionTokenBudgetStop reports whether sess stopped because its opt-in token
+// budget was reached, and returns the notice text to report on stderr.
+func sessionTokenBudgetStop(sess *coding.Session, messages []agent.AgentMessage) (bool, string) {
+	var notice string
+	for i := len(messages) - 1; i >= 0; i-- {
+		msg := messages[i]
+		if msg.Custom != nil {
+			if ct, _ := msg.Custom["customType"].(string); ct == coding.TokenBudgetMessageType {
+				if display, _ := msg.Custom["display"].(bool); display {
+					if content, _ := msg.Custom["content"].(string); strings.HasPrefix(content, "Token budget reached") {
+						notice = content
+						break
+					}
+				}
+			}
+			continue
+		}
+		if msg.User != nil {
+			break
+		}
+	}
+	cap := 0
+	total := 0
+	budgetStopped := false
+	if sess != nil {
+		cap = sess.MaxTokens()
+		if cap > 0 {
+			budgetStopped = sess.TokenBudgetStopped()
+			total = sess.GetSessionStats().Tokens.Total
+		}
+	}
+	stopped := cap > 0 && (budgetStopped || total >= cap)
+	if !stopped {
+		return false, ""
+	}
+	if notice == "" {
+		notice = fmt.Sprintf("Token budget reached (%d / %d tokens); stopping run.", total, cap)
+	}
+	return true, notice
+}
+
+// writePrintModeBudgetStopResult emits the last assistant message's text blocks
+// (if any, and only when the message did not error or abort) to stdout, writes
+// the token-budget notice to stderr, and fails the run.
+func writePrintModeBudgetStopResult(messages []agent.AgentMessage, stdout, stderr io.Writer, notice string) error {
+	for i := len(messages) - 1; i >= 0; i-- {
+		last := messages[i].Assistant
+		if last == nil {
+			if messages[i].User != nil {
+				break
+			}
+			continue
+		}
+		if last.StopReason != ai.StopReasonError && last.StopReason != ai.StopReasonAborted {
+			for _, block := range last.Content {
+				if text, ok := block.(ai.TextContent); ok {
+					_, _ = io.WriteString(stdout, jsstring.StreamText(text.Text+"\n"))
+				}
+			}
+		}
+		break
+	}
+	_, _ = fmt.Fprintln(stderr, jsstring.StreamText(notice))
+	return errPrintModeHandled
 }
 
 // writePrintModeResult writes text mode's result: the session's last message,

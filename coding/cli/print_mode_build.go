@@ -46,6 +46,7 @@ func (b *cliRuntimeBuilder) printHost(owner context.Context, build *cliBuild, st
 			ExcludedTools:          build.ExcludedTools,
 			SkipBuiltinTools:       build.SkipBuiltinTools,
 			BeforeToolCall:         build.BeforeToolCall,
+			MaxTokens:              build.MaxTokens,
 		},
 		Invalidate: func(message string) {
 			if build.Host != nil {

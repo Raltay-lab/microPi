@@ -135,6 +135,9 @@ type SessionStartOptions struct {
 	// NoSession disables session persistence (ephemeral mode).
 	// Mirrors upstream --no-session (args.ts:92).
 	NoSession bool
+
+	// MaxTokens is an opt-in session token budget cap (0 = disabled/unlimited).
+	MaxTokens int
 }
 
 // NewRuntime constructs a Runtime.
@@ -370,6 +373,7 @@ func (rt *Runtime) startSessionWithFactory(opts SessionStartOptions, create func
 		SessionDir:             opts.SessionDir,
 		SessionID:              opts.SessionID,
 		NoSession:              opts.NoSession,
+		MaxTokens:              opts.MaxTokens,
 		runnerShared:           true,
 		extensionHost:          rt.extensionHost,
 	})

@@ -31,6 +31,7 @@ type GoalConfig struct {
 	MaxRounds        int     `json:"maxRounds,omitempty"`
 	MaxDurationMin   int     `json:"maxDurationMin,omitempty"`
 	MaxCostUSD       float64 `json:"maxCostUSD,omitempty"`
+	MaxTokens        int     `json:"maxTokens,omitempty"`
 	RunVerifierAgent *bool   `json:"runVerifierAgent,omitempty"`
 }
 
@@ -158,6 +159,9 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 	}
 	if parsed.Goal.MaxCostUSD > 0 {
 		cfg.Goal.MaxCostUSD = parsed.Goal.MaxCostUSD
+	}
+	if parsed.Goal.MaxTokens > 0 {
+		cfg.Goal.MaxTokens = parsed.Goal.MaxTokens
 	}
 	if parsed.Goal.RunVerifierAgent != nil {
 		cfg.Goal.RunVerifierAgent = parsed.Goal.RunVerifierAgent

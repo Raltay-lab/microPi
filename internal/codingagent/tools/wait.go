@@ -1,10 +1,12 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -61,6 +63,86 @@ func (t *WaitTool) Schema() ai.ToolSchema {
 
 func (t *WaitTool) ExecutionMode() agent.ToolExecutionMode { return agent.ToolModeParallel }
 
+// waitAliasOrder defines deterministic alias precedence when normalizing wait targets to on.
+var waitAliasOrder = []string{"id", "job_id", "job_ids", "ids"}
+
+// prepareWaitArgumentsRaw normalizes aliases id/job_id/job_ids/ids -> on with deterministic
+// precedence (preserving an existing "on" and deleting all alias keys) and coerces a single
+// string value for on into a 1-element slice.
+func prepareWaitArgumentsRaw(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return raw
+	}
+	isJSONNull := func(r json.RawMessage) bool {
+		return bytes.Equal(bytes.TrimSpace(r), []byte("null"))
+	}
+	changed := false
+	onRaw, hasOn := m["on"]
+	if hasOn && isJSONNull(onRaw) {
+		hasOn = false
+	}
+	var foldKeys []string
+	for k := range m {
+		if k != "on" && strings.EqualFold(k, "on") {
+			foldKeys = append(foldKeys, k)
+		}
+	}
+	if len(foldKeys) > 1 {
+		slices.Sort(foldKeys)
+	}
+	for _, k := range foldKeys {
+		v := m[k]
+		if !hasOn && !isJSONNull(v) {
+			m["on"] = v
+			hasOn = true
+		}
+		delete(m, k)
+		changed = true
+	}
+	for _, alias := range waitAliasOrder {
+		v, ok := m[alias]
+		if !ok {
+			continue
+		}
+		if !hasOn && !isJSONNull(v) {
+			m["on"] = v
+			hasOn = true
+		}
+		delete(m, alias)
+		changed = true
+	}
+	if onRaw, ok := m["on"]; ok {
+		trimmed := bytes.TrimSpace(onRaw)
+		if len(trimmed) > 0 && trimmed[0] == '"' {
+			var single string
+			if err := json.Unmarshal(trimmed, &single); err == nil {
+				if encoded, err := json.Marshal([]string{single}); err == nil {
+					m["on"] = encoded
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// PrepareArguments implements agent.ArgumentPreparer, normalizing id/job_id/job_ids/ids -> on
+// and coercing a single string on target to a 1-element array.
+func (t *WaitTool) PrepareArguments(raw json.RawMessage) (json.RawMessage, error) {
+	return prepareWaitArgumentsRaw(raw), nil
+}
+
 // waitParams is the wait tool's input.
 type waitParams struct {
 	// On names hub job IDs and subagent IDs to wait on ('Hardened wait' D3).
@@ -74,9 +156,16 @@ func (t *WaitTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 	mgr := t.BackgroundJobs
 
 	var params waitParams
-	if len(rawParams) > 0 {
-		if err := json.Unmarshal(rawParams, &params); err != nil {
+	if len(bytes.TrimSpace(rawParams)) > 0 {
+		prepared := prepareWaitArgumentsRaw(rawParams)
+		dec := json.NewDecoder(bytes.NewReader(prepared))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&params); err != nil {
 			return waitToolError(fmt.Sprintf("wait: invalid params: %v", err)), nil
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return waitToolError("wait: invalid params: unexpected trailing JSON data"), nil
 		}
 	}
 
@@ -208,7 +297,14 @@ func (t *WaitTool) Execute(ctx context.Context, _ string, rawParams json.RawMess
 	}
 
 	if len(unknown) > 0 {
-		return waitToolError(fmt.Sprintf("wait: unknown job or subagent ID %s. Pass a known background job ID (e.g., bg1) or subagent ID (e.g., sub1).", strings.Join(unknown, ", "))), nil
+		msg := fmt.Sprintf("wait: unknown job or subagent ID %s. Pass a known background job ID (e.g., bg1) or subagent ID (e.g., sub1).", strings.Join(unknown, ", "))
+		for _, id := range unknown {
+			if strings.HasPrefix(id, "pty") {
+				msg += " (PTY sessions use write_stdin, not wait)"
+				break
+			}
+		}
+		return waitToolError(msg), nil
 	}
 
 	// µPi: 'Hardened wait' P1: never park on an empty event set. With nothing live in the

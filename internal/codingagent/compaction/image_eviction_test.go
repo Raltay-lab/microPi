@@ -4,6 +4,7 @@ package compaction
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -233,6 +234,28 @@ func TestEffectiveImageLimitsWithDefault(t *testing.T) {
 	t.Setenv("MICROPI_MAX_REQUEST_IMAGES", "10")
 	if got := EffectiveImageLimitsWithDefault(api, 24).Images.MaxPerRequest; got != 10 {
 		t.Fatalf("env override with defaultCap=24 = %d, want 10", got)
+	}
+}
+
+func TestImageEvictionQuarterBlockSizeU64NoNarrowing(t *testing.T) {
+	if got := quarterBlockSizeU64(0); got != 1 {
+		t.Fatalf("quarterBlockSizeU64(0) = %d, want 1", got)
+	}
+	if got := quarterBlockSizeU64(3); got != 1 {
+		t.Fatalf("quarterBlockSizeU64(3) = %d, want 1", got)
+	}
+	big := uint64(math.MaxUint32) + 5 // would wrap to 4 in uint32
+	if got, want := quarterBlockSizeU64(big), big/4; got != want {
+		t.Fatalf("quarterBlockSizeU64(%d) = %d, want %d", big, got, want)
+	}
+	// imageBlockCut with maxRequestBytes > math.MaxUint32 must not wrap blockBytes down to 1.
+	lim := resolvedImageLimits{
+		maxImages:       2,
+		maxRequestBytes: math.MaxUint32 + 1, // wraps to 0 -> 1 in uint32
+	}
+	sizes := []int{10, 10, 10, 10}
+	if cut := imageBlockCut(sizes, 0, lim); cut != 2 {
+		t.Fatalf("imageBlockCut with maxRequestBytes > MaxUint32 = %d, want 2", cut)
 	}
 }
 

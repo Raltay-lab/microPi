@@ -2598,8 +2598,7 @@ func FileWriteRefusal(writes []FileWrite) string {
 	for i, w := range writes {
 		what[i] = fmt.Sprintf("%s (%s)", w.Target, w.How)
 	}
-	return "Not run: the command changes " + strings.Join(what, ", ") + ". Change files with edit (exact replacement with background compiler checks) or write (whole files). " +
-		"Appending (`>>`), files under /tmp, and a program's output redirected into a file run."
+	return "Not run: the command changes " + strings.Join(what, ", ") + ". Change files with edit (exact replacement) or write (whole files)."
 }
 
 // FileSnapshot is an existing file a bash command changes as edit and write would, with its content before the

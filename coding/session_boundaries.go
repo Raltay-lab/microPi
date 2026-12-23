@@ -25,7 +25,8 @@ func (s *Session) installAgentBoundaryHooks() {
 	previous := s.agent.FinishTurnHook()
 	s.agent.SetFinishTurn(func(ctx context.Context, turn agent.AgentTurnContext) (*agent.AgentTurnDecision, error) {
 		s.boundaryDispatchedMessage = turn.Message
-		continued, err := s.dispatchTurnEndBoundary(ctx, agent.TurnEndEvent{Message: agent.AgentMessage{Assistant: turn.Message}, ToolResults: turn.ToolResults})
+		turnEvent := agent.TurnEndEvent{Message: agent.AgentMessage{Assistant: turn.Message}, ToolResults: turn.ToolResults}
+		continued, err := s.dispatchTurnEndBoundary(ctx, turnEvent)
 		if err != nil {
 			return nil, err
 		}
@@ -36,8 +37,15 @@ func (s *Session) installAgentBoundaryHooks() {
 				return nil, err
 			}
 		}
+		turnTerminated := s.takeTurnToolTerminated(len(turn.ToolResults))
 		if decision != nil && decision.Action == agent.AgentTurnEnd {
 			return decision, nil
+		}
+		if s.tokenBudgetStopped() {
+			return &agent.AgentTurnDecision{Action: agent.AgentTurnEnd}, nil
+		}
+		if !turnTerminated && !s.agentRunAborted(ctx) && turn.Message != nil && turn.Message.StopReason != ai.StopReasonError && turn.Message.StopReason != ai.StopReasonAborted {
+			s.maybeSteerTokenMeter(turnEvent)
 		}
 		// µPi: before the other reasons to go on: a run that goes on anyway (a queued job report, an extension) still needs the notice and
 		// the lower thinking level, or the next response thinks to the limit again (agent-session.ts _installAgentBoundaryHooks).
@@ -74,9 +82,13 @@ func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) 
 	s.recordNestedCalls(event)
 	switch event := event.(type) {
 	case agent.MessageStartEvent:
+		if event.Message.Assistant != nil {
+			s.resetTurnToolTermination()
+		}
 		if event.Message.User != nil {
 			s.overflowRecoveryAttempted.Store(false)
 			s.cutOffResponses.reset()
+			s.mediaLimits.resetRetries()
 			if update, removed := s.consumeQueuedMessage(event.Message); removed {
 				s.notifyAgentEventListeners(update)
 				s.publishQueueEvent(update)
@@ -85,6 +97,11 @@ func (s *Session) handleAgentEvent(ctx context.Context, event agent.AgentEvent) 
 		}
 	case agent.AgentStartEvent:
 		s.boundaryTurnIndex = 0
+		s.resetTurnToolTermination()
+	case agent.ToolExecutionEndEvent:
+		if event.ParentToolCallID == "" {
+			s.recordTurnToolResult(event.Result.Terminate)
+		}
 	case agent.TurnEndEvent:
 		if event.Message.Assistant != nil && event.Message.Assistant != s.boundaryDispatchedMessage {
 			if _, err := s.dispatchTurnEndBoundary(ctx, event); err != nil {
@@ -127,6 +144,7 @@ func (s *Session) dispatchTurnEndBoundary(ctx context.Context, event agent.TurnE
 			s.lastActivityOutcome = extension.AgentActivityAborted
 		}
 	}
+	budgetStopped := s.onTurnEndMeter(event)
 	runner := s.currentRunner()
 	if runner == nil || !runner.HasHandlers(icodingagent.EventTurnEnd) {
 		return false, nil
@@ -171,7 +189,7 @@ func (s *Session) dispatchTurnEndBoundary(ctx context.Context, event agent.TurnE
 	if err := s.commitBoundaryDrafts(result.Entries); err != nil {
 		return false, err
 	}
-	if !result.Continue {
+	if !result.Continue || budgetStopped {
 		return false, nil
 	}
 	// upstream: agent-session.ts _dispatchTurnEndBoundary builds the final context only when a handler asked to continue. The check reuses the last preview's projection while the session is as that preview found it.
@@ -190,13 +208,13 @@ func (s *Session) dispatchTurnEndBoundary(ctx context.Context, event agent.TurnE
 // check-report messages, which are queued and make the run go on (agent-session.ts _waitForChecks). The caller holds s.mu; it is released
 // while the checks are waited for, so the run's other work is not held for that time.
 func (s *Session) waitForChecks(ctx context.Context) {
-	if s.backgroundChecks == nil || !s.backgroundChecks.Enabled() {
+	if s.tokenBudgetStopped() || s.backgroundChecks == nil || !s.backgroundChecks.Enabled() {
 		return
 	}
 	s.mu.Unlock()
 	lint := s.backgroundChecks.Settle(ctx, s.agent.HasQueuedMessages)
 	s.mu.Lock()
-	if lint != "" {
+	if lint != "" && !s.tokenBudgetStopped() {
 		s.sendCheckReport(lint)
 	}
 }
@@ -213,6 +231,9 @@ func (s *Session) sendCheckReport(text string) {
 }
 
 func (s *Session) runBeforeSettleBoundary(ctx context.Context) (bool, error) {
+	if s.tokenBudgetStopped() {
+		return false, nil
+	}
 	runner := s.currentRunner()
 	if runner == nil || !runner.HasHandlers(icodingagent.EventAgentBeforeSettle) {
 		return s.agent.HasQueuedMessages(), nil
@@ -244,7 +265,7 @@ func (s *Session) runBeforeSettleBoundary(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if s.runState.abortRequested.Load() {
+	if s.tokenBudgetStopped() || s.runState.abortRequested.Load() {
 		return false, nil
 	}
 	shouldContinue := result.Continue || s.agent.HasQueuedMessages()

@@ -27,14 +27,14 @@ func TestWriteToolWithTrackerAndAliases(t *testing.T) {
 		t.Fatalf("write new failed: err=%v res=%s", err, res.Text())
 	}
 
-	// Writing over an unread existing file refuses and returns existing content (up to 30k chars) and marks it read.
-	existingPath := filepath.Join(dir, "existing.txt")
+	// Writing over an unread existing file >30k chars refuses with truncated preview and does NOT mark it read.
+	bigPath := filepath.Join(dir, "big.txt")
 	bigExisting := strings.Repeat("a", 30050)
-	if err := os.WriteFile(existingPath, []byte(bigExisting), 0o644); err != nil {
+	if err := os.WriteFile(bigPath, []byte(bigExisting), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	args, _ := json.Marshal(writeParams{Path: "existing.txt", Content: "replaced\n"})
-	res, err = wt.Execute(context.Background(), "", args, nil)
+	bigArgs, _ := json.Marshal(writeParams{Path: "big.txt", Content: "replaced\n"})
+	res, err = wt.Execute(context.Background(), "", bigArgs, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,11 +45,29 @@ func TestWriteToolWithTrackerAndAliases(t *testing.T) {
 	if !strings.Contains(txt, "Not written:") || !strings.Contains(txt, "[cut at 30000 of 30050 characters") {
 		t.Fatalf("unexpected refusal text: %q", txt[max(0, len(txt)-200):])
 	}
-	if !tr.StateTracker().HasBeenRead(existingPath) {
-		t.Fatal("expected refused file to be marked as read")
+	if tr.StateTracker().HasBeenRead(bigPath) {
+		t.Fatal("expected truncated refusal NOT to mark file as read")
+	}
+	res, err = wt.Execute(context.Background(), "", bigArgs, nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("expected immediate retry after truncated refusal to still refuse, got err=%v isErr=%v", err, res.IsError)
 	}
 
-	// Second write now succeeds because the file counts as read.
+	// Writing over a small unread existing file shows the full content and marks it read.
+	existingPath := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(existingPath, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(writeParams{Path: "existing.txt", Content: "replaced\n"})
+	res, err = wt.Execute(context.Background(), "", args, nil)
+	if err != nil || !res.IsError {
+		t.Fatalf("expected refusal for small unread file, got err=%v isErr=%v", err, res.IsError)
+	}
+	if !tr.StateTracker().HasBeenRead(existingPath) {
+		t.Fatal("expected full-content refused file to be marked as read")
+	}
+
+	// Second write now succeeds because the full file counts as read.
 	res, err = wt.Execute(context.Background(), "", args, nil)
 	if err != nil || res.IsError {
 		t.Fatalf("second write failed: err=%v res=%s", err, res.Text())
