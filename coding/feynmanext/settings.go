@@ -21,8 +21,6 @@ const (
 	DefaultOutputDir = "."
 	// DefaultMaxSettleNudges caps bounded OnAgentBeforeSettle verification nudges per workflow run.
 	DefaultMaxSettleNudges = 3
-	// DefaultWebFetchMaxChars is the default character cap for web_fetch responses.
-	DefaultWebFetchMaxChars = 24000
 
 	// EnvEnabled overrides Settings.Enabled (`on|off|1|0|true|false`).
 	EnvEnabled = "MICROPI_FEYNMAN"
@@ -32,10 +30,9 @@ const (
 
 // Settings holds persisted configuration for `builtin:feynman` (`<agentDir>/feynman.json`).
 type Settings struct {
-	Enabled          bool   `json:"enabled"`
-	OutputDir        string `json:"outputDir,omitempty"`
-	MaxSettleNudges  int    `json:"maxSettleNudges,omitempty"`
-	WebFetchMaxChars int    `json:"webFetchMaxChars,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	OutputDir       string `json:"outputDir,omitempty"`
+	MaxSettleNudges int    `json:"maxSettleNudges,omitempty"`
 }
 
 var (
@@ -110,10 +107,9 @@ func StateDir() string {
 // DefaultSettings returns the default opt-in configuration for `builtin:feynman`.
 func DefaultSettings() Settings {
 	return Settings{
-		Enabled:          false,
-		OutputDir:        DefaultOutputDir,
-		MaxSettleNudges:  DefaultMaxSettleNudges,
-		WebFetchMaxChars: DefaultWebFetchMaxChars,
+		Enabled:         false,
+		OutputDir:       DefaultOutputDir,
+		MaxSettleNudges: DefaultMaxSettleNudges,
 	}
 }
 
@@ -129,9 +125,6 @@ func LoadSettings() Settings {
 			}
 			if disk.MaxSettleNudges > 0 {
 				s.MaxSettleNudges = disk.MaxSettleNudges
-			}
-			if disk.WebFetchMaxChars > 0 {
-				s.WebFetchMaxChars = disk.WebFetchMaxChars
 			}
 		}
 	}
@@ -161,9 +154,6 @@ func SaveSettings(s Settings) error {
 	}
 	if s.MaxSettleNudges <= 0 {
 		s.MaxSettleNudges = DefaultMaxSettleNudges
-	}
-	if s.WebFetchMaxChars <= 0 {
-		s.WebFetchMaxChars = DefaultWebFetchMaxChars
 	}
 	raw, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {

@@ -488,9 +488,29 @@ func resolveLocalDocPath(ctx context.Context, rawPath string) (string, error) {
 }
 
 func resolvePDFImagesOutDir(ctx context.Context, rawOutDir, pdfPath string, first, last, dpi int) (string, error) {
-	if strings.TrimSpace(rawOutDir) != "" {
-		cwd := sessionCWD(coding.SessionFromContext(ctx))
-		return resolveWebFetchSavePath(rawOutDir, cwd)
+	if trimmed := strings.TrimSpace(rawOutDir); trimmed != "" {
+		if strings.ContainsRune(trimmed, '\x00') {
+			return "", errors.New("out_dir contains NUL byte")
+		}
+		expanded := codingagent.ExpandTildePath(trimmed)
+		if filepath.IsAbs(expanded) {
+			return filepath.Clean(expanded), nil
+		}
+		baseDir := sessionCWD(coding.SessionFromContext(ctx))
+		if strings.TrimSpace(baseDir) == "" {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", fmt.Errorf("resolve working directory: %w", err)
+			}
+			baseDir = wd
+		}
+		cleanBase := filepath.Clean(baseDir)
+		joined := filepath.Clean(filepath.Join(cleanBase, expanded))
+		rel, err := filepath.Rel(cleanBase, joined)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("relative out_dir %q escapes workspace directory", rawOutDir)
+		}
+		return joined, nil
 	}
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d-%d@%d", pdfPath, first, last, dpi)))
 	key := hex.EncodeToString(sum[:8])

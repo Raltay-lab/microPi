@@ -199,7 +199,7 @@ func parseArxivHTMLBytes(body []byte, sourceName, finalURL string) (htmlPaperRes
 	}
 
 	rawText := string(body)
-	if reason, blocked := detectAntiBot(http.StatusOK, nil, rawText, ""); blocked {
+	if reason, blocked := websearchext.DetectAntiBot(http.StatusOK, nil, rawText, ""); blocked {
 		return htmlPaperResult{URL: finalURL, Source: sourceName}, reason, fmt.Errorf("anti-bot gate (%s)", reason)
 	}
 

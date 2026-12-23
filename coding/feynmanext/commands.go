@@ -176,20 +176,30 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 		}
 	}
 
-	// websearch status.
-	webSearchStatus := "not configured"
-	if activeSet["web_search"] {
-		webSearchStatus = "active"
-	} else if websearchext.ResolveEndpoint() != "" {
-		webSearchStatus = "configured"
+	// websearch status (zero-config since microPi 0.5.19; opt-out via MICROPI_WEB_SEARCH=0).
+	webSearchStatus := "disabled (MICROPI_WEB_SEARCH=0)"
+	if !websearchext.IsDisabled() {
+		endpoint := websearchext.ResolveEndpoint()
+		backend := websearchext.NewClient(endpoint, nil, nil).ActiveBackendName()
+		switch {
+		case activeSet[websearchext.ToolName]:
+			webSearchStatus = fmt.Sprintf("active (%s)", backend)
+		case endpoint != "":
+			webSearchStatus = fmt.Sprintf("configured (%s)", backend)
+		default:
+			webSearchStatus = fmt.Sprintf("available (%s)", backend)
+		}
 	}
 
 	// web_fetch status.
 	webFetchStatus := "inactive"
-	if activeSet["web_fetch"] {
+	switch {
+	case activeSet[websearchext.FetchToolName]:
 		webFetchStatus = "active"
-	} else if slices.ContainsFunc(allTools, func(t extension.ToolInfo) bool { return t.Name == "web_fetch" }) {
+	case slices.ContainsFunc(allTools, func(t extension.ToolInfo) bool { return t.Name == websearchext.FetchToolName }):
 		webFetchStatus = "registered (inactive)"
+	case websearchext.IsDisabled():
+		webFetchStatus = "disabled (MICROPI_WEB_SEARCH=0)"
 	}
 
 	// MCP servers.

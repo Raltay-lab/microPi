@@ -32,7 +32,6 @@ type feynmanExt struct {
 	nowFn                 func() time.Time
 	toolNames             []string
 	hf                    *hfClient
-	webFetch              *webFetchConfig
 	scienceOnce           sync.Once
 	science               *scienceClient
 	docReader             *docReaderConfig
@@ -47,7 +46,6 @@ type feynmanExt struct {
 	lastUI                extension.UIContext
 	outputWriter          io.Writer
 	regMu                 sync.Mutex
-	webFetchRegistered    bool
 	pdfInfoRegistered     bool
 	pdfToImagesRegistered bool
 	cancelWorkflow        func(ctx context.Context, sess *coding.Session) (string, bool)
@@ -66,26 +64,6 @@ func (e *feynmanExt) registerTools(defs ...extension.ToolDefinition) {
 		e.pi.RegisterTool(def)
 		e.toolNames = append(e.toolNames, def.Name)
 	}
-}
-
-// ensureWebFetchRegistered registers web_fetch inside OnSessionStart only when no other
-// extension or built-in already provides an exact "web_fetch" tool. Registering after
-// Factory(pi) avoids extensionset.OmitReplaced evicting builtin:feynman on name collisions,
-// and checking exact tool name never suppresses MCP fetchers (such as mcp__fastcrw__*).
-func (e *feynmanExt) ensureWebFetchRegistered(sess *coding.Session) bool {
-	e.regMu.Lock()
-	defer e.regMu.Unlock()
-	if e.webFetchRegistered {
-		return true
-	}
-	for _, info := range collectAllTools(e.pi, sess) {
-		if info.Name == webFetchToolName {
-			return false
-		}
-	}
-	e.pi.RegisterTool(e.webFetchTool())
-	e.webFetchRegistered = true
-	return true
 }
 
 // activateFeynmanTools ensures every registered Feynman tool in toolNames is active on sess,
@@ -136,9 +114,6 @@ func (e *feynmanExt) onSessionStart(ctx context.Context, _ extension.SessionStar
 		e.setLastUI(ui)
 	}
 	activate := slices.Clone(e.toolNames)
-	if e.ensureWebFetchRegistered(sess) {
-		activate = append(activate, webFetchToolName)
-	}
 	activate = append(activate, e.ensurePopplerToolsRegistered(sess)...)
 	e.activateFeynmanTools(sess, activate)
 	e.registerFeynmanSubagents(sess)
@@ -178,7 +153,8 @@ func Factory() extension.ExtensionFactory {
 		}
 
 		// Slice 2, 3 & 4 non-colliding research tools (DefaultActive=false; activated on OnSessionStart).
-		// Note: web_fetch, pdf_info, and pdf_to_images are registered conditionally inside onSessionStart to auto-yield cleanly.
+		// Note: pdf_info and pdf_to_images are registered conditionally inside onSessionStart to auto-yield cleanly;
+		// web_fetch is provided by builtin:websearch (zero-config since microPi 0.5.19).
 		ext.registerTools(ext.huggingFaceTools()...)
 		ext.registerTools(ext.annotationTools()...)
 		ext.registerTools(ext.scienceSearchTool())

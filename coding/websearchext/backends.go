@@ -450,8 +450,96 @@ func clampFetchMaxCharsU32(requested, defaultVal, minVal, maxVal uint32) uint32 
 	return requested
 }
 
+// µPi: anti-bot/CAPTCHA markers used by detectFetchAntiBot to return structured blocked_antibot
+// results instead of generic HTTP errors so agents stop honestly without attempting bypasses.
+var (
+	fetchAntiBotStrongMarkers = []string{
+		"cf-browser-verification",
+		"cf-challenge",
+		"challenge-platform",
+		"/cdn-cgi/challenge-platform",
+		"just a moment...",
+		"<title>just a moment",
+		"attention required! | cloudflare",
+		"cf-turnstile",
+		"challenges.cloudflare.com/turnstile",
+		"g-recaptcha",
+		"recaptcha/api.js",
+		"h-captcha",
+		"js.hcaptcha.com",
+		"captcha-delivery.com",
+		"datadome",
+		"px-captcha",
+		"perimeterx",
+		"verify you are human",
+		"are you a robot",
+		"bot detection",
+	}
+
+	fetchAntiBotSoftMarkers = []string{
+		"captcha",
+		"access denied",
+		"cloudflare",
+		"enable cookies",
+		"too many requests",
+		"rate limit",
+		"automated access",
+	}
+)
+
+// µPi: DetectAntiBot reports whether an HTTP response is a CAPTCHA or anti-bot
+// challenge so callers (web_fetch, Feynman HTML paper reader) can stop honestly
+// without attempting bypasses.
+func DetectAntiBot(statusCode int, headers http.Header, rawBody, extractedHTML string) (string, bool) {
+	if strings.Contains(strings.ToLower(headers.Get("Cf-Mitigated")), "challenge") {
+		return fmt.Sprintf("HTTP %d with cf-mitigated challenge header", statusCode), true
+	}
+	if strings.Contains(strings.ToLower(headers.Get("X-Datadome")), "protected") {
+		return fmt.Sprintf("HTTP %d with DataDome protection header", statusCode), true
+	}
+	lower := strings.ToLower(rawBody)
+	for _, marker := range fetchAntiBotStrongMarkers {
+		if strings.Contains(lower, marker) {
+			if statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+				return fmt.Sprintf("HTTP %d anti-bot marker %q", statusCode, marker), true
+			}
+			// On 200 OK, only classify as anti-bot when visible text is short so articles discussing CAPTCHAs are not misclassified.
+			if utf8.RuneCountInString(strings.TrimSpace(extractedHTML)) < 1500 {
+				return fmt.Sprintf("HTTP %d challenge marker %q", statusCode, marker), true
+			}
+		}
+	}
+	if statusCode == http.StatusForbidden || statusCode == http.StatusTooManyRequests || statusCode == http.StatusServiceUnavailable {
+		for _, marker := range fetchAntiBotSoftMarkers {
+			if strings.Contains(lower, marker) {
+				return fmt.Sprintf("HTTP %d anti-bot indicator %q", statusCode, marker), true
+			}
+		}
+		if strings.Contains(strings.ToLower(headers.Get("Server")), "cloudflare") && headers.Get("Cf-Ray") != "" {
+			return fmt.Sprintf("HTTP %d Cloudflare block", statusCode), true
+		}
+	}
+	return "", false
+}
+
+func formatBlockedAntiBotJSON(targetURL string, statusCode int, reason string) (string, error) {
+	payload := map[string]any{
+		"url":         targetURL,
+		"status":      "blocked_antibot",
+		"http_status": statusCode,
+		"reason":      reason,
+		"message":     fmt.Sprintf("Blocked by CAPTCHA or anti-bot gate (%s). Do NOT attempt to bypass this protection; stop and mark the source as Blocked / Unverified.", reason),
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
 // ExecuteFetch implements the `web_fetch` tool: SSRF-hardened URL fetch with
-// optional Hydra-style query-focused passage extraction.
+// optional Hydra-style query-focused passage extraction, structured anti-bot
+// detection, and 60s negative caching for non-cancelled failures.
 func (c *Client) ExecuteFetch(ctx context.Context, raw json.RawMessage) (extension.AgentToolResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, fetchHTTPTimeout)
 	defer cancel()
@@ -473,6 +561,17 @@ func (c *Client) ExecuteFetch(ctx context.Context, raw json.RawMessage) (extensi
 	if err != nil || !webURL(parsed) {
 		return zero, errors.New("url must be a public http(s) address on port 80/443")
 	}
+	cacheKey := parsed.String()
+	// µPi: serve cached 60s negative fetch failures/anti-bot blocks without re-hitting remote servers.
+	if cached, ok := c.getCachedFetchNeg(cacheKey); ok {
+		if cached.blockedJSON != "" {
+			return extension.AgentToolResult{
+				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: cached.blockedJSON}},
+			}, nil
+		}
+		return zero, errors.New(cached.errMsg)
+	}
+
 	var reqChars uint32
 	if in.MaxChars > 0 {
 		if in.MaxChars > maxFetchCharsLimit {
@@ -483,7 +582,7 @@ func (c *Client) ExecuteFetch(ctx context.Context, raw json.RawMessage) (extensi
 	}
 	maxChars := int(clampFetchMaxCharsU32(reqChars, defaultFetchMaxChars, minFetchCharsLimit, maxFetchCharsLimit))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cacheKey, nil)
 	if err != nil {
 		return zero, err
 	}
@@ -492,16 +591,40 @@ func (c *Client) ExecuteFetch(ctx context.Context, raw json.RawMessage) (extensi
 
 	res, err := c.fetchPublicHTTP().Do(req)
 	if err != nil {
+		errMsg := fmt.Sprintf("fetch failed: %v", err)
+		if ctx.Err() == nil {
+			c.putCachedFetchNeg(cacheKey, cachedFetchNeg{errMsg: errMsg})
+		}
 		return zero, fmt.Errorf("fetch failed: %w", err)
 	}
 	defer func() { _ = res.Body.Close() }()
+
 	if res.StatusCode != http.StatusOK {
-		return zero, fmt.Errorf("fetch HTTP %d for %s", res.StatusCode, parsed.String())
+		const antiBotProbeBytes = 64 << 10
+		probeBytes, _ := io.ReadAll(io.LimitReader(res.Body, antiBotProbeBytes))
+		if reason, blocked := DetectAntiBot(res.StatusCode, res.Header, string(probeBytes), ""); blocked {
+			blockedJSON, mErr := formatBlockedAntiBotJSON(cacheKey, res.StatusCode, reason)
+			if mErr != nil {
+				return zero, mErr
+			}
+			if ctx.Err() == nil {
+				c.putCachedFetchNeg(cacheKey, cachedFetchNeg{blockedJSON: blockedJSON})
+			}
+			return extension.AgentToolResult{
+				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: blockedJSON}},
+			}, nil
+		}
+		errMsg := fmt.Sprintf("fetch HTTP %d for %s", res.StatusCode, cacheKey)
+		if ctx.Err() == nil {
+			c.putCachedFetchNeg(cacheKey, cachedFetchNeg{errMsg: errMsg})
+		}
+		return zero, errors.New(errMsg)
 	}
 
 	typ, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 	body := io.LimitReader(res.Body, maxPageBodyBytes)
 	var fullText string
+	var rawHTML string
 	switch typ {
 	case "text/plain", "application/json", "text/markdown":
 		b, err := io.ReadAll(body)
@@ -510,15 +633,37 @@ func (c *Client) ExecuteFetch(ctx context.Context, raw json.RawMessage) (extensi
 		}
 		fullText = string(b)
 	case "text/html", "":
-		fullText, err = extractHTMLParagraphs(body)
+		b, err := io.ReadAll(body)
+		if err != nil {
+			return zero, fmt.Errorf("fetch read failed: %w", err)
+		}
+		rawHTML = string(b)
+		fullText, err = extractHTMLParagraphs(bytes.NewReader(b))
 		if err != nil {
 			return zero, fmt.Errorf("fetch read failed: %w", err)
 		}
 	default:
-		return zero, fmt.Errorf("unsupported content type %q", typ)
+		errMsg := fmt.Sprintf("unsupported content type %q", typ)
+		if ctx.Err() == nil {
+			c.putCachedFetchNeg(cacheKey, cachedFetchNeg{errMsg: errMsg})
+		}
+		return zero, errors.New(errMsg)
 	}
 	if err := ctx.Err(); err != nil {
 		return zero, fmt.Errorf("fetch failed: %w", err)
+	}
+
+	if rawHTML != "" {
+		if reason, blocked := DetectAntiBot(res.StatusCode, res.Header, rawHTML, fullText); blocked {
+			blockedJSON, mErr := formatBlockedAntiBotJSON(cacheKey, res.StatusCode, reason)
+			if mErr != nil {
+				return zero, mErr
+			}
+			c.putCachedFetchNeg(cacheKey, cachedFetchNeg{blockedJSON: blockedJSON})
+			return extension.AgentToolResult{
+				Content: []ai.ToolResultMessageContent{ai.TextContent{Text: blockedJSON}},
+			}, nil
+		}
 	}
 
 	query := strings.TrimSpace(in.Query)
@@ -532,7 +677,7 @@ func (c *Client) ExecuteFetch(ctx context.Context, raw json.RawMessage) (extensi
 	}
 
 	out := map[string]any{
-		"url":       parsed.String(),
+		"url":       cacheKey,
 		"truncated": truncated,
 		"content":   content,
 	}

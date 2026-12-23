@@ -246,7 +246,6 @@ func TestSessionReloadRoundTripResourcesWorkflowsAndTools(t *testing.T) {
 	for _, toolName := range []string{
 		scienceSearchToolName,
 		paperReadToolName,
-		webFetchToolName,
 		hfDatasetInfoToolName,
 		hfRepoFilesToolName,
 		hfRepoReadFileToolName,
@@ -287,7 +286,7 @@ func TestSessionReloadRoundTripResourcesWorkflowsAndTools(t *testing.T) {
 	if hasTheme("feynman") {
 		t.Fatal("expected feynman theme unloaded after disable")
 	}
-	for _, toolName := range []string{scienceSearchToolName, paperReadToolName, webFetchToolName} {
+	for _, toolName := range []string{scienceSearchToolName, paperReadToolName} {
 		if slices.Contains(sess.ActiveToolNames(), toolName) {
 			t.Fatalf("expected tool %q removed after disable", toolName)
 		}

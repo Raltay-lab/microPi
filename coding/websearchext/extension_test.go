@@ -394,6 +394,19 @@ func TestNewPublicHTTPClient(t *testing.T) {
 			t.Errorf("expected CheckRedirect to refuse %q", target)
 		}
 	}
+	// CheckRedirect refuses direct HTTPS->HTTP and multi-hop http->https->http downgrades, while allowing HTTP->HTTPS and HTTPS->HTTPS.
+	httpStart := makeReq("http://example.com/start")
+	httpsMid := makeReq("https://example.com/mid")
+	httpDown := makeReq("http://example.com/downgrade")
+	if err := cDefault.CheckRedirect(httpDown, []*http.Request{httpsMid}); err == nil {
+		t.Error("expected direct HTTPS->HTTP redirect downgrade to be refused")
+	}
+	if err := cDefault.CheckRedirect(httpDown, []*http.Request{httpStart, httpsMid}); err == nil {
+		t.Error("expected multi-hop http->https->http redirect downgrade to be refused")
+	}
+	if err := cDefault.CheckRedirect(httpsMid, []*http.Request{httpStart}); err != nil {
+		t.Errorf("expected HTTP->HTTPS redirect upgrade to succeed, got %v", err)
+	}
 	if err := cDefault.CheckRedirect(makeReq("https://example.com/hop5"), make([]*http.Request, 5)); err != nil {
 		t.Errorf("expected 5th redirect to public URL to succeed, got %v", err)
 	}
@@ -743,4 +756,179 @@ func TestTrackCSecurityAndParsingRegressions(t *testing.T) {
 			t.Fatalf("clipRunes('') = %q, want empty", got)
 		}
 	})
+}
+
+// µPi: guards ExecuteFetch structured blocked_antibot detection, 60s negative cache for
+// non-cancelled failures, expiry retry, skipping cancelled requests, and non-caching of 200 OK.
+func TestExecuteFetchAntiBotAndNegativeCache60s(t *testing.T) {
+	var (
+		antibotHits      atomic.Int32
+		challenge200Hits atomic.Int32
+		articleHits      atomic.Int32
+		err403Hits       atomic.Int32
+		okHits           atomic.Int32
+		cancelHits       atomic.Int32
+	)
+	longArticleMentioningCaptcha := "<html><body><article>" +
+		strings.Repeat("Academic overview of reCAPTCHA usability and web bot research findings. ", 35) +
+		"</article></body></html>"
+
+	pages := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/antibot":
+			antibotHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header: http.Header{
+					"Content-Type": {"text/html"},
+					"Cf-Mitigated": {"challenge"},
+				},
+				Body: io.NopCloser(strings.NewReader("<html><title>Just a moment...</title></html>")),
+			}, nil
+		case "/challenge-200":
+			challenge200Hits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(`<html><body><div class="g-recaptcha"></div><p>Verify you are human</p></body></html>`)),
+			}, nil
+		case "/article-about-captcha":
+			articleHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(longArticleMentioningCaptcha)),
+			}, nil
+		case "/forbidden":
+			err403Hits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Header:     http.Header{"Content-Type": {"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("forbidden")),
+			}, nil
+		case "/ok":
+			okHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("hello research")),
+			}, nil
+		case "/cancel":
+			cancelHits.Add(1)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     http.Header{"Content-Type": {"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("not found")),
+			}, nil
+		}
+	})}
+
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	client := NewClient("", nil, pages)
+	client.now = func() time.Time { return now }
+
+	callFetch := func(ctx context.Context, target string) (extension.AgentToolResult, error) {
+		raw, _ := json.Marshal(map[string]any{"url": target})
+		return client.ExecuteFetch(ctx, raw)
+	}
+	decodePayload := func(res extension.AgentToolResult) map[string]any {
+		t.Helper()
+		var out map[string]any
+		if err := json.Unmarshal([]byte(res.Content[0].(ai.TextContent).Text), &out); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		return out
+	}
+
+	// 1) Cloudflare 403 challenge returns structured blocked_antibot JSON and caches for 60s.
+	res1, err := callFetch(context.Background(), "https://example.com/antibot")
+	if err != nil {
+		t.Fatalf("first antibot call: %v", err)
+	}
+	obj1 := decodePayload(res1)
+	if obj1["status"] != "blocked_antibot" || int(obj1["http_status"].(float64)) != http.StatusForbidden {
+		t.Fatalf("first antibot payload = %+v, want blocked_antibot 403", obj1)
+	}
+	if msg, _ := obj1["message"].(string); !strings.Contains(msg, "Do NOT attempt to bypass") {
+		t.Fatalf("antibot message missing honest stop guidance: %q", msg)
+	}
+	res2, err := callFetch(context.Background(), "https://example.com/antibot")
+	if err != nil {
+		t.Fatalf("second antibot call: %v", err)
+	}
+	if obj2 := decodePayload(res2); obj2["status"] != "blocked_antibot" {
+		t.Fatalf("cached antibot payload = %+v, want blocked_antibot", obj2)
+	}
+	if got := antibotHits.Load(); got != 1 {
+		t.Fatalf("antibot remote hits = %d, want 1 (cached on repeat)", got)
+	}
+
+	// 2) Short 200 HTML challenge is classified as blocked_antibot and cached; long article mentioning reCAPTCHA is NOT misclassified.
+	chRes, err := callFetch(context.Background(), "https://example.com/challenge-200")
+	if err != nil {
+		t.Fatalf("challenge-200: %v", err)
+	}
+	if obj := decodePayload(chRes); obj["status"] != "blocked_antibot" {
+		t.Fatalf("challenge-200 payload = %+v, want blocked_antibot", obj)
+	}
+	if _, err := callFetch(context.Background(), "https://example.com/challenge-200"); err != nil {
+		t.Fatalf("challenge-200 cached repeat: %v", err)
+	}
+	if got := challenge200Hits.Load(); got != 1 {
+		t.Fatalf("challenge-200 remote hits = %d, want 1", got)
+	}
+
+	artRes, err := callFetch(context.Background(), "https://example.com/article-about-captcha")
+	if err != nil {
+		t.Fatalf("article-about-captcha: %v", err)
+	}
+	artObj := decodePayload(artRes)
+	if artObj["status"] == "blocked_antibot" || !strings.Contains(artObj["content"].(string), "reCAPTCHA") {
+		t.Fatalf("long article mentioning CAPTCHA misclassified: %+v", artObj)
+	}
+
+	// 3) Plain HTTP 403 error caches for 60s and retries after TTL expiry.
+	if _, err := callFetch(context.Background(), "https://example.com/forbidden"); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("first 403 err = %v, want HTTP 403", err)
+	}
+	if _, err := callFetch(context.Background(), "https://example.com/forbidden"); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("second 403 err = %v, want cached HTTP 403", err)
+	}
+	if got := err403Hits.Load(); got != 1 {
+		t.Fatalf("403 remote hits within TTL = %d, want 1", got)
+	}
+	now = now.Add(61 * time.Second)
+	if _, err := callFetch(context.Background(), "https://example.com/forbidden"); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("post-expiry 403 err = %v, want HTTP 403", err)
+	}
+	if got := err403Hits.Load(); got != 2 {
+		t.Fatalf("403 remote hits after TTL = %d, want 2", got)
+	}
+
+	// 4) Cancelled request (ctx.Err() != nil) must NOT be negatively cached.
+	cctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := callFetch(cctx, "https://example.com/cancel"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, cached := client.getCachedFetchNeg("https://example.com/cancel"); cached {
+		t.Fatal("cancelled web_fetch request must not be negatively cached")
+	}
+
+	// 5) Plain 200 OK is never stored in the negative cache.
+	if _, err := callFetch(context.Background(), "https://example.com/ok"); err != nil {
+		t.Fatalf("first ok call: %v", err)
+	}
+	if _, err := callFetch(context.Background(), "https://example.com/ok"); err != nil {
+		t.Fatalf("second ok call: %v", err)
+	}
+	if got := okHits.Load(); got != 2 {
+		t.Fatalf("200 OK remote hits = %d, want 2", got)
+	}
 }

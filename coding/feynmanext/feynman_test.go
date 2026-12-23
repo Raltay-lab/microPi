@@ -140,7 +140,7 @@ func TestSettingsLoadSaveAtomicAndEnvOverrides(t *testing.T) {
 
 	// Defaults when file is absent.
 	def := LoadSettings()
-	if def.Enabled || def.OutputDir != DefaultOutputDir || def.MaxSettleNudges != DefaultMaxSettleNudges || def.WebFetchMaxChars != DefaultWebFetchMaxChars {
+	if def.Enabled || def.OutputDir != DefaultOutputDir || def.MaxSettleNudges != DefaultMaxSettleNudges {
 		t.Fatalf("unexpected default settings: %+v", def)
 	}
 	if IsEnabled() {
@@ -149,10 +149,9 @@ func TestSettingsLoadSaveAtomicAndEnvOverrides(t *testing.T) {
 
 	// Atomic 0600 persistence.
 	want := Settings{
-		Enabled:          true,
-		OutputDir:        "research",
-		MaxSettleNudges:  4,
-		WebFetchMaxChars: 32000,
+		Enabled:         true,
+		OutputDir:       "research",
+		MaxSettleNudges: 4,
 	}
 	if err := SaveSettings(want); err != nil {
 		t.Fatalf("SaveSettings: %v", err)
@@ -381,6 +380,10 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 	t.Setenv("SEMANTIC_SCHOLAR_API_KEY", "")
 	t.Setenv("HUGGINGFACE_HUB_TOKEN", "")
 	t.Setenv("NCBI_EMAIL", "")
+	t.Setenv("MICROPI_WEB_SEARCH", "")
+	t.Setenv("BRAVE_API_KEY", "")
+	t.Setenv("TAVILY_API_KEY", "")
+	t.Setenv("PERPLEXITY_API_KEY", "")
 
 	origLookPath := lookPathFn
 	lookPathFn = func(name string) (string, error) {
@@ -411,7 +414,7 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 		"Feynman: disabled (outputDir: .)",
 		"/fastxiv enable",
 		"/fastxiv harvest",
-		"websearch: not configured | web_fetch: active",
+		"websearch: available (DuckDuckGo (zero-config)) | web_fetch: active",
 		"MCP servers: alphaxiv, fastcrw",
 		"S2=present",
 		"OPENALEX=present",
@@ -428,6 +431,18 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 			t.Fatalf("status card missing %q:\n%s", want, card)
 		}
 	}
+
+	// Verify active web_search reporting and MICROPI_WEB_SEARCH=0 disabled state.
+	fake.ActiveTools = []string{"web_search", "web_fetch"}
+	if activeCard := ext.formatStatusCard(nil, ""); !strings.Contains(activeCard, "websearch: active (DuckDuckGo (zero-config)) | web_fetch: active") {
+		t.Fatalf("expected active zero-config websearch status, got:\n%s", activeCard)
+	}
+	t.Setenv("MICROPI_WEB_SEARCH", "0")
+	fake.ActiveTools = nil
+	if disabledCard := ext.formatStatusCard(nil, ""); !strings.Contains(disabledCard, "websearch: disabled (MICROPI_WEB_SEARCH=0) | web_fetch: disabled (MICROPI_WEB_SEARCH=0)") {
+		t.Fatalf("expected MICROPI_WEB_SEARCH=0 disabled status, got:\n%s", disabledCard)
+	}
+	t.Setenv("MICROPI_WEB_SEARCH", "")
 
 	// Verify absent reporting when keys are unset.
 	for k := range secrets {
@@ -583,6 +598,12 @@ func TestModeGuardSnapshotsAndInputInterception(t *testing.T) {
 			wantBlocked: true,
 		},
 		{
+			name:        "hydra blocked",
+			snap:        coding.WorkflowSnapshot{ActiveMode: "hydra"},
+			wantMode:    "hydra",
+			wantBlocked: true,
+		},
+		{
 			name:        "grill not blocked",
 			snap:        coding.WorkflowSnapshot{ActiveMode: "grill"},
 			wantMode:    "",
@@ -601,6 +622,9 @@ func TestModeGuardSnapshotsAndInputInterception(t *testing.T) {
 
 	if msg := blockingModeMessage("plan", "/lit"); !strings.Contains(msg, "/plan off") {
 		t.Fatalf("expected /plan off hint in %q", msg)
+	}
+	if msg := blockingModeMessage("hydra", "/deepresearch"); !strings.Contains(msg, "/hydra") {
+		t.Fatalf("expected /hydra hint in %q", msg)
 	}
 
 	// Integration test with live /plan mode in a real coding.Session.
@@ -726,7 +750,7 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 	for _, want := range []string{
 		"fastxiv (arxiv_search, arxiv_paper, arxiv_fetch) [arxiv_fetch supports html/text/pdf/source]; alphaxiv MCP; science_search (source=arxiv)",
 		"web_search: web_search",
-		"url_fetch: web_fetch; fastcrw MCP",
+		"url_fetch: web_fetch (supports optional query for focused passage extraction); fastcrw MCP",
 		"document_reading: paper_read, pdf_info, read",
 		"persistent_memory: memory_recall",
 		"mcp_servers: alphaxiv, fastcrw, zotero",
@@ -736,6 +760,14 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 			t.Fatalf("rich before_agent_start missing %q:\n%s", want, bodyRich)
 		}
 	}
+
+	// Verify MICROPI_WEB_SEARCH=0 disabled note when no web_search or discovery tools are active.
+	t.Setenv("MICROPI_WEB_SEARCH", "0")
+	bodyDisabledWS := buildBeforeAgentStartMessage(fixedNow, capabilitySnapshot{}, "")
+	if !strings.Contains(bodyDisabledWS, "web_search: disabled (MICROPI_WEB_SEARCH=0;") {
+		t.Fatalf("expected MICROPI_WEB_SEARCH=0 hint in capabilities block:\n%s", bodyDisabledWS)
+	}
+	t.Setenv("MICROPI_WEB_SEARCH", "")
 
 	// Verify inactive arxiv_fetch is not listed in <feynman_capabilities>.
 	if strings.Contains(bodyMin, "arxiv_fetch") {
@@ -846,20 +878,18 @@ func TestConcurrentOnSessionStartRegistrationRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 
-	var webFetchCount, pdfInfoCount, pdfToImagesCount int
+	var pdfInfoCount, pdfToImagesCount int
 	for _, def := range api.RegisterToolCalls {
 		switch def.Name {
-		case webFetchToolName:
-			webFetchCount++
 		case pdfInfoToolName:
 			pdfInfoCount++
 		case pdfToImagesToolName:
 			pdfToImagesCount++
 		}
 	}
-	if webFetchCount != 1 || pdfInfoCount != 1 || pdfToImagesCount != 1 {
-		t.Fatalf("expected each conditional tool registered exactly once, got web_fetch=%d pdf_info=%d pdf_to_images=%d",
-			webFetchCount, pdfInfoCount, pdfToImagesCount)
+	if pdfInfoCount != 1 || pdfToImagesCount != 1 {
+		t.Fatalf("expected each conditional tool registered exactly once, got pdf_info=%d pdf_to_images=%d",
+			pdfInfoCount, pdfToImagesCount)
 	}
 }
 
@@ -933,8 +963,8 @@ func TestCapabilitiesArxivFetchAndPaperReadHints(t *testing.T) {
 	}
 }
 
-// µPi: guards /plan read-only tool guard parity matching /btw (blocking paper_annotate,
-// web_fetch with save_path, and pdf_to_images with out_dir, while allowing read-only calls).
+// µPi: guards /plan read-only tool guard parity matching /btw (blocking paper_annotate
+// and pdf_to_images with out_dir, while allowing read-only calls).
 func TestPlanReadOnlyToolGuardParity(t *testing.T) {
 	agentDir, cwd := setupIsolatedFeynmanDirs(t)
 	t.Setenv(EnvEnabled, "on")
@@ -959,9 +989,6 @@ func TestPlanReadOnlyToolGuardParity(t *testing.T) {
 		input map[string]any
 	}{
 		{name: "paper_annotate", tool: paperAnnotateToolName, input: map[string]any{"paper": "2401.00001", "note": "x"}},
-		{name: "web_fetch save_path", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "save_path": "out.txt"}},
-		{name: "web_fetch Save_Path mixed case", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "Save_Path": "out.txt"}},
-		{name: "web_fetch non-string save_path fail-closed", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "save_path": 123}},
 		{name: "pdf_to_images out_dir", tool: pdfToImagesToolName, input: map[string]any{"path": "paper.pdf", "out_dir": "figs"}},
 		{name: "pdf_to_images non-string out_dir fail-closed", tool: pdfToImagesToolName, input: map[string]any{"path": "paper.pdf", "out_dir": true}},
 	}
@@ -983,8 +1010,6 @@ func TestPlanReadOnlyToolGuardParity(t *testing.T) {
 		tool  string
 		input map[string]any
 	}{
-		{name: "web_fetch read-only", tool: webFetchToolName, input: map[string]any{"url": "https://example.org"}},
-		{name: "web_fetch empty save_path", tool: webFetchToolName, input: map[string]any{"url": "https://example.org", "save_path": "  "}},
 		{name: "pdf_to_images internal cache", tool: pdfToImagesToolName, input: map[string]any{"path": "paper.pdf", "pages": "1-2"}},
 		{name: "paper_read", tool: paperReadToolName, input: map[string]any{"source": "2401.00001"}},
 		{name: "paper_list_annotations", tool: paperListAnnotationsToolName, input: map[string]any{}},
@@ -1003,18 +1028,17 @@ func TestPlanReadOnlyToolGuardParity(t *testing.T) {
 	}
 }
 
-// µPi: guards untrusted external data warnings across all 6 external-content Feynman tools
+// µPi: guards untrusted external data warnings across all 5 external-content Feynman tools
 // and read(path, question) vision sidecall guidance across tool guidelines, skills, and prompts.
 func TestExternalContentToolNoticesAndVisionSidecallGuidance(t *testing.T) {
 	ext := &feynmanExt{}
 	defs := append([]extension.ToolDefinition{
 		ext.paperReadTool(),
-		ext.webFetchTool(),
 		ext.scienceSearchTool(),
 	}, ext.huggingFaceTools()...)
 
-	if len(defs) != 6 {
-		t.Fatalf("expected 6 external-content tools, got %d", len(defs))
+	if len(defs) != 5 {
+		t.Fatalf("expected 5 external-content tools, got %d", len(defs))
 	}
 	for _, def := range defs {
 		lower := strings.ToLower(def.Description)

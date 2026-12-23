@@ -18,6 +18,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
+	"github.com/MichaelKinsy/PiG/coding/websearchext"
 	"github.com/MichaelKinsy/PiG/coding/workflows"
 )
 
@@ -135,15 +136,24 @@ func TestExtraChildToolProviderActiveFilteringAndOfflineWriter(t *testing.T) {
 	binDir := writeFakePopplerBinaries(t)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	// Stub active web_search extension (avoiding real network/SearXNG dependency).
+	// Stub active web_search + web_fetch extension (avoiding real network/SearXNG dependency).
 	webSearchStub := extension.NamedInlineExtension{
 		Name: "websearch-stub",
 		Factory: func(pi extension.API) error {
 			pi.RegisterTool(extension.ToolDefinition{
-				Name:        "web_search",
+				Name:        websearchext.ToolName,
 				Label:       "Web Search",
 				Description: "Stub web_search",
 				Parameters:  json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}}}`),
+				Execute: func(_ context.Context, _ string, _ json.RawMessage, _ extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+					return extension.AgentToolResult{}, nil
+				},
+			})
+			pi.RegisterTool(extension.ToolDefinition{
+				Name:        websearchext.FetchToolName,
+				Label:       "Web Fetch",
+				Description: "Stub web_fetch",
+				Parameters:  json.RawMessage(`{"type":"object","properties":{"url":{"type":"string"}}}`),
 				Execute: func(_ context.Context, _ string, _ json.RawMessage, _ extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
 					return extension.AgentToolResult{}, nil
 				},
@@ -168,12 +178,12 @@ func TestExtraChildToolProviderActiveFilteringAndOfflineWriter(t *testing.T) {
 		paperReadToolName,
 		pdfInfoToolName,
 		pdfToImagesToolName,
-		webFetchToolName,
+		websearchext.FetchToolName,
 		"arxiv_search",
 		"arxiv_paper",
 		"arxiv_related",
 		"arxiv_fetch",
-		"web_search",
+		websearchext.ToolName,
 	}
 
 	toolNamesOf := func(defs []extension.ToolDefinition) []string {

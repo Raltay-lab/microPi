@@ -563,7 +563,7 @@ func (m *InteractiveMode) handleUpiDeckKey(data string) bool {
 type UpiPowerlineBar struct {
 	m *InteractiveMode
 
-	mu            sync.Mutex
+	mu               sync.Mutex
 	actStart, actEnd int
 	modStart, modEnd int
 }
@@ -633,6 +633,7 @@ func (p *UpiPowerlineBar) Render(width int) []string {
 		hasCtx                         bool
 		inTok, outTok                  int
 		cacheHit                       *float64
+		extStatuses                    map[string]string
 	)
 	if p.m.statusLine != nil {
 		snap := p.m.statusLine.upiFooterData()
@@ -648,6 +649,7 @@ func (p *UpiPowerlineBar) Render(width int) []string {
 		inTok = snap.usage.input
 		outTok = snap.usage.output
 		cacheHit = snap.usage.latestCacheHitRate
+		extStatuses = snap.extensionStatuses
 		ctxWin := snap.projectedContextWindow
 		if ctxWin <= 0 && snap.model != nil {
 			ctxWin = snap.model.Capabilities.ContextWindow
@@ -767,7 +769,13 @@ func (p *UpiPowerlineBar) Render(width int) []string {
 		line.WriteString(strings.Repeat(" ", width-col))
 	}
 	line.WriteString(reset)
-	return []string{widthx.TruncateToWidth(line.String(), width, "", false)}
+	lines := []string{widthx.TruncateToWidth(line.String(), width, "", false)}
+	// µPi: render optional second line for extension ui.SetStatus pills (workflows, Feynman, etc.)
+	// when present, keeping the Powerline bar 1 line tall when idle and row-0 click hitboxes intact.
+	if statusText, ok := renderExtensionStatuses(extStatuses, width); ok {
+		lines = append(lines, statusText)
+	}
+	return lines
 }
 
 func (m *InteractiveMode) upiPowerlineBarComponent() tui.Component {

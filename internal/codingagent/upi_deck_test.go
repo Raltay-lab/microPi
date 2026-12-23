@@ -140,12 +140,12 @@ func TestJobHubHydraGridAndMessageBoard(t *testing.T) {
 	mgr := jobs.NewManager()
 	_ = mgr.Add(jobs.JobSpec{
 		IDPrefix: "sub", Kind: jobs.KindSubagent, Role: "Architect", Command: "Design API",
-		Output:         func() string { return "[assistant] Drafted token bucket interface.\n" },
+		Output:  func() string { return "[assistant] Drafted token bucket interface.\n" },
 		Deliver: func(jobs.HubMessage) error { return nil },
 	}, time.Time{})
 	_ = mgr.Add(jobs.JobSpec{
 		IDPrefix: "sub", Kind: jobs.KindSubagent, Role: "Coder", Command: "Implement API",
-		Output:         func() string { return "[assistant] Waiting for Architect spec.\n" },
+		Output:  func() string { return "[assistant] Waiting for Architect spec.\n" },
 		Deliver: func(jobs.HubMessage) error { return nil },
 	}, time.Time{})
 	if _, err := mgr.SendMessage("sub1", "sub2", "Token bucket design is ready for review."); err != nil {
@@ -346,5 +346,79 @@ func TestUpiNestedModalAbortStack(t *testing.T) {
 	mFull.scheduleUpiDeckAction(func() { ranSync = true })
 	if ranSync {
 		t.Fatal("scheduleUpiDeckAction must not fall back to synchronous execution when uiTaskCh != nil")
+	}
+}
+
+// µPi: guards optional second status line in UpiPowerlineBar for extension ui.SetStatus pills
+// (workflows, Feynman, etc.) while keeping 1-line height when idle and row-0 click hitboxes intact.
+func TestUpiPowerlineBarRendersOptionalExtensionStatuses(t *testing.T) {
+	mgr := jobs.NewManager()
+	m := &InteractiveMode{
+		opts:       InteractiveModeOptions{MicroPiUI: true, BackgroundJobs: mgr},
+		statusLine: NewFooterComponent(nil, "default", nil),
+		tuiInst:    tui.NewWithOutput(io.Discard, 120, 40),
+	}
+	m.statusLine.SetCwd("/root/microPi")
+
+	hud := m.upiLiveHUDComponent().(*UpiLiveHUD)
+	bar := m.upiPowerlineBarComponent().(*UpiPowerlineBar)
+
+	// 1. Idle (no extension statuses): remains 1 line tall.
+	if lines := bar.Render(120); len(lines) != 1 {
+		t.Fatalf("idle powerline bar lines = %d, want 1", len(lines))
+	}
+
+	// 2. With extension statuses: renders 2 lines with sanitized statuses on line 1, within width.
+	m.statusLine.SetExtensionStatus("feynman", "feynman: /deepresearch [gather]")
+	m.statusLine.SetExtensionStatus("workflow", "plan\n(read-only)")
+
+	lines := bar.Render(120)
+	if len(lines) != 2 {
+		t.Fatalf("powerline bar with extension statuses lines = %d, want 2", len(lines))
+	}
+	for i, ln := range lines {
+		if w := widthx.VisibleWidth(ln); w > 120 {
+			t.Fatalf("line %d width = %d exceeds 120", i, w)
+		}
+	}
+	statusPlain := stripANSITest(lines[1])
+	for _, want := range []string{"feynman: /deepresearch [gather]", "plan (read-only)"} {
+		if !strings.Contains(statusPlain, want) {
+			t.Fatalf("extension status line missing %q in %q", want, statusPlain)
+		}
+	}
+
+	// Narrow width truncates line 1 cleanly without exceeding width.
+	narrow := bar.Render(36)
+	if len(narrow) != 2 {
+		t.Fatalf("narrow powerline bar lines = %d, want 2", len(narrow))
+	}
+	for i, ln := range narrow {
+		if w := widthx.VisibleWidth(ln); w > 36 {
+			t.Fatalf("narrow line %d width = %d exceeds 36", i, w)
+		}
+	}
+
+	// Row-0 click hitbox still toggles HUD; row-1 click is ignored.
+	_ = bar.Render(120)
+	bar.mu.Lock()
+	actX := bar.actStart
+	bar.mu.Unlock()
+	if res := bar.HandleMouse(tui.TuiMouseEvent{Type: tui.MouseClick, X: actX, Y: 1}); res != nil {
+		t.Fatalf("expected row-1 click to be ignored, got %+v", res)
+	}
+	wasExpanded := hud.IsExpanded()
+	if res := bar.HandleMouse(tui.TuiMouseEvent{Type: tui.MouseClick, X: actX, Y: 0}); res == nil || !res.Handled {
+		t.Fatalf("expected row-0 activity click to be handled, got %+v", res)
+	}
+	if hud.IsExpanded() == wasExpanded {
+		t.Fatal("expected row-0 activity click to toggle Live HUD")
+	}
+
+	// 3. Clearing extension statuses restores 1-line height.
+	m.statusLine.SetExtensionStatus("feynman", "")
+	m.statusLine.SetExtensionStatus("workflow", "")
+	if lines := bar.Render(120); len(lines) != 1 {
+		t.Fatalf("cleared powerline bar lines = %d, want 1", len(lines))
 	}
 }

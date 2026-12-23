@@ -10,6 +10,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
+	"github.com/MichaelKinsy/PiG/coding/websearchext"
 )
 
 const (
@@ -34,12 +35,12 @@ var feynmanChildResearchToolNames = []string{
 	paperReadToolName,
 	pdfInfoToolName,
 	pdfToImagesToolName,
-	webFetchToolName,
+	websearchext.FetchToolName,
 	"arxiv_search",
 	"arxiv_paper",
 	"arxiv_related",
 	"arxiv_fetch",
-	"web_search",
+	websearchext.ToolName,
 }
 
 // feynmanWriterOfflineTools restricts feynman-writer strictly to local offline workspace tools
@@ -244,7 +245,7 @@ var feynmanResearcherPrompt = strings.TrimSpace(`You are Feynman's evidence-gath
    - Citation graphs: science_search with source="openalex" using openalex_citations: / openalex_references:.
    - Conceptual or semantic discovery: science_search with source="openalex" using a "semantic:" query prefix.
    - Known paper IDs / DOIs: science_search with source="arxiv" or source="crossref", or active arxiv_paper / arxiv_fetch (which supports local html, text/.md, pdf, and source downloads); prefer paper_read for structured section, math, and table reading (disk-cached arXiv HTML -> ar5iv -> LaTeX e-print -> host pdftotext -> PDF MCP) and pdf_info / pdf_to_images + read(path, question: "...") (batching multiple page calls in one response) when inspecting rendered PDF figures or tables without inflating context with image tokens.
-   - Web, docs, repos, grey literature: active web_search (or configured web-search MCP), then web_fetch (or configured MCP fetchers such as fastcrw on legitimate technical failures like JS/SPA empty shells or transient network errors).
+   - Web, docs, repos, grey literature: active web_search (or configured web-search MCP), then web_fetch (pass optional query for focused passage extraction to save context tokens, or use configured MCP fetchers such as fastcrw on legitimate technical failures like JS/SPA empty shells or transient network errors).
 4. Fetch fallback & anti-bot policy: if web_fetch returns status="blocked_antibot" or encounters a CAPTCHA/anti-bot gate, STOP immediately and mark the source Blocked/Unverified. Never attempt to bypass CAPTCHAs or anti-bot protections.
 
 ## Source quality

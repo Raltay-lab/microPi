@@ -26,7 +26,7 @@ func blockingWorkflowModeFromSnapshot(snap coding.WorkflowSnapshot) (string, boo
 			return "plan", true
 		}
 		return "", false
-	case "autoresearch", "teamwork", "swarm":
+	case "autoresearch", "teamwork", "swarm", "hydra":
 		return snap.ActiveMode, true
 	default:
 		return "", false
@@ -42,7 +42,7 @@ func blockingModeMessage(mode, action string) string {
 	switch mode {
 	case "plan":
 		return fmt.Sprintf("Cannot run %s while /plan read-only mode is active. Exit /plan mode first (for example, run /plan off or approve plan execution).", target)
-	case "autoresearch", "teamwork", "swarm":
+	case "autoresearch", "teamwork", "swarm", "hydra":
 		return fmt.Sprintf("Cannot run %s while /%s mode is active. Exit /%s first before starting a Feynman workflow.", target, mode, mode)
 	default:
 		return fmt.Sprintf("Cannot run %s while /%s mode is active. Exit /%s first.", target, mode, mode)
@@ -83,8 +83,8 @@ func handleInputGuard(ctx context.Context, evt extension.InputEvent) (extension.
 
 // handlePlanReadOnlyToolCall blocks Feynman disk-writing tool invocations while /plan read-only
 // mode is active, matching /btw read-only guard parity: paper_annotate is always blocked, and
-// web_fetch(save_path) / pdf_to_images(out_dir) are blocked when a destination path is supplied
-// (failing closed on non-string values). Read-only calls and internal-cache pdf_to_images stay allowed.
+// pdf_to_images(out_dir) is blocked when a destination path is supplied (failing closed on
+// non-string values). Read-only calls and internal-cache pdf_to_images stay allowed.
 func handlePlanReadOnlyToolCall(ctx context.Context, rawEvt extension.ToolCallEvent) (extension.ToolCallEventResult, error) {
 	evt, ok := rawEvt.(extension.CustomToolCallEvent)
 	if !ok {
@@ -100,13 +100,6 @@ func handlePlanReadOnlyToolCall(ctx context.Context, rawEvt extension.ToolCallEv
 			Block:  true,
 			Reason: fmt.Sprintf("Tool %q is blocked while /plan read-only mode is active.", evt.ToolName),
 		}, nil
-	case webFetchToolName:
-		if hasNonEmptyOrInvalidInputKey(evt.Input, "save_path") {
-			return extension.ToolCallEventResult{
-				Block:  true,
-				Reason: "web_fetch with save_path is blocked while /plan read-only mode is active. Omit save_path to inspect the page read-only.",
-			}, nil
-		}
 	case pdfToImagesToolName:
 		if hasNonEmptyOrInvalidInputKey(evt.Input, "out_dir") {
 			return extension.ToolCallEventResult{

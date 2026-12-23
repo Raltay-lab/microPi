@@ -12,6 +12,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/coding/websearchext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 )
 
@@ -355,7 +356,10 @@ func formatWebSearchCapability(cap capabilitySnapshot) string {
 		if len(cap.DiscoveryTools) > 0 {
 			return "none active directly (check " + strings.Join(cap.DiscoveryTools, "/") + " for web search MCPs)"
 		}
-		return "unavailable (configure builtin:websearch or a web search MCP)"
+		if websearchext.IsDisabled() {
+			return "disabled (MICROPI_WEB_SEARCH=0; unset or configure a web search MCP)"
+		}
+		return "unavailable (enable builtin:websearch or configure a web search MCP)"
 	}
 	return strings.Join(parts, "; ")
 }
@@ -363,7 +367,11 @@ func formatWebSearchCapability(cap capabilitySnapshot) string {
 func formatURLFetchCapability(cap capabilitySnapshot) string {
 	var parts []string
 	if len(cap.URLFetchTools) > 0 {
-		parts = append(parts, strings.Join(cap.URLFetchTools, ", "))
+		label := strings.Join(cap.URLFetchTools, ", ")
+		if slices.Contains(cap.URLFetchTools, websearchext.FetchToolName) {
+			label += " (supports optional query for focused passage extraction)"
+		}
+		parts = append(parts, label)
 	}
 	if cap.HasFastCRWMCP {
 		parts = append(parts, "fastcrw MCP")

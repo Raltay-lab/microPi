@@ -190,6 +190,9 @@ func NewPublicHTTPClient(timeout time.Duration) *http.Client {
 			if len(via) > maxPublicClientRedirects || !IsPublicWebURL(r.URL) {
 				return errors.New("unsafe redirect")
 			}
+			if slices.ContainsFunc(via, func(prev *http.Request) bool { return prev != nil && prev.URL != nil && prev.URL.Scheme == "https" }) && r.URL.Scheme != "https" {
+				return errors.New("unsafe redirect: https downgrade")
+			}
 			return nil
 		},
 	}
@@ -313,6 +316,12 @@ type cachedExcerpt struct {
 	expires time.Time
 }
 
+type cachedFetchNeg struct {
+	blockedJSON string
+	errMsg      string
+	expires     time.Time
+}
+
 // Client executes SearXNG queries and optional SSRF-hardened page fetches.
 type Client struct {
 	endpoint   string
@@ -320,10 +329,12 @@ type Client struct {
 	pagesHTTP  *http.Client
 	fetchHTTP  *http.Client
 	apiHTTP    *http.Client
+	now        func() time.Time
 
-	mu           sync.Mutex
-	searchCache  map[string]cachedHits
-	excerptCache map[string]cachedExcerpt
+	mu            sync.Mutex
+	searchCache   map[string]cachedHits
+	excerptCache  map[string]cachedExcerpt
+	fetchNegCache map[string]cachedFetchNeg
 }
 
 // NewClient creates a Client for the given SearXNG endpoint and HTTP clients.
@@ -337,14 +348,57 @@ func NewClient(endpoint string, searchHTTP, pagesHTTP *http.Client) *Client {
 		fetchHTTP = defaultFetchPublicPages
 	}
 	return &Client{
-		endpoint:     strings.TrimSpace(endpoint),
-		searchHTTP:   searchHTTP,
-		pagesHTTP:    pagesHTTP,
-		fetchHTTP:    fetchHTTP,
-		apiHTTP:      defaultSearchAPIHTTP,
-		searchCache:  make(map[string]cachedHits),
-		excerptCache: make(map[string]cachedExcerpt),
+		endpoint:      strings.TrimSpace(endpoint),
+		searchHTTP:    searchHTTP,
+		pagesHTTP:     pagesHTTP,
+		fetchHTTP:     fetchHTTP,
+		apiHTTP:       defaultSearchAPIHTTP,
+		searchCache:   make(map[string]cachedHits),
+		excerptCache:  make(map[string]cachedExcerpt),
+		fetchNegCache: make(map[string]cachedFetchNeg),
 	}
+}
+
+func (c *Client) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// µPi: getCachedFetchNeg returns a non-expired negative web_fetch result (blocked_antibot or error).
+func (c *Client) getCachedFetchNeg(link string) (cachedFetchNeg, bool) {
+	now := c.currentTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.fetchNegCache[link]
+	if !ok || !now.Before(entry.expires) {
+		delete(c.fetchNegCache, link)
+		return cachedFetchNeg{}, false
+	}
+	return entry, true
+}
+
+// µPi: putCachedFetchNeg caches a non-cancelled failed/blocked_antibot web_fetch result for 60s.
+func (c *Client) putCachedFetchNeg(link string, entry cachedFetchNeg) {
+	now := c.currentTime()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fetchNegCache == nil {
+		c.fetchNegCache = make(map[string]cachedFetchNeg)
+	}
+	if _, exists := c.fetchNegCache[link]; !exists && len(c.fetchNegCache) >= maxExcerptCacheItems {
+		for k, v := range c.fetchNegCache {
+			if !now.Before(v.expires) {
+				delete(c.fetchNegCache, k)
+			}
+		}
+		if len(c.fetchNegCache) >= maxExcerptCacheItems {
+			clear(c.fetchNegCache)
+		}
+	}
+	entry.expires = now.Add(excerptNegCacheTTL)
+	c.fetchNegCache[link] = entry
 }
 
 func (c *Client) fetchPublicHTTP() *http.Client {
