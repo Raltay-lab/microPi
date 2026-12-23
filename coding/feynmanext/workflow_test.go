@@ -1901,3 +1901,222 @@ func TestOnAgentBeforeSettleStaleRunPointerGuard(t *testing.T) {
 		t.Fatalf("replacement workflow was clobbered by stale run operations: %+v", active)
 	}
 }
+
+// µPi: guards 0.5.18 Unicode case-folding and duplicate/malformed key fail-closed hardening in
+// onStrictJudgeToolCall so folded keys like "Subagents", "TYPE_NAME", or duplicate "verdict"
+// cannot bypass structured judge enforcement.
+func TestStrictJudgeToolCallKeyFoldingAndDuplicates(t *testing.T) {
+	ext := &feynmanExt{
+		workflowRun: &WorkflowRun{
+			Kind:   workflowDeepResearch,
+			Active: true,
+		},
+	}
+
+	blockedCases := []struct {
+		name  string
+		input map[string]any
+	}{
+		{
+			name: "uppercase Subagents and TYPE_NAME without verdict",
+			input: map[string]any{
+				"Subagents": []any{
+					map[string]any{"TYPE_NAME": RoleFeynmanVerifier, "role": "Verifier"},
+				},
+			},
+		},
+		{
+			name: "duplicate subagents keys",
+			input: map[string]any{
+				"subagents": []any{map[string]any{"type_name": RoleFeynmanResearcher}},
+				"SUBAGENTS": []any{map[string]any{"type_name": RoleFeynmanVerifier}},
+			},
+		},
+		{
+			name: "malformed non-slice subagents",
+			input: map[string]any{
+				"Subagents": "not-a-slice",
+			},
+		},
+		{
+			name: "malformed non-map entry",
+			input: map[string]any{
+				"subagents": []any{"bad-entry"},
+			},
+		},
+		{
+			name: "duplicate type_name keys",
+			input: map[string]any{
+				"subagents": []any{
+					map[string]any{"type_name": RoleFeynmanResearcher, "TYPE_NAME": RoleFeynmanVerifier, "verdict": true},
+				},
+			},
+		},
+		{
+			name: "duplicate verdict keys",
+			input: map[string]any{
+				"subagents": []any{
+					map[string]any{"type_name": RoleFeynmanReviewer, "verdict": true, "VERDICT": false},
+				},
+			},
+		},
+		{
+			name: "non-bool verdict value",
+			input: map[string]any{
+				"subagents": []any{
+					map[string]any{"type_name": RoleFeynmanVerifier, "Verdict": "true"},
+				},
+			},
+		},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run("block/"+tc.name, func(t *testing.T) {
+			res, err := ext.onStrictJudgeToolCall(context.Background(), extension.CustomToolCallEvent{
+				ToolName: "invoke_subagent",
+				Input:    tc.input,
+			})
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if !res.Block {
+				t.Fatalf("expected onStrictJudgeToolCall to block %s, got %+v", tc.name, res)
+			}
+		})
+	}
+
+	// Valid folded keys with Verdict=true pass cleanly.
+	res, err := ext.onStrictJudgeToolCall(context.Background(), extension.CustomToolCallEvent{
+		ToolName: "invoke_subagent",
+		Input: map[string]any{
+			"Subagents": []any{
+				map[string]any{"TYPE_NAME": RoleFeynmanVerifier, "Role": "Verifier", "Verdict": true},
+			},
+		},
+	})
+	if err != nil || res.Block {
+		t.Fatalf("expected valid folded judge invocation to pass, got res=%+v err=%v", res, err)
+	}
+}
+
+// µPi: guards that /feynman cancel tracks all live feynman-* workflow subagents and terminates
+// them silently via Manager.KillSilent without leaving unreported hub wake-up reports.
+func TestCancelActiveWorkflowKillsTrackedSubagentsSilently(t *testing.T) {
+	agentDir, cwd := setupIsolatedFeynmanDirs(t)
+	t.Setenv(EnvEnabled, "on")
+	t.Setenv(EnvOutputDir, cwd)
+
+	ui := newStatusTestUI()
+	sess := newTestSession(t, agentDir, cwd, ui, subagents.InlineExtension(), InlineExtension())
+	hub := sess.BackgroundJobs()
+
+	var killedResearcher, killedVerifier bool
+	var rHandle, vHandle *jobs.JobHandle
+	rHandle = hub.Add(jobs.JobSpec{
+		Kind:    jobs.KindSubagent,
+		Role:    RoleFeynmanResearcher,
+		Command: "gather papers",
+		Kill: func() {
+			killedResearcher = true
+			rHandle.EndSilent(jobs.StatusKilled, nil, "")
+		},
+	}, time.Now())
+	vHandle = hub.Add(jobs.JobSpec{
+		Kind:    jobs.KindSubagent,
+		Role:    RoleFeynmanVerifier,
+		Command: "verify citations",
+		Kill: func() {
+			killedVerifier = true
+			vHandle.EndSilent(jobs.StatusKilled, nil, "")
+		},
+	}, time.Now())
+	// Seed a pending parent report on researcher to ensure KillSilent drains it.
+	rHandle.NotifyParent("stale researcher update")
+
+	ext := &feynmanExt{
+		pi:    extensiontest.NewFake(),
+		nowFn: func() time.Time { return time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) },
+	}
+	ctx := testCommandContext(cwd, ui, sess)
+	if err := ext.handleWorkflowCommand(ctx, workflowSpecs[0], "silent cancel test"); err != nil {
+		t.Fatalf("start workflow: %v", err)
+	}
+
+	// Record live idle researcher and async running verifier via observeSubagentToolEnd.
+	ext.observeSubagentToolEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: extension.AgentToolResult{
+			Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Completed subagent(s): 1"}},
+			Details: map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{ID: rHandle.Job.ID, TypeName: RoleFeynmanResearcher, Status: string(jobs.StatusIdle), Output: "notes saved"},
+				},
+			},
+		},
+	})
+	ext.observeSubagentToolEnd(ctx, extension.ToolExecutionEndEvent{
+		ToolName: "invoke_subagent",
+		Result: extension.AgentToolResult{
+			Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "Launched subagent(s): 1"}},
+			Details: map[string]any{
+				"subagents": []subagents.InvokeResult{
+					{ID: vHandle.Job.ID, TypeName: RoleFeynmanVerifier, Status: string(jobs.StatusRunning)},
+				},
+			},
+		},
+	})
+
+	runBefore := ext.activeWorkflowRun()
+	if !slices.Contains(runBefore.ActiveSubagentIDs, rHandle.Job.ID) || !slices.Contains(runBefore.ActiveSubagentIDs, vHandle.Job.ID) {
+		t.Fatalf("expected both live subagents tracked in ActiveSubagentIDs, got %v", runBefore.ActiveSubagentIDs)
+	}
+
+	msg, cancelled := ext.cancelActiveWorkflow(ctx, sess)
+	if !cancelled || !strings.Contains(msg, "Cancelled active Feynman workflow /deepresearch") {
+		t.Fatalf("cancelActiveWorkflow = (%q, %v)", msg, cancelled)
+	}
+	if !killedResearcher || !killedVerifier {
+		t.Fatalf("expected both subagents killed silently: researcher=%v verifier=%v", killedResearcher, killedVerifier)
+	}
+	if unreported := hub.TakeUnreported(jobs.ReportedMessage); len(unreported) != 0 {
+		t.Fatalf("expected 0 unreported hub reports after silent cancel, got %+v", unreported)
+	}
+	reloaded, err := loadWorkflowState(ext.workflowStatePath)
+	if err != nil {
+		t.Fatalf("loadWorkflowState: %v", err)
+	}
+	if reloaded.Active || reloaded.Stage != "cancelled" || len(reloaded.ActiveSubagentIDs) != 0 || len(reloaded.PendingVerifierIDs) != 0 {
+		t.Fatalf("unexpected cancelled workflow state: %+v", reloaded)
+	}
+}
+
+// µPi: guards that expandWorkflowPrompt injects autonomous completion & verification-integrity
+// guidance (moved out of global coding prompt in 0.5.18) while preserving /replicate's single pause.
+func TestExpandWorkflowPromptAutonomousExecution(t *testing.T) {
+	run := &WorkflowRun{
+		Kind:            workflowLit,
+		Slug:            "test-slug",
+		Topic:           "test topic",
+		ScratchDir:      "/tmp/scratch",
+		OutputDir:       "/tmp/out",
+		DeliverablePath: "/tmp/out/test-slug.md",
+		ProvenancePath:  "/tmp/out/test-slug.provenance.md",
+	}
+	litPrompt, err := expandWorkflowPrompt(workflowLit, run, "2026-12-23", summarizeParams{})
+	if err != nil {
+		t.Fatalf("expandWorkflowPrompt(lit): %v", err)
+	}
+	if !strings.Contains(litPrompt, "Autonomous execution: Work autonomously until the workflow deliverable") {
+		t.Fatalf("/lit prompt missing autonomous execution clause:\n%s", litPrompt)
+	}
+
+	repRun := *run
+	repRun.Kind = workflowReplicate
+	repPrompt, err := expandWorkflowPrompt(workflowReplicate, &repRun, "2026-12-23", summarizeParams{})
+	if err != nil {
+		t.Fatalf("expandWorkflowPrompt(replicate): %v", err)
+	}
+	if !strings.Contains(repPrompt, "Autonomous execution: Pause once for the user's execution-environment choice") {
+		t.Fatalf("/replicate prompt missing environment-pause autonomous execution clause:\n%s", repPrompt)
+	}
+}

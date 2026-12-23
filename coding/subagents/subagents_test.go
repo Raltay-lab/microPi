@@ -680,10 +680,9 @@ func TestBuiltinRoleListAndChildSendMessageAndAsyncVerdictNone(t *testing.T) {
 func TestSubagentInheritsParentImageBudgets(t *testing.T) {
 	rootSess, _ := newTestRootSession(t, t.TempDir(), t.TempDir())
 	want := coding.ImageBudgetOverrides{
-		MaxWorkingSetImages:     24,
-		ImagePruneTrigger:       16,
-		ImagePruneKeepRecent:    6,
-		VisionSidecallMaxTokens: 1536,
+		MaxWorkingSetImages:  24,
+		ImagePruneTrigger:    16,
+		ImagePruneKeepRecent: 6,
 	}
 	rootSess.SetImageBudgets(want)
 

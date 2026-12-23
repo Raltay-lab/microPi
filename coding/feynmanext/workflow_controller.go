@@ -137,6 +137,7 @@ type WorkflowRun struct {
 	ReviewerVerdict    *subagents.Verdict `json:"reviewerVerdict,omitempty"`
 	PendingVerifierIDs []string           `json:"pendingVerifierIds,omitempty"`
 	PendingReviewerIDs []string           `json:"pendingReviewerIds,omitempty"`
+	ActiveSubagentIDs  []string           `json:"activeSubagentIds,omitempty"`
 	AwaitingEnv        bool               `json:"awaitingEnv,omitempty"`
 	EnvConfirmed       bool               `json:"envConfirmed,omitempty"`
 	NudgeCount         int                `json:"nudgeCount"`
@@ -162,6 +163,7 @@ func cloneWorkflowRun(run *WorkflowRun) WorkflowRun {
 	cp.ReviewerVerdict = cloneVerdict(run.ReviewerVerdict)
 	cp.PendingVerifierIDs = slices.Clone(run.PendingVerifierIDs)
 	cp.PendingReviewerIDs = slices.Clone(run.PendingReviewerIDs)
+	cp.ActiveSubagentIDs = slices.Clone(run.ActiveSubagentIDs)
 	return cp
 }
 
@@ -329,7 +331,15 @@ func expandWorkflowPrompt(kind string, run *WorkflowRun, dateStr string, sumPara
 		"{{TIER1_THRESHOLD}}", strconv.Itoa(sumParams.Tier1Threshold),
 		"{{TIER2_THRESHOLD}}", strconv.Itoa(sumParams.Tier2Threshold),
 	)
-	return replacer.Replace(string(raw)), nil
+	expanded := replacer.Replace(string(raw))
+	// µPi: 0.5.18 moved strict autonomous persistence/integrity rules out of the global coding prompt
+	// into autonomous workflows (/goal, /teamwork, /swarm); mirror that rule here for Feynman workflows.
+	if kind == workflowReplicate {
+		expanded += "\n\nAutonomous execution: Pause once for the user's execution-environment choice before running replication code; otherwise work autonomously until the workflow deliverable is complete on disk without stopping mid-task with status prose, never weaken or skip verification checks, and report real blockers honestly."
+	} else {
+		expanded += "\n\nAutonomous execution: Work autonomously until the workflow deliverable and any required provenance or verification checks are complete on disk; do not stop mid-task with status prose or follow-up lists unless genuine user input is required or you are yielding for active background jobs or subagents. Never weaken, skip, or game verification gates or acceptance criteria, and report real blockers honestly."
+	}
+	return expanded, nil
 }
 
 // parsedArgToken preserves whether a parsed CLI argument token was quoted.
@@ -514,6 +524,10 @@ func (e *feynmanExt) restoreWorkflowRun(ctx context.Context, sess *coding.Sessio
 		run.PendingReviewerIDs = nil
 		reconciled = true
 	}
+	if len(run.ActiveSubagentIDs) > 0 {
+		run.ActiveSubagentIDs = nil
+		reconciled = true
+	}
 	e.workflowMu.Lock()
 	e.workflowRun = run
 	e.workflowStatePath = paths.StateFile
@@ -537,7 +551,8 @@ func (e *feynmanExt) activeWorkflowRun() *WorkflowRun {
 	return &cp
 }
 
-// cancelActiveWorkflow deactivates the active WorkflowRun, persists state.json, and clears the status pill.
+// cancelActiveWorkflow deactivates the active WorkflowRun, silently terminates tracked workflow
+// subagents via Manager.KillSilent, persists state.json, and clears the status pill.
 func (e *feynmanExt) cancelActiveWorkflow(ctx context.Context, sess *coding.Session) (string, bool) {
 	e.workflowMu.Lock()
 	run := e.workflowRun
@@ -558,10 +573,34 @@ func (e *feynmanExt) cancelActiveWorkflow(ctx context.Context, sess *coding.Sess
 	}
 	kind := run.Kind
 	slug := run.Slug
+	var killIDs []string
+	appendUnique := func(ids []string) {
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id != "" && !slices.Contains(killIDs, id) {
+				killIDs = append(killIDs, id)
+			}
+		}
+	}
+	appendUnique(run.ActiveSubagentIDs)
+	appendUnique(run.PendingVerifierIDs)
+	appendUnique(run.PendingReviewerIDs)
+
 	run.Active = false
 	run.Stage = "cancelled"
+	run.ActiveSubagentIDs = nil
+	run.PendingVerifierIDs = nil
+	run.PendingReviewerIDs = nil
 	snapshot := cloneWorkflowRun(run)
 	e.workflowMu.Unlock()
+
+	if sess != nil && len(killIDs) > 0 {
+		if mgr := subagents.ForSession(sess); mgr != nil {
+			for _, id := range killIDs {
+				_ = mgr.KillSilent(id)
+			}
+		}
+	}
 
 	_ = saveWorkflowState(statePath, &snapshot)
 	e.setStatusPill(ctx, "")
@@ -613,7 +652,9 @@ func formatWorkflowStatusPill(run *WorkflowRun) string {
 
 // onStrictJudgeToolCall blocks invoke_subagent calls targeting feynman-verifier or feynman-reviewer
 // without verdict: true while a strict Feynman workflow (/deepresearch, /lit, /recipe) is active.
-// Registered via OnReadOnlyTransparentToolCall so parallel read-only tool batching stays unaffected.
+// Matches keys with strings.EqualFold to align with Go json.Unmarshal Unicode case folding and fails
+// closed on duplicate or malformed keys. Registered via OnReadOnlyTransparentToolCall so parallel
+// read-only tool batching stays unaffected.
 func (e *feynmanExt) onStrictJudgeToolCall(_ context.Context, rawEvt extension.ToolCallEvent) (extension.ToolCallEventResult, error) {
 	evt, ok := rawEvt.(extension.CustomToolCallEvent)
 	if !ok || evt.ToolName != "invoke_subagent" {
@@ -630,31 +671,106 @@ func (e *feynmanExt) onStrictJudgeToolCall(_ context.Context, rawEvt extension.T
 		return extension.ToolCallEventResult{}, nil
 	}
 
-	rawSubs, exists := evt.Input["subagents"]
-	if !exists || rawSubs == nil {
+	var (
+		subagentsCount int
+		rawSubs        any
+	)
+	for k, v := range evt.Input {
+		if strings.EqualFold(strings.TrimSpace(k), "subagents") {
+			subagentsCount++
+			rawSubs = v
+		}
+	}
+	if subagentsCount > 1 {
+		return extension.ToolCallEventResult{
+			Block:  true,
+			Reason: fmt.Sprintf("Active Feynman /%s workflow blocked duplicate invoke_subagent subagents keys.", strictKind),
+		}, nil
+	}
+	if subagentsCount == 0 || rawSubs == nil {
 		return extension.ToolCallEventResult{}, nil
 	}
+
 	var specs []map[string]any
 	switch typed := rawSubs.(type) {
 	case []any:
 		for _, item := range typed {
-			if m, ok := item.(map[string]any); ok {
-				specs = append(specs, m)
+			m, ok := item.(map[string]any)
+			if !ok {
+				return extension.ToolCallEventResult{
+					Block:  true,
+					Reason: fmt.Sprintf("Active Feynman /%s workflow blocked malformed invoke_subagent entry.", strictKind),
+				}, nil
 			}
+			specs = append(specs, m)
 		}
 	case []map[string]any:
 		specs = typed
+	default:
+		return extension.ToolCallEventResult{
+			Block:  true,
+			Reason: fmt.Sprintf("Active Feynman /%s workflow blocked malformed invoke_subagent subagents parameter.", strictKind),
+		}, nil
 	}
+
 	for _, spec := range specs {
-		typeName := stringField(spec, "type_name")
-		if typeName == "" {
-			typeName = stringField(spec, "typeName")
+		var (
+			typeNameCount   int
+			typeNameInvalid bool
+			typeName        string
+			roleCount       int
+			roleInvalid     bool
+			role            string
+			verdictCount    int
+			verdictInvalid  bool
+			verdictVal      bool
+		)
+		for k, v := range spec {
+			trimmed := strings.TrimSpace(k)
+			switch {
+			case strings.EqualFold(trimmed, "type_name") || strings.EqualFold(trimmed, "typename"):
+				typeNameCount++
+				if v != nil {
+					s, ok := v.(string)
+					if !ok {
+						typeNameInvalid = true
+					} else {
+						typeName = s
+					}
+				}
+			case strings.EqualFold(trimmed, "role"):
+				roleCount++
+				if v != nil {
+					s, ok := v.(string)
+					if !ok {
+						roleInvalid = true
+					} else {
+						role = s
+					}
+				}
+			case strings.EqualFold(trimmed, "verdict"):
+				verdictCount++
+				if v != nil {
+					b, ok := v.(bool)
+					if !ok {
+						verdictInvalid = true
+					} else {
+						verdictVal = b
+					}
+				}
+			}
 		}
-		roleName := normalizeFeynmanRoleName(typeName, stringField(spec, "role"))
+		if typeNameCount > 1 || typeNameInvalid || roleCount > 1 || roleInvalid {
+			return extension.ToolCallEventResult{
+				Block:  true,
+				Reason: fmt.Sprintf("Active Feynman /%s workflow blocked duplicate or malformed invoke_subagent role/type_name keys.", strictKind),
+			}, nil
+		}
+		roleName := normalizeFeynmanRoleName(typeName, role)
 		if roleName != RoleFeynmanVerifier && roleName != RoleFeynmanReviewer {
 			continue
 		}
-		if v, ok := spec["verdict"].(bool); !ok || !v {
+		if verdictCount > 1 || verdictInvalid || !verdictVal {
 			return extension.ToolCallEventResult{
 				Block:  true,
 				Reason: fmt.Sprintf("Active Feynman /%s workflow requires structured judge mode: re-invoke %s via invoke_subagent with verdict: true.", strictKind, roleName),
@@ -686,6 +802,15 @@ type observedSubagent struct {
 	Verdict  *subagents.Verdict
 }
 
+func isTerminalSubagentStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case string(jobs.StatusDone), string(jobs.StatusFailed), string(jobs.StatusKilled), "error":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.ToolExecutionEndEvent) {
 	items := extractObservedSubagents(evt.Result)
 	if len(items) == 0 {
@@ -713,6 +838,12 @@ func (e *feynmanExt) observeSubagentToolEnd(ctx context.Context, evt extension.T
 		if !e.workflowRun.UsedMultiAgent {
 			e.workflowRun.UsedMultiAgent = true
 			changed = true
+		}
+		if allowEventItems && strings.TrimSpace(item.Error) == "" {
+			if id := strings.TrimSpace(item.ID); id != "" && !isTerminalSubagentStatus(item.Status) && !slices.Contains(e.workflowRun.ActiveSubagentIDs, id) {
+				e.workflowRun.ActiveSubagentIDs = append(e.workflowRun.ActiveSubagentIDs, id)
+				changed = true
+			}
 		}
 		waitedCompleted := hasCompletedPrefix || (!hasLaunchedPrefix && strings.TrimSpace(item.Output) != "")
 		succeeded := allowEventItems && subagentSucceeded(item.Status, item.Error, waitedCompleted)

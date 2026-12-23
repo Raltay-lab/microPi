@@ -3241,19 +3241,18 @@ func (s *Session) resolveCompleter() compaction.SimpleCompleter {
 	return compaction.ProviderCompleter{StreamFn: s.agent.EffectiveStreamFunction()}
 }
 
-// ImageBudgetOverrides holds optional per-session overrides for working-set image eviction,
-// image-only tool-result pruning, and the read(path, question) vision sidecall token limit.
-// Zero fields preserve upstream defaults (8 working-set images, 6/2 pruning, 512 sidecall tokens).
+// ImageBudgetOverrides holds optional per-session overrides for working-set image eviction and
+// image-only tool-result pruning. Zero fields preserve upstream defaults (8 working-set images,
+// 6/2 pruning).
 // µPi: used by opt-in extensions such as builtin:feynman.
 type ImageBudgetOverrides struct {
-	MaxWorkingSetImages     int
-	ImagePruneTrigger       int
-	ImagePruneKeepRecent    int
-	VisionSidecallMaxTokens int
+	MaxWorkingSetImages  int
+	ImagePruneTrigger    int
+	ImagePruneKeepRecent int
 }
 
-// SetImageBudgets installs or clears (when zero) per-session image retention and vision-sidecall
-// budget overrides. Safe for concurrent use with active turns.
+// SetImageBudgets installs or clears (when zero) per-session image retention budget overrides.
+// Safe for concurrent use with active turns.
 func (s *Session) SetImageBudgets(budgets ImageBudgetOverrides) {
 	if s == nil {
 		return
@@ -3308,9 +3307,6 @@ func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.Ima
 		},
 	})
 	maxTokens := 2048
-	if override := s.ImageBudgets().VisionSidecallMaxTokens; override > maxTokens {
-		maxTokens = override
-	}
 	if model.Capabilities.MaxOutputTokens > 0 {
 		maxTokens = min(maxTokens, model.Capabilities.MaxOutputTokens)
 	}

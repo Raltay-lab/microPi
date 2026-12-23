@@ -626,3 +626,76 @@ func TestSessionMediaLimitBoundedTermination(t *testing.T) {
 		}
 	})
 }
+
+// µPi: guards that mediaLimitState.effectiveLimitsWithDefault composes per-session working-set
+// image caps (such as builtin:feynman's 24-image ceiling) with adaptive 400/413 learned limits,
+// lower explicit API caps, and MICROPI_MAX_REQUEST_IMAGES precedence.
+func TestMediaLimitEffectiveLimitsWithDefault(t *testing.T) {
+	model := &ai.Model{
+		ID:           "vision-high-cap",
+		ProviderMeta: ai.ProviderMetadata{ProviderID: "openai"},
+		InputLimits: &ai.ModelInputLimits{
+			MaxRequestBytes: 50 * 1024 * 1024,
+			Images:          &ai.ModelImageInputLimits{MaxPerRequest: 600},
+		},
+	}
+
+	var state mediaLimitState
+	// Unlearned route uses per-session defaultCap=24 instead of upstream 8.
+	if got := state.effectiveLimitsWithDefault(model, model.InputLimits, 24).Images.MaxPerRequest; got != 24 {
+		t.Fatalf("unlearned defaultCap=24 MaxPerRequest = %d, want 24", got)
+	}
+	// Explicit lower model API cap is never exceeded.
+	lowerModel := &ai.Model{
+		ID:           "vision-low-cap",
+		ProviderMeta: ai.ProviderMetadata{ProviderID: "openai"},
+		InputLimits: &ai.ModelInputLimits{
+			Images: &ai.ModelImageInputLimits{MaxPerRequest: 12},
+		},
+	}
+	if got := state.effectiveLimitsWithDefault(lowerModel, lowerModel.InputLimits, 24).Images.MaxPerRequest; got != 12 {
+		t.Fatalf("lower API cap with defaultCap=24 = %d, want 12", got)
+	}
+
+	// Simulate sending 20 images and receiving a 400 explicit cap of 12 -> learned cap 9 (< 24).
+	imgMsgs := make([]ai.Message, 20)
+	for i := range imgMsgs {
+		imgMsgs[i] = ai.UserMessage{Content: ai.UserContentBlocks{ai.ImageContent{MimeType: "image/png", Data: "AAAA"}}}
+	}
+	state.recordSent(imgMsgs)
+	errMsg := &agent.AssistantMessage{
+		StopReason:   ai.StopReasonError,
+		ErrorMessage: "400 invalid_request: at most 12 images allowed",
+	}
+	if !state.learn(errMsg, model) {
+		t.Fatal("expected learn to tighten route cap on explicit 400 error")
+	}
+	if got := state.effectiveLimitsWithDefault(model, model.InputLimits, 24).Images.MaxPerRequest; got != 9 {
+		t.Fatalf("learned cap with defaultCap=24 MaxPerRequest = %d, want 9", got)
+	}
+
+	// Simulate 413 payload-too-large tightening session byte budget below model's 50 MiB cap.
+	bigPayload := strings.Repeat("A", 16*1024)
+	state.recordSent([]ai.Message{
+		ai.UserMessage{Content: ai.UserContentBlocks{ai.ImageContent{MimeType: "image/png", Data: bigPayload}}},
+	})
+	err413 := &agent.AssistantMessage{
+		StopReason:      ai.StopReasonError,
+		ErrorMessage:    "HTTP 413 payload too large",
+		FailureResponse: &ai.FailureResponse{Status: 413},
+	}
+	if !state.learn(err413, model) {
+		t.Fatal("expected learn to tighten byte cap on 413")
+	}
+	eff413 := state.effectiveLimitsWithDefault(model, model.InputLimits, 24)
+	if eff413.MaxRequestBytes >= model.InputLimits.MaxRequestBytes {
+		t.Fatalf("expected 413 tightened MaxRequestBytes < %d, got %d", model.InputLimits.MaxRequestBytes, eff413.MaxRequestBytes)
+	}
+
+	// MICROPI_MAX_REQUEST_IMAGES env override takes precedence over defaultCap on an unlearned route.
+	var envState mediaLimitState
+	t.Setenv("MICROPI_MAX_REQUEST_IMAGES", "10")
+	if got := envState.effectiveLimitsWithDefault(model, model.InputLimits, 24).Images.MaxPerRequest; got != 10 {
+		t.Fatalf("env override with defaultCap=24 = %d, want 10", got)
+	}
+}

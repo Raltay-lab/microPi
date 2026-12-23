@@ -239,7 +239,7 @@ func (e *feynmanExt) pdfToImagesTool() extension.ToolDefinition {
 		Description:   "Render PDF pages to PNG images using host pdftoppm (poppler-utils), capped at 10 pages per call.",
 		PromptSnippet: "Render up to 10 PDF pages to PNG images via host pdftoppm.",
 		PromptGuidelines: []string{
-			"Prefer read(path, question: \"...\") when inspecting rendered PDF PNGs so isolated vision checks add zero image tokens to the main context/KV cache and avoid image pruning; omit question only for 1-2 key pages needing raw visual inspection.",
+			"Prefer read(path, question: \"...\") when inspecting rendered PDF PNGs so isolated vision checks add zero image tokens to the main context/KV cache and avoid image pruning, and batch multiple read(path, question: \"...\") calls in one response when inspecting several pages; omit question only for 1-2 key pages needing raw visual inspection.",
 		},
 		Parameters:    pdfToImagesParamsSchema,
 		ExecutionMode: "parallel",

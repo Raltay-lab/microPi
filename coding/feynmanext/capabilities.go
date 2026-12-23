@@ -385,7 +385,7 @@ func formatDocReadCapability(cap capabilitySnapshot) string {
 			notes = append(notes, "prefer paper_read for structured arXiv sections/math/tables; shares fastxiv HTML/LaTeX/PDF cache")
 		}
 		if slices.Contains(cap.DocReadTools, "read") && slices.Contains(cap.DocReadTools, "pdf_to_images") {
-			notes = append(notes, "use read(path, question) on rendered PDF images to keep main context free of image tokens")
+			notes = append(notes, "use read(path, question) on rendered PDF images (batching multiple pages in one response) to keep main context free of image tokens")
 		}
 		if len(notes) > 0 {
 			label += " (" + strings.Join(notes, "; ") + ")"

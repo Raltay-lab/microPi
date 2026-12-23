@@ -1023,56 +1023,57 @@ func TestExternalContentToolNoticesAndVisionSidecallGuidance(t *testing.T) {
 		}
 	}
 
-	// pdf_to_images tool guidelines recommend read(path, question).
+	// pdf_to_images tool guidelines recommend read(path, question) with parallel batching.
 	pdfImgTool := ext.pdfToImagesTool()
-	if !strings.Contains(strings.Join(pdfImgTool.PromptGuidelines, "\n"), "read(path, question:") {
-		t.Fatalf("pdf_to_images PromptGuidelines missing read(path, question) guidance: %v", pdfImgTool.PromptGuidelines)
+	pdfImgGuide := strings.Join(pdfImgTool.PromptGuidelines, "\n")
+	if !strings.Contains(pdfImgGuide, "read(path, question:") || !strings.Contains(pdfImgGuide, "batch multiple") {
+		t.Fatalf("pdf_to_images PromptGuidelines missing read(path, question) batching guidance: %v", pdfImgTool.PromptGuidelines)
 	}
 
-	// Capabilities block notes read(path, question) when both read and pdf_to_images are active.
+	// Capabilities block notes read(path, question) batching when both read and pdf_to_images are active.
 	capMsg := buildBeforeAgentStartMessage(time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC), capabilitySnapshot{
 		DocReadTools: []string{"paper_read", "pdf_to_images", "read"},
 	}, "")
-	if !strings.Contains(capMsg, "use read(path, question) on rendered PDF images") {
-		t.Fatalf("capabilities block missing read(path, question) hint:\n%s", capMsg)
+	if !strings.Contains(capMsg, "use read(path, question) on rendered PDF images") || !strings.Contains(capMsg, "batching multiple pages") {
+		t.Fatalf("capabilities block missing read(path, question) batching hint:\n%s", capMsg)
 	}
 
-	// pdf-explore skill, review.md prompt, and researcher/reviewer prompts mention read(path, question).
+	// pdf-explore skill, review.md prompt, and researcher/reviewer prompts mention read(path, question) batching.
 	skillRaw, err := embeddedResourcesFS.ReadFile("assets/skills/pdf-explore/SKILL.md")
 	if err != nil {
 		t.Fatalf("read pdf-explore SKILL.md: %v", err)
 	}
-	if !strings.Contains(string(skillRaw), "read(path, question") {
-		t.Fatal("pdf-explore SKILL.md missing read(path, question) guidance")
+	if !strings.Contains(string(skillRaw), "read(path, question") || !strings.Contains(string(skillRaw), "batching multiple page calls") {
+		t.Fatal("pdf-explore SKILL.md missing read(path, question) batching guidance")
 	}
 	reviewRaw, err := embeddedPromptsFS.ReadFile("assets/prompts/review.md")
 	if err != nil {
 		t.Fatalf("read review.md: %v", err)
 	}
-	if !strings.Contains(string(reviewRaw), "read(path, question:") {
-		t.Fatal("review.md missing read(path, question) guidance")
+	if !strings.Contains(string(reviewRaw), "read(path, question:") || !strings.Contains(string(reviewRaw), "batching multiple page calls") {
+		t.Fatal("review.md missing read(path, question) batching guidance")
 	}
-	if !strings.Contains(feynmanResearcherPrompt, "read(path, question:") {
-		t.Fatal("feynmanResearcherPrompt missing read(path, question) guidance")
+	if !strings.Contains(feynmanResearcherPrompt, "read(path, question:") || !strings.Contains(feynmanResearcherPrompt, "batching multiple page calls") {
+		t.Fatal("feynmanResearcherPrompt missing read(path, question) batching guidance")
 	}
-	if !strings.Contains(feynmanReviewerPrompt, "read(path, question:") {
-		t.Fatal("feynmanReviewerPrompt missing read(path, question) guidance")
+	if !strings.Contains(feynmanReviewerPrompt, "read(path, question:") || !strings.Contains(feynmanReviewerPrompt, "batching multiple page calls") {
+		t.Fatal("feynmanReviewerPrompt missing read(path, question) batching guidance")
 	}
 }
 
-// µPi: guards that upstream image/vision defaults (512 / 6-2 / 8) stay untouched when Feynman is
-// disabled, rise to feynmanImageBudgets (1536 / 16-6 / 24) when enabled, and reset cleanly on
+// µPi: guards that upstream image defaults (6/2 pruning, 8 working-set) stay untouched when Feynman is
+// disabled, rise to feynmanImageBudgets (16/6 pruning, 24 working-set) when enabled, and reset cleanly on
 // disable + /reload.
 func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	agentDir, cwd := setupIsolatedFeynmanDirs(t)
 
-	// 1. Disabled by default: zero overrides preserve upstream 512 / 6-2 / 8 defaults.
+	// 1. Disabled by default: zero overrides preserve upstream 6/2 and 8 defaults.
 	disabledSess := newTestSession(t, agentDir, cwd, newTestUI(), InlineExtension())
 	if got := disabledSess.ImageBudgets(); got != (coding.ImageBudgetOverrides{}) {
 		t.Fatalf("disabled session ImageBudgets() = %+v, want zero defaults", got)
 	}
 	ext := &feynmanExt{}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2, sidecall=512 tok (defaults)") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok)") {
 		t.Fatalf("disabled status card missing default image budgets:\n%s", card)
 	}
 
@@ -1080,7 +1081,7 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	if err := SaveSettings(Settings{Enabled: true}); err != nil {
 		t.Fatalf("SaveSettings(true): %v", err)
 	}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "/reload applies 24, 16/6, 1536 tok") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "/reload applies 24, 16/6") {
 		t.Fatalf("pending-enable status card missing reload hint:\n%s", card)
 	}
 	if err := disabledSess.Reload(context.Background()); err != nil {
@@ -1089,7 +1090,7 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	if got := disabledSess.ImageBudgets(); got != feynmanImageBudgets {
 		t.Fatalf("enabled session ImageBudgets() = %+v, want %+v", got, feynmanImageBudgets)
 	}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=24, prune=16/6, sidecall=1536 tok (Feynman)") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=24, prune=16/6 (Feynman; vision sidecall=2048 tok)") {
 		t.Fatalf("enabled status card missing Feynman image budgets:\n%s", card)
 	}
 
@@ -1097,7 +1098,7 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	if err := SaveSettings(Settings{Enabled: false}); err != nil {
 		t.Fatalf("SaveSettings(false): %v", err)
 	}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "/reload restores 8, 6/2, 512 tok") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "/reload restores 8, 6/2") {
 		t.Fatalf("pending-disable status card missing reload hint:\n%s", card)
 	}
 	if err := disabledSess.Reload(context.Background()); err != nil {
@@ -1106,7 +1107,7 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	if got := disabledSess.ImageBudgets(); got != (coding.ImageBudgetOverrides{}) {
 		t.Fatalf("re-disabled session ImageBudgets() = %+v, want zero defaults", got)
 	}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2, sidecall=512 tok (defaults)") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok)") {
 		t.Fatalf("re-disabled status card missing default image budgets:\n%s", card)
 	}
 }

@@ -9,8 +9,7 @@ import (
 	"github.com/MichaelKinsy/PiG/ai"
 )
 
-// µPi: guards Session.inspectImageSidecall's upstream default 512-token budget, per-session
-// ImageBudgetOverrides override (used by builtin:feynman), reset to 512, and explicit truncation
+// µPi: guards Session.inspectImageSidecall's upstream 2048-token budget and explicit truncation
 // notice when the vision sidecall terminates with StopReasonLength.
 func TestInspectImageSidecallMaxTokensAndLengthNotice(t *testing.T) {
 	model := &ai.Model{
@@ -48,7 +47,7 @@ func TestInspectImageSidecallMaxTokensAndLengthNotice(t *testing.T) {
 	sess := &Session{agent: ag}
 	img := ai.ImageContent{MimeType: "image/png", Data: "AAAA"}
 
-	// Default session keeps upstream 2048-token vision sidecall limit (since 0.5.18).
+	// Uses upstream 2048-token vision sidecall limit (since 0.5.18).
 	stopReason = ai.StopReasonStop
 	out, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1")
 	if err != nil {
@@ -61,32 +60,7 @@ func TestInspectImageSidecallMaxTokensAndLengthNotice(t *testing.T) {
 		t.Fatalf("unexpected normal output: %q", out)
 	}
 
-	// Lower override never downgrades upstream's 2048-token floor; higher override raises MaxTokens.
-	sess.SetImageBudgets(ImageBudgetOverrides{VisionSidecallMaxTokens: 1536})
-	if _, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1"); err != nil {
-		t.Fatalf("inspectImageSidecall (lower override): %v", err)
-	}
-	if gotMaxTokens != 2048 {
-		t.Fatalf("lower override MaxTokens = %d, want 2048", gotMaxTokens)
-	}
-	sess.SetImageBudgets(ImageBudgetOverrides{VisionSidecallMaxTokens: 3072})
-	if _, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1"); err != nil {
-		t.Fatalf("inspectImageSidecall (higher override): %v", err)
-	}
-	if gotMaxTokens != 3072 {
-		t.Fatalf("higher override MaxTokens = %d, want 3072", gotMaxTokens)
-	}
-
-	// Clearing overrides restores upstream 2048-token default.
-	sess.SetImageBudgets(ImageBudgetOverrides{})
-	if _, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1"); err != nil {
-		t.Fatalf("inspectImageSidecall (reset): %v", err)
-	}
-	if gotMaxTokens != 2048 {
-		t.Fatalf("reset MaxTokens = %d, want 2048", gotMaxTokens)
-	}
-
-	// StopReasonLength appends truncation guidance regardless of budget.
+	// StopReasonLength appends truncation guidance.
 	stopReason = ai.StopReasonLength
 	outLen, err := sess.inspectImageSidecall(context.Background(), "page-1.png", img, "Read Table 1")
 	if err != nil {

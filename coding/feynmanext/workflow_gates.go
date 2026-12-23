@@ -337,6 +337,7 @@ func (e *feynmanExt) finishWorkflowRunIfMatch(ctx context.Context, runPtr *Workf
 	}
 	e.workflowRun.Active = false
 	e.workflowRun.Stage = finalStage
+	e.workflowRun.ActiveSubagentIDs = nil
 	snapshot := cloneWorkflowRun(e.workflowRun)
 	if statePath == "" {
 		statePath = e.workflowStatePath

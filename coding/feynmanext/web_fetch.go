@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -30,6 +31,8 @@ const (
 	webFetchMaxCharsCap      = 60000
 	webFetchSavePreviewChars = 800
 	webFetchUserAgent        = "microPi-feynman/1.0"
+	webFetchNegCacheTTL      = 60 * time.Second
+	webFetchMaxNegCacheItems = 128
 )
 
 var (
@@ -103,10 +106,20 @@ var (
 	}
 )
 
+type cachedWebFetchFailure struct {
+	result  webFetchResult
+	expires time.Time
+}
+
 type webFetchConfig struct {
 	httpClient  *http.Client
 	validateURL func(*url.URL) bool
 	timeout     time.Duration
+	now         func() time.Time
+	negCacheTTL time.Duration
+
+	negMu    sync.Mutex
+	negCache map[string]cachedWebFetchFailure
 }
 
 func defaultWebFetchConfig() *webFetchConfig {
@@ -114,6 +127,62 @@ func defaultWebFetchConfig() *webFetchConfig {
 		httpClient:  websearchext.NewPublicHTTPClient(webFetchTimeout),
 		validateURL: websearchext.IsPublicWebURL,
 		timeout:     webFetchTimeout,
+		negCacheTTL: webFetchNegCacheTTL,
+	}
+}
+
+func (c *webFetchConfig) currentTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *webFetchConfig) getCachedFailure(key string) (webFetchResult, bool) {
+	if c == nil || key == "" {
+		return webFetchResult{}, false
+	}
+	now := c.currentTime()
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
+	entry, ok := c.negCache[key]
+	if !ok {
+		return webFetchResult{}, false
+	}
+	if !now.Before(entry.expires) {
+		delete(c.negCache, key)
+		return webFetchResult{}, false
+	}
+	return entry.result, true
+}
+
+func (c *webFetchConfig) putCachedFailure(key string, res webFetchResult) {
+	if c == nil || key == "" {
+		return
+	}
+	ttl := c.negCacheTTL
+	if ttl <= 0 {
+		ttl = webFetchNegCacheTTL
+	}
+	now := c.currentTime()
+	c.negMu.Lock()
+	defer c.negMu.Unlock()
+	if c.negCache == nil {
+		c.negCache = make(map[string]cachedWebFetchFailure)
+	}
+	if len(c.negCache) >= webFetchMaxNegCacheItems {
+		for k, entry := range c.negCache {
+			if !now.Before(entry.expires) {
+				delete(c.negCache, k)
+			}
+		}
+		if len(c.negCache) >= webFetchMaxNegCacheItems {
+			clear(c.negCache)
+		}
+	}
+	c.negCache[key] = cachedWebFetchFailure{
+		result:  res,
+		expires: now.Add(ttl),
 	}
 }
 
@@ -201,6 +270,12 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 		}
 	}
 
+	cacheKey := u.String()
+	if cached, ok := cfg.getCachedFailure(cacheKey); ok {
+		cached.URL = rawURL
+		return jsonToolResult(cached)
+	}
+
 	defaultMax := LoadSettings().WebFetchMaxChars
 	if defaultMax <= 0 {
 		defaultMax = DefaultWebFetchMaxChars
@@ -214,7 +289,7 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, cacheKey, nil)
 	if err != nil {
 		return zero, fmt.Errorf("create web_fetch request: %w", err)
 	}
@@ -233,12 +308,14 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
-		return jsonToolResult(webFetchResult{
+		res := webFetchResult{
 			Status:  "fetch_error",
 			URL:     rawURL,
 			Error:   err.Error(),
 			Message: fmt.Sprintf("Failed to fetch %s: %v", rawURL, err),
-		})
+		}
+		cfg.putCachedFailure(cacheKey, res)
+		return jsonToolResult(res)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -252,14 +329,16 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 		if ctx.Err() != nil {
 			return zero, ctx.Err()
 		}
-		return jsonToolResult(webFetchResult{
+		res := webFetchResult{
 			Status:     "fetch_error",
 			URL:        rawURL,
 			FinalURL:   finalURL,
 			HTTPStatus: resp.StatusCode,
 			Error:      err.Error(),
 			Message:    fmt.Sprintf("Failed reading response body from %s: %v", finalURL, err),
-		})
+		}
+		cfg.putCachedFailure(cacheKey, res)
+		return jsonToolResult(res)
 	}
 	bodyTruncated := len(bodyBytes) > webFetchMaxBodyBytes
 	if bodyTruncated {
@@ -283,7 +362,7 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 	}
 
 	if reason, blocked := detectAntiBot(resp.StatusCode, resp.Header, rawText, extractedForCheck); blocked {
-		return jsonToolResult(webFetchResult{
+		res := webFetchResult{
 			Status:      "blocked_antibot",
 			URL:         rawURL,
 			FinalURL:    finalURL,
@@ -291,11 +370,15 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 			ContentType: mediaType,
 			Reason:      reason,
 			Message:     fmt.Sprintf("Blocked by CAPTCHA or anti-bot gate (%s). Do NOT attempt to bypass this protection; stop and mark the source as Blocked / Unverified.", reason),
-		})
+		}
+		if ctx.Err() == nil {
+			cfg.putCachedFailure(cacheKey, res)
+		}
+		return jsonToolResult(res)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return jsonToolResult(webFetchResult{
+		res := webFetchResult{
 			Status:      "fetch_error",
 			URL:         rawURL,
 			FinalURL:    finalURL,
@@ -303,7 +386,11 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 			ContentType: mediaType,
 			Error:       fmt.Sprintf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode)),
 			Message:     fmt.Sprintf("HTTP %d %s while fetching %s.", resp.StatusCode, http.StatusText(resp.StatusCode), finalURL),
-		})
+		}
+		if ctx.Err() == nil {
+			cfg.putCachedFailure(cacheKey, res)
+		}
+		return jsonToolResult(res)
 	}
 
 	if !isSupportedFetchMediaType(mediaType) {
@@ -311,7 +398,7 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 		if mediaType == "application/pdf" {
 			hint = "Use paper_read for PDF documents."
 		}
-		return jsonToolResult(webFetchResult{
+		res := webFetchResult{
 			Status:      "fetch_error",
 			URL:         rawURL,
 			FinalURL:    finalURL,
@@ -319,7 +406,11 @@ func executeWebFetch(ctx context.Context, raw json.RawMessage, cfg *webFetchConf
 			ContentType: mediaType,
 			Error:       "unsupported content type: " + mediaType,
 			Message:     fmt.Sprintf("Unsupported content type %q from %s. %s", mediaType, finalURL, hint),
-		})
+		}
+		if ctx.Err() == nil {
+			cfg.putCachedFailure(cacheKey, res)
+		}
+		return jsonToolResult(res)
 	}
 
 	var fullText string

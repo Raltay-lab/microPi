@@ -726,3 +726,119 @@ func TestAnnotationsCanonicalizationCRUDPersistenceAndConcurrency(t *testing.T) 
 		t.Fatalf("final annotation count = %d, want 13", finalList.Total)
 	}
 }
+
+// µPi: guards feynmanext web_fetch's 60s negative cache for non-cancelled blocked_antibot and
+// HTTP fetch_error responses, expiry after TTL, skipping cancelled requests, and non-caching of 200 OK.
+func TestWebFetchNegativeCache60s(t *testing.T) {
+	setupIsolatedFeynmanDirs(t)
+
+	var (
+		antibotHits atomic.Int32
+		err403Hits  atomic.Int32
+		okHits      atomic.Int32
+		cancelHits  atomic.Int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/antibot":
+			antibotHits.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<html><title>Just a moment...</title></html>"))
+		case "/forbidden":
+			err403Hits.Add(1)
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("forbidden"))
+		case "/ok":
+			okHits.Add(1)
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("hello research"))
+		case "/cancel":
+			cancelHits.Add(1)
+			<-r.Context().Done()
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	cfg := &webFetchConfig{
+		httpClient:  srv.Client(),
+		validateURL: func(*url.URL) bool { return true },
+		timeout:     5 * time.Second,
+		now:         func() time.Time { return now },
+		negCacheTTL: 60 * time.Second,
+	}
+
+	callFetch := func(ctx context.Context, target string) (extension.AgentToolResult, error) {
+		raw, _ := json.Marshal(map[string]any{"url": target})
+		return executeWebFetch(ctx, raw, cfg)
+	}
+
+	// 1) blocked_antibot is negatively cached for 60s (second call hits 0 remote requests).
+	res1, err := callFetch(context.Background(), srv.URL+"/antibot")
+	if err != nil {
+		t.Fatalf("first antibot call: %v", err)
+	}
+	if obj := decodeToolResultJSON[webFetchResult](t, res1); obj.Status != "blocked_antibot" {
+		t.Fatalf("first antibot status = %q, want blocked_antibot", obj.Status)
+	}
+	res2, err := callFetch(context.Background(), srv.URL+"/antibot")
+	if err != nil {
+		t.Fatalf("second antibot call: %v", err)
+	}
+	if obj := decodeToolResultJSON[webFetchResult](t, res2); obj.Status != "blocked_antibot" {
+		t.Fatalf("cached antibot status = %q, want blocked_antibot", obj.Status)
+	}
+	if got := antibotHits.Load(); got != 1 {
+		t.Fatalf("antibot remote hits = %d, want 1 (cached on repeat)", got)
+	}
+
+	// 2) HTTP 403 fetch_error is negatively cached for 60s and retries after expiry.
+	res403a, err := callFetch(context.Background(), srv.URL+"/forbidden")
+	if err != nil {
+		t.Fatalf("first 403 call: %v", err)
+	}
+	if obj := decodeToolResultJSON[webFetchResult](t, res403a); obj.Status != "fetch_error" || obj.HTTPStatus != 403 {
+		t.Fatalf("first 403 result = %+v", obj)
+	}
+	if _, err := callFetch(context.Background(), srv.URL+"/forbidden"); err != nil {
+		t.Fatalf("second 403 call: %v", err)
+	}
+	if got := err403Hits.Load(); got != 1 {
+		t.Fatalf("403 remote hits within TTL = %d, want 1", got)
+	}
+	// Advance clock past 60s TTL -> must re-hit remote server.
+	now = now.Add(61 * time.Second)
+	if _, err := callFetch(context.Background(), srv.URL+"/forbidden"); err != nil {
+		t.Fatalf("post-expiry 403 call: %v", err)
+	}
+	if got := err403Hits.Load(); got != 2 {
+		t.Fatalf("403 remote hits after TTL = %d, want 2", got)
+	}
+
+	// 3) Cancelled requests (ctx.Err() != nil) must NOT be negatively cached.
+	cctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := callFetch(cctx, srv.URL+"/cancel"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if _, cached := cfg.getCachedFailure(srv.URL + "/cancel"); cached {
+		t.Fatal("cancelled web_fetch request must not be negatively cached")
+	}
+
+	// 4) 200 OK responses are never cached in the negative cache.
+	if _, err := callFetch(context.Background(), srv.URL+"/ok"); err != nil {
+		t.Fatalf("first ok call: %v", err)
+	}
+	if _, err := callFetch(context.Background(), srv.URL+"/ok"); err != nil {
+		t.Fatalf("second ok call: %v", err)
+	}
+	if got := okHits.Load(); got != 2 {
+		t.Fatalf("200 OK remote hits = %d, want 2", got)
+	}
+}

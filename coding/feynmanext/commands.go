@@ -247,22 +247,21 @@ func formatImageBudgetStatus(sess *coding.Session, enabled bool) string {
 	}
 
 	if b != (coding.ImageBudgetOverrides{}) {
-		summary := fmt.Sprintf("working-set=%d, prune=%d/%d, sidecall=%d tok (Feynman)",
-			b.MaxWorkingSetImages, b.ImagePruneTrigger, b.ImagePruneKeepRecent, b.VisionSidecallMaxTokens)
+		summary := fmt.Sprintf("working-set=%d, prune=%d/%d (Feynman; vision sidecall=2048 tok)",
+			b.MaxWorkingSetImages, b.ImagePruneTrigger, b.ImagePruneKeepRecent)
 		if sess != nil && !enabled {
-			return summary + "; /reload restores 8, 6/2, 512 tok"
+			return summary + "; /reload restores 8, 6/2"
 		}
 		return summary
 	}
 
-	summary := "working-set=8, prune=6/2, sidecall=512 tok (defaults)"
+	summary := "working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok)"
 	if sess != nil && enabled {
-		return fmt.Sprintf("%s; /reload applies %d, %d/%d, %d tok",
+		return fmt.Sprintf("%s; /reload applies %d, %d/%d",
 			summary,
 			feynmanImageBudgets.MaxWorkingSetImages,
 			feynmanImageBudgets.ImagePruneTrigger,
 			feynmanImageBudgets.ImagePruneKeepRecent,
-			feynmanImageBudgets.VisionSidecallMaxTokens,
 		)
 	}
 	return summary

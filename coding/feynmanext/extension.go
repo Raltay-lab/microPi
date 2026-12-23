@@ -114,15 +114,14 @@ func (e *feynmanExt) activateFeynmanTools(sess *coding.Session, toolNames []stri
 	}
 }
 
-// feynmanImageBudgets raises per-session image retention and vision-sidecall limits while
-// builtin:feynman is enabled so multi-figure comparisons and dense academic tables fit cleanly,
-// while leaving upstream defaults (512 sidecall tokens, 6/2 pruning, 8 working-set images)
-// untouched whenever Feynman is disabled.
+// feynmanImageBudgets raises per-session image retention limits while builtin:feynman is enabled
+// so multi-figure comparisons fit cleanly, while leaving upstream defaults (6/2 pruning, 8
+// working-set images) untouched whenever Feynman is disabled. Vision sidecalls use upstream's
+// 2048-token + reasoning-off default in both modes.
 var feynmanImageBudgets = coding.ImageBudgetOverrides{
-	MaxWorkingSetImages:     24,
-	ImagePruneTrigger:       16,
-	ImagePruneKeepRecent:    6,
-	VisionSidecallMaxTokens: 1536,
+	MaxWorkingSetImages:  24,
+	ImagePruneTrigger:    16,
+	ImagePruneKeepRecent: 6,
 }
 
 func (e *feynmanExt) onSessionStart(ctx context.Context, _ extension.SessionStartEvent) error {
