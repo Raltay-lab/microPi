@@ -210,6 +210,56 @@
       "package": "subagents",
       "signature": "hostHasCapacity(active, maxConcurrent uint32) bool",
       "expect": "maxConcurrent == 0 || active < maxConcurrent"
+    },
+    {
+      "file": "internal/codingagent/job_hub_grid.go",
+      "package": "codingagent",
+      "signature": "gridBodyHeightU32(rows uint32) uint32",
+      "expect": "choose(rows <= 6, 1, rows - 5)"
+    },
+    {
+      "file": "internal/codingagent/job_hub_grid.go",
+      "package": "codingagent",
+      "signature": "gridBoardWidthU64(totalWidth, minBoard, maxBoard uint64) uint64",
+      "max": {
+        "totalWidth": 100000000,
+        "minBoard": 100000000,
+        "maxBoard": 100000000
+      },
+      "expect": "min(maxBoard, max(minBoard, (totalWidth * 30) / 100))"
+    },
+    {
+      "file": "internal/codingagent/upi_deck.go",
+      "package": "codingagent",
+      "signature": "clampGaugeWidthU64(barWidth uint64) uint64",
+      "expect": "max(4, barWidth)"
+    },
+    {
+      "file": "internal/codingagent/upi_deck.go",
+      "package": "codingagent",
+      "signature": "contextGaugeFilled8U64(pctTenths uint64) uint64",
+      "max": {
+        "pctTenths": 10000
+      },
+      "expect": "choose(pctTenths == 0, 0, choose(pctTenths >= 1000, 8, max(1, (pctTenths * 8) / 1000)))"
+    },
+    {
+      "file": "coding/websearchext/backends.go",
+      "package": "websearchext",
+      "signature": "clampFetchMaxCharsU32(requested, defaultVal, minVal, maxVal uint32) uint32",
+      "expect": "min(maxVal, max(minVal, choose(requested == 0, defaultVal, requested)))"
+    },
+    {
+      "file": "coding/workflows/hydra.go",
+      "package": "workflows",
+      "signature": "isValidHydraPeerCountU32(n, minPeers, maxPeers uint32) bool",
+      "expect": "n >= minPeers && n <= maxPeers"
+    },
+    {
+      "file": "coding/workflows/hydra.go",
+      "package": "workflows",
+      "signature": "clampHydraPeersU32(requested, minPeers, maxPeers, defaultPeers uint32) uint32",
+      "expect": "choose(requested < minPeers, defaultPeers, choose(requested > maxPeers, maxPeers, requested))"
     }
   ]
 }

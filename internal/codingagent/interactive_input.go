@@ -940,6 +940,9 @@ func (m *InteractiveMode) setupKeyHandlers(editor *CustomEditor) {
 	editor.OnCtrlD = func() { m.runEditorAction(actionExit, "") }
 	editor.OnPasteImage = func() { m.runEditorAction(actionPasteImage, "") }
 	editor.OnExtensionShortcut = func(data string) bool {
+		if m.handleUpiDeckKey(data) {
+			return true
+		}
 		m.terminalInputMu.Lock()
 		listener := m.extensionShortcutListener
 		m.terminalInputMu.Unlock()

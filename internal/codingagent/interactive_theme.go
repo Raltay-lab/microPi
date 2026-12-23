@@ -16,15 +16,20 @@ import (
 // once; its callbacks read the mode's current renderer, settings and context when they run.
 func (m *InteractiveMode) theme() presentationTheme {
 	m.themeBindingOnce.Do(func() {
+		defaultTheme := ""
+		if m.opts.MicroPiUI {
+			defaultTheme = "upi-dark"
+		}
 		m.themeBinding = presentationTheme{
-			state:      &m.themeState,
-			getSetting: m.settingsThemeSelection,
-			output:     m.themeOutput,
-			renderer:   func() tui.TUI { return m.tuiInst },
-			showError:  m.showError,
-			post:       m.postToMain,
-			spawn:      func(task func()) { m.backgroundTasks.Go(task) },
-			ctx:        func() context.Context { return m.backgroundCtx },
+			state:            &m.themeState,
+			defaultThemeName: defaultTheme,
+			getSetting:       m.settingsThemeSelection,
+			output:           m.themeOutput,
+			renderer:         func() tui.TUI { return m.tuiInst },
+			showError:        m.showError,
+			post:             m.postToMain,
+			spawn:            func(task func()) { m.backgroundTasks.Go(task) },
+			ctx:              func() context.Context { return m.backgroundCtx },
 		}
 	})
 	return m.themeBinding

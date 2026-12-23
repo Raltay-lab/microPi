@@ -65,6 +65,7 @@ type builtInHeaderKey struct {
 	spriteRevision        uint64
 	halfBlock             bool
 	expanded, showDetails bool
+	microPiUI             bool
 }
 
 // builtInHeaderRender is the last built-in header drawn: its lines and logo area for its key.
@@ -107,7 +108,7 @@ func (m *InteractiveMode) builtInHeaderInputs(width int) (builtInHeaderKey, pigl
 	variant := piglogin.Active()
 	return builtInHeaderKey{
 		width: width, theme: theme, bindings: bindings, sprite: variant.ID, spriteRevision: spriteRevision,
-		halfBlock: supportsHalfBlockMark(), expanded: expanded, showDetails: showDetails,
+		halfBlock: supportsHalfBlockMark(), expanded: expanded, showDetails: showDetails, microPiUI: m.opts.MicroPiUI,
 	}, variant
 }
 
@@ -143,7 +144,12 @@ func drawBuiltInHeader(in builtInHeaderKey, bindings *tui.TUIKeybindingsManager,
 	// place.
 	// pig divergence (D2): the version beside the head is the composite PiG+Pi release identity (`pig --version` prints Pi's version).
 	version := themeFg(theme.Dim, "v"+pigversion.Version)
-	drawHead := in.halfBlock && mode == tui.TerminalColorModeTrueColor &&
+	versionOnly := version
+	if in.microPiUI {
+		versionOnly = themeFg(theme.Text, "v"+pigversion.MicroPiVersion)
+		version = tui.ChalkBold(themeFg(theme.Accent, "µPi")) + " " + versionOnly
+	}
+	drawHead := in.halfBlock && (mode == tui.TerminalColorModeTrueColor || (in.microPiUI && mode == tui.TerminalColorMode256)) &&
 		width-2 >= piglogin.HeadCells+1+widthx.VisibleWidth(version)
 	withLogo := func(hints string) string {
 		switch {
@@ -151,7 +157,13 @@ func drawBuiltInHeader(in builtInHeaderKey, bindings *tui.TUIKeybindingsManager,
 			return version + "\n" + hints
 		case !in.halfBlock:
 			// interactive-mode.ts:1003: a terminal that cannot render the logo gets the wordmark and the version, with the hints below.
+			if in.microPiUI {
+				return piglogin.MicroPiTextMark(mode) + " " + versionOnly + "\n" + hints
+			}
 			return piWordmark(mode) + " " + version + "\n" + hints
+		}
+		if in.microPiUI {
+			return piglogin.MicroPiTextMark(mode) + " " + versionOnly + "\n" + strings.Repeat(" ", piglogin.MicroPiTextMarkWidth) + " " + hints
 		}
 		return piglogin.TextMark(variant, mode) + " " + version + "\n" + strings.Repeat(" ", piglogin.TextMarkWidth) + " " + hints
 	}
@@ -204,12 +216,26 @@ func drawBuiltInHeader(in builtInHeaderKey, bindings *tui.TUIKeybindingsManager,
 			resources = " and loaded resources"
 		}
 		instructions = withLogo(instructions) + "\n" + themeFg(theme.Dim, "Press "+key("app.tools.expand")+" to show full startup help"+resources+".")
+		if in.microPiUI {
+			workflowsLine := themeFg(theme.Accent, "/goal") + themeFg(theme.Dim, " · ") +
+				themeFg(theme.Accent, "/teamwork") + themeFg(theme.Dim, " · ") +
+				themeFg(theme.Accent, "/swarm") + themeFg(theme.Dim, " · ") +
+				themeFg(theme.Accent, "/hydra") + themeFg(theme.Dim, " · ") +
+				themeFg(theme.Accent, "/plan") + themeFg(theme.Dim, " · ") +
+				themeFg(theme.Accent, "//") + themeFg(theme.Muted, " all cmds") + themeFg(theme.Dim, " · ") +
+				themeFg(theme.Accent, "alt+a") + themeFg(theme.Muted, " activity")
+			instructions += "\n" + workflowsLine
+		}
 	}
 	// pig divergence (D2): self-help names PiG rather than the separate Pi executable.
 	// pig additive (D92): without the docs bundle there are no docs to look up.
-	onboarding := themeFg(theme.Dim, "PiG can explain its own features and look up its docs. Ask it how to use or extend PiG.")
+	brandName := "PiG"
+	if in.microPiUI {
+		brandName = "µPi"
+	}
+	onboarding := themeFg(theme.Dim, brandName+" can explain its own features and look up its docs. Ask it how to use or extend "+brandName+".")
 	if pigstrip.Has(pigstrip.ListFeatures, pigstrip.Docs) {
-		onboarding = themeFg(theme.Dim, "PiG can explain its own features. Ask it how to use or extend PiG.")
+		onboarding = themeFg(theme.Dim, brandName+" can explain its own features. Ask it how to use or extend "+brandName+".")
 	}
 	text := instructions + "\n\n" + onboarding
 	if !drawHead {
@@ -217,12 +243,20 @@ func drawBuiltInHeader(in builtInHeaderKey, bindings *tui.TUIKeybindingsManager,
 		// stands in for it there.
 		area := builtInHeaderLogoArea{}
 		if in.halfBlock {
-			area = builtInHeaderLogoArea{visible: true, column: 1, columns: piglogin.TextMarkWidth, rows: 1}
+			cols := piglogin.TextMarkWidth
+			if in.microPiUI {
+				cols = piglogin.MicroPiTextMarkWidth
+			}
+			area = builtInHeaderLogoArea{visible: true, column: 1, columns: cols, rows: 1}
 		}
 		return tui.NewPaddedText(text, 1, 0, nil).Render(width), &area
 	}
 	area := builtInHeaderLogoArea{visible: true, column: 1, columns: piglogin.HeadCells, rows: piglogin.HeadRows}
-	return headBesideText(piglogin.HeadLines(variant, mode), text, width), &area
+	headLines := piglogin.HeadLines(variant, mode)
+	if in.microPiUI {
+		headLines = piglogin.MicroPiHeadLines(mode)
+	}
+	return headBesideText(headLines, text, width), &area
 }
 
 // piWordmark is the text fallback for the logo in a terminal color mode (pi-logo.ts piWordmark).

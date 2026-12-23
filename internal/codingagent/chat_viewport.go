@@ -7,6 +7,7 @@ import "github.com/MichaelKinsy/PiG/tui"
 // Scrollbar "" takes upstream's "auto" default; nil styles take the ScrollView
 // defaults.
 type ChatViewportOptions struct {
+	TopBar              tui.Component
 	Document            tui.Component
 	PendingMessages     tui.Component
 	Status              tui.Component
@@ -57,11 +58,16 @@ func CreateChatViewport(options ChatViewportOptions) ChatViewport {
 	}
 	dockChildren = append(dockChildren, shrinking(options.Footer, 0))
 	dock := tui.NewVStack(dockChildren, tui.StackOptions{})
+	rootChildren := make([]tui.StackEntry, 0, 3)
+	if options.TopBar != nil {
+		rootChildren = append(rootChildren, tui.StackEntry{Component: options.TopBar, Grow: new(0), Shrink: new(0), MinSize: new(1)})
+	}
+	rootChildren = append(rootChildren,
+		tui.StackEntry{Component: transcript, Basis: new(0), Grow: new(1), Shrink: new(1), MinSize: new(1)},
+		tui.StackEntry{Component: dock, Grow: new(0), Shrink: new(1), MinSize: new(1)},
+	)
 	return ChatViewport{
 		Transcript: transcript,
-		Root: tui.NewVStack([]tui.StackEntry{
-			{Component: transcript, Basis: new(0), Grow: new(1), Shrink: new(1), MinSize: new(1)},
-			{Component: dock, Grow: new(0), Shrink: new(1), MinSize: new(1)},
-		}, tui.StackOptions{}),
+		Root:       tui.NewVStack(rootChildren, tui.StackOptions{}),
 	}
 }

@@ -445,6 +445,182 @@ theorem checkCaseInsensitiveReadOnly_blocks_duplicates
     Nat.not_le_of_gt hdup
   simp [hle]
 
+-- =========================================================================
+-- 8. Nested Modal Abort Stack Unwinding (upi_deck.go / session_selectors.go)
+-- =========================================================================
+
+structure ModalStackState where
+  depth : Nat
+  unwinding : Bool
+  pendingTab : Option String
+  deriving DecidableEq, Repr
+
+def beginModal (s : ModalStackState) : ModalStackState :=
+  { s with depth := s.depth + 1 }
+
+/-- Requesting a tab while modals are open (or unwinding) never fires re-entrantly;
+it marks unwinding and records the latest target tab. -/
+def requestTab (s : ModalStackState) (tab : String) : ModalStackState × Option String :=
+  if s.depth > 0 || s.unwinding then
+    ({ s with unwinding := true, pendingTab := some tab }, none)
+  else
+    (s, some tab)
+
+/-- Exiting a modal pops one frame; pendingTab is dispatched iff depth reaches 0. -/
+def endModal (s : ModalStackState) : ModalStackState × Option String :=
+  let newDepth := s.depth - 1
+  if newDepth == 0 then
+    ({ depth := 0, unwinding := false, pendingTab := none }, s.pendingTab)
+  else
+    ({ s with depth := newDepth }, none)
+
+theorem requestTab_nested_never_fires_reentrantly (s : ModalStackState) (tab : String)
+    (h : s.depth > 0) :
+    (requestTab s tab).2 = none ∧ (requestTab s tab).1.unwinding = true ∧
+    (requestTab s tab).1.pendingTab = some tab := by
+  unfold requestTab
+  have hcond : (s.depth > 0 || s.unwinding) = true := by simp [h]
+  simp [hcond]
+
+theorem endModal_nonempty_never_fires_pending (s : ModalStackState) (h : s.depth ≥ 2) :
+    (endModal s).2 = none ∧ (endModal s).1.depth = s.depth - 1 := by
+  unfold endModal
+  have hne : (s.depth - 1 == 0) = false := by
+    simp
+    omega
+  simp [hne]
+
+theorem endModal_last_frame_clears_and_dispatches (s : ModalStackState) (h : s.depth = 1) :
+    (endModal s).1 = { depth := 0, unwinding := false, pendingTab := none } ∧
+    (endModal s).2 = s.pendingTab := by
+  unfold endModal
+  simp [h]
+
+-- =========================================================================
+-- 9. Hydra Workflow Mode Lifecycle & Tool/Critic Guards (hydra.go / state.go)
+-- =========================================================================
+
+inductive WorkflowMode where
+  | idle | grill | plan | goal | teamwork | swarm | hydra | autoresearch
+  deriving DecidableEq, Repr
+
+def modeDisablesUpdateSteps : WorkflowMode → Bool
+  | .plan | .goal | .teamwork | .swarm | .autoresearch => true
+  | .idle | .grill | .hydra => false
+
+def isDeepCriticExemptMode : WorkflowMode → Bool
+  | .goal | .swarm | .teamwork | .autoresearch | .hydra => true
+  | .idle | .grill | .plan => false
+
+structure HydraControllerState where
+  activeMode : WorkflowMode
+  hydraPeers : Nat
+  autoresearchPlanning : Bool
+  deriving DecidableEq, Repr
+
+def deactivateOtherModes (s : HydraControllerState) (keep : WorkflowMode) : HydraControllerState :=
+  let s1 := if keep != .autoresearch then { s with autoresearchPlanning := false } else s
+  if s1.activeMode == .idle || s1.activeMode == keep then
+    s1
+  else if s1.activeMode == .hydra then
+    { s1 with activeMode := .idle, hydraPeers := 0 }
+  else
+    { s1 with activeMode := .idle }
+
+theorem hydra_keeps_update_steps :
+    modeDisablesUpdateSteps .hydra = false := rfl
+
+theorem hydra_exempt_from_deep_critic :
+    isDeepCriticExemptMode .hydra = true := rfl
+
+theorem deactivateOtherModes_clears_hydra_on_switch (s : HydraControllerState)
+    (keep : WorkflowMode) (hact : s.activeMode = .hydra) (hne : keep ≠ .hydra) :
+    (deactivateOtherModes s keep).activeMode = .idle ∧
+    (deactivateOtherModes s keep).hydraPeers = 0 := by
+  unfold deactivateOtherModes
+  cases keep <;> simp_all
+
+theorem deactivateOtherModes_clears_autoresearch_planning (s : HydraControllerState)
+    (keep : WorkflowMode) (hne : keep ≠ .autoresearch) :
+    (deactivateOtherModes s keep).autoresearchPlanning = false := by
+  unfold deactivateOtherModes
+  have h1 : (keep != WorkflowMode.autoresearch) = true := by
+    simp [bne_iff_ne, hne]
+  simp only [h1, ↓reduceIte]
+  split
+  · rfl
+  · split <;> rfl
+
+-- =========================================================================
+-- 10. Hub Grid Pagination & Height Bounds (job_hub_grid.go)
+-- =========================================================================
+
+def gridPageStart (selected capacity : Nat) : Nat :=
+  if capacity == 0 then 0 else (selected / capacity) * capacity
+
+def gridBodyHeight (rows : Nat) : Nat :=
+  max 1 (rows - 5)
+
+theorem gridPageStart_contains_selected (selected capacity : Nat) (hcap : capacity > 0) :
+    gridPageStart selected capacity ≤ selected ∧
+    selected < gridPageStart selected capacity + capacity := by
+  unfold gridPageStart
+  have hne : (capacity == 0) = false := by simp; omega
+  simp only [hne, Bool.false_eq_true, ↓reduceIte]
+  constructor
+  · exact Nat.div_mul_le_self selected capacity
+  · have hmod := Nat.mod_lt selected hcap
+    have hdiv := Nat.div_add_mod selected capacity
+    rw [Nat.mul_comm] at hdiv
+    omega
+
+theorem gridBodyHeight_fits_chrome (rows : Nat) (h : rows ≥ 6) :
+    gridBodyHeight rows + 5 = rows := by
+  unfold gridBodyHeight
+  omega
+
+-- =========================================================================
+-- 11. Deep Before-Settle Post-Turn Cleanup (coding/workflows/deep.go)
+-- =========================================================================
+
+structure DeepSettleState where
+  disposed : Bool
+  deepReasoning : Bool
+  deepSingleShot : Bool
+  deepPhaseActive : Bool
+  deepCriticDone : Bool
+  deriving DecidableEq, Repr
+
+/-- Post-turn cleanup executed by `onDeepBeforeSettle` on every non-refining exit
+(aborted/error turn, exempt workflow, passed critic, or mode-switch during critic). -/
+def deepPostTurnCleanup (s : DeepSettleState) : DeepSettleState :=
+  if !s.disposed && s.deepReasoning then
+    if s.deepSingleShot then
+      { s with deepReasoning := false, deepSingleShot := false, deepPhaseActive := false, deepCriticDone := false }
+    else
+      { s with deepPhaseActive := false, deepCriticDone := false }
+  else
+    s
+
+/-- Whenever a non-disposed active deep session finishes a non-refining turn,
+both `deepPhaseActive` and `deepCriticDone` are always cleared. -/
+theorem deepPostTurnCleanup_clears_phase_and_critic (s : DeepSettleState)
+    (hnd : s.disposed = false) (ha : s.deepReasoning = true) :
+    (deepPostTurnCleanup s).deepPhaseActive = false ∧
+    (deepPostTurnCleanup s).deepCriticDone = false := by
+  unfold deepPostTurnCleanup
+  simp [hnd, ha]
+  split <;> simp
+
+/-- Single-shot `/deep` is always disabled after any non-refining turn (including
+aborted turns and mode-switches into `/hydra`). -/
+theorem deepPostTurnCleanup_clears_singleShot (s : DeepSettleState)
+    (hnd : s.disposed = false) (ha : s.deepReasoning = true) (hss : s.deepSingleShot = true) :
+    (deepPostTurnCleanup s).deepReasoning = false ∧
+    (deepPostTurnCleanup s).deepSingleShot = false := by
+  unfold deepPostTurnCleanup
+  simp [hnd, ha, hss]
+
 end HarnessInvariants
 
 #print axioms HarnessInvariants.endJob_silent_atomic
@@ -466,3 +642,14 @@ end HarnessInvariants
 #print axioms HarnessInvariants.publishOffline_false_zero_probes
 #print axioms HarnessInvariants.checkCaseInsensitiveReadOnly_blocks_variant
 #print axioms HarnessInvariants.checkCaseInsensitiveReadOnly_blocks_duplicates
+#print axioms HarnessInvariants.requestTab_nested_never_fires_reentrantly
+#print axioms HarnessInvariants.endModal_nonempty_never_fires_pending
+#print axioms HarnessInvariants.endModal_last_frame_clears_and_dispatches
+#print axioms HarnessInvariants.hydra_keeps_update_steps
+#print axioms HarnessInvariants.hydra_exempt_from_deep_critic
+#print axioms HarnessInvariants.deactivateOtherModes_clears_hydra_on_switch
+#print axioms HarnessInvariants.deactivateOtherModes_clears_autoresearch_planning
+#print axioms HarnessInvariants.gridPageStart_contains_selected
+#print axioms HarnessInvariants.gridBodyHeight_fits_chrome
+#print axioms HarnessInvariants.deepPostTurnCleanup_clears_phase_and_critic
+#print axioms HarnessInvariants.deepPostTurnCleanup_clears_singleShot

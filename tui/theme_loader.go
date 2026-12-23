@@ -39,12 +39,17 @@ import (
 	"github.com/MichaelKinsy/PiG/internal/text"
 )
 
-//go:embed theme_dark.json theme_light.json
+//go:embed theme_dark.json theme_light.json theme_upi-dark.json
 var builtinThemes embed.FS
 
-// LoadBuiltinTheme returns a built-in theme by name ("dark" or "light") in the terminal's color mode.
+// LoadBuiltinTheme returns a built-in theme by name ("dark", "light", or "upi-dark") in the terminal's color mode.
 func LoadBuiltinTheme(name string) (*Theme, error) {
 	return loadBuiltinThemeWithMode(name, GetTerminalColorMode())
+}
+
+// LoadBuiltinThemeWithMode returns a built-in theme by name resolved for mode.
+func LoadBuiltinThemeWithMode(name string, mode TerminalColorMode) (*Theme, error) {
+	return loadBuiltinThemeWithMode(name, mode)
 }
 
 // loadBuiltinThemeWithMode resolves a built-in theme in mode. The package-level built-ins use truecolor so that package initialization does not detect terminal capabilities, which can run a tmux probe; activation converts them to the terminal's mode (storeActiveTheme), as upstream creates a theme when it is set.

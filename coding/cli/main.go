@@ -688,6 +688,8 @@ func reportExtensionSDKStageFailure(stderr io.Writer, err error) {
 type MainOptions struct {
 	// ExtensionFactories are the compiled-in extensions an embedding program adds after the built-in ones (main.ts:575). Only the program's own main passes them (docs/specs/extension-factory-trust.md).
 	ExtensionFactories []extension.InlineExtension
+	// MicroPiUI enables µPi's Obsidian & Gold TUIOS Deck interface, default upi-dark theme, and µPi branding.
+	MicroPiUI bool
 }
 
 // processCwd is process.cwd(). It is a variable so that a test can make the working directory fail the way Pi's deleted-cwd.test.ts
@@ -703,6 +705,9 @@ func Main(args []string, options *MainOptions) {
 	procpolicy.Apply()
 	// Upstream's theme.bold, italic, underline, inverse and strikethrough are chalk calls: they draw only when chalk's stdout color level is above zero.
 	tui.SetChalkModifiers(chalkStdoutColor())
+	if options != nil && options.MicroPiUI {
+		tui.SetAppTitle("µPi")
+	}
 	// The pig command serves the test-only test-faux provider under PIG_TEST_FAUX=1; an embedder that leaves the call out does not link it.
 	coding.EnableTestFauxProvider()
 	// Every command of pig may load an extension, whose views the host then builds: a session's host, a renderer of a host without a UI bridge, preview-login, validation.
@@ -1625,6 +1630,7 @@ func Main(args []string, options *MainOptions) {
 		InitialImages:          initialImages,
 		InitialMessages:        extraMessages,
 		AppVersion:             UpstreamPackageVersion,
+		MicroPiUI:              options != nil && options.MicroPiUI,
 		// A frame comes due between the stream's wake-ups; the runtime's timer would draw it up to a millisecond late (codingagent kernelFrameTimer).
 		KernelFrameDeadline: true,
 		// pig additive (D91): a Piglet Binary's fused frontend member.

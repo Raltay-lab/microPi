@@ -391,8 +391,9 @@ func mustLoadBuiltinTheme(name string) *Theme {
 // Each built-in theme is resolved on its first use, as theme.ts loadTheme creates only the theme it selects from getBuiltinThemes' JSON;
 // resolving them in package initialization, or both when one is selected, would parse theme colors nothing reads.
 var (
-	builtinDarkTheme  = sync.OnceValue(func() *Theme { return mustLoadBuiltinTheme("dark") })
-	builtinLightTheme = sync.OnceValue(func() *Theme { return mustLoadBuiltinTheme("light") })
+	builtinDarkTheme    = sync.OnceValue(func() *Theme { return mustLoadBuiltinTheme("dark") })
+	builtinLightTheme   = sync.OnceValue(func() *Theme { return mustLoadBuiltinTheme("light") })
+	builtinUpiDarkTheme = sync.OnceValue(func() *Theme { return mustLoadBuiltinTheme("upi-dark") })
 )
 
 // activeTheme is the current theme, nil until ActiveTheme first falls back to
@@ -454,6 +455,9 @@ func setBuiltinTheme(name string, enableWatcher bool) {
 	case "dark":
 		storeActiveTheme(builtinDarkTheme())
 		noteSelectedTheme("dark", enableWatcher)
+	case "upi-dark":
+		storeActiveTheme(builtinUpiDarkTheme())
+		noteSelectedTheme("upi-dark", enableWatcher)
 	default:
 		// The system theme is generated from the terminal's current colors each time it is selected.
 		storeActiveTheme(createSystemTheme(currentColorMode()))
@@ -493,7 +497,11 @@ func SetThemeByNameChecked(name string, enableWatcher ...bool) error {
 			noteSelectedTheme(name, watch && name != SystemThemeName)
 			return nil
 		}
-	} else if name == "dark" || name == "light" || name == SystemThemeName {
+		if name == "upi-dark" {
+			setBuiltinTheme(name, watch)
+			return nil
+		}
+	} else if name == "dark" || name == "light" || name == "upi-dark" || name == SystemThemeName {
 		setBuiltinTheme(name, watch && name != SystemThemeName)
 		return nil
 	}

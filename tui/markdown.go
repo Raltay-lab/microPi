@@ -919,8 +919,38 @@ func (m *Markdown) renderCodeBlock(lang string, lines []string) []string {
 	if theme.CodeBlockIndent != nil {
 		indent = *theme.CodeBlockIndent
 	}
-	out := []string{theme.CodeBlockBorder("```" + lang)}
 	text := strings.Join(lines, "\n")
+	active := ActiveTheme()
+	if m.theme == nil && active != nil && active.Name == "upi-dark" {
+		bg := active.GetBgAnsi("toolPendingBg")
+		bar := active.Fg("mdCodeBlockBorder", "▎")
+		styleCodeRow := func(content string) string {
+			if bg == "" {
+				return bar + " " + content
+			}
+			// Re-apply the code-block background after inner SGR resets so syntax highlighting stays on one solid band.
+			reBg := strings.ReplaceAll(content, "\x1b[0m", "\x1b[0m"+bg)
+			reBg = strings.ReplaceAll(reBg, "\x1b[m", "\x1b[m"+bg)
+			reBg = strings.ReplaceAll(reBg, SGRBgReset, SGRBgReset+bg)
+			return bg + bar + bg + " " + reBg + SGRBgReset + SGRFgReset
+		}
+		headerLabel := lang
+		if headerLabel == "" {
+			headerLabel = "code"
+		}
+		out := []string{styleCodeRow(ChalkBold(active.Fg("mdCodeBlockBorder", headerLabel)))}
+		if theme.HighlightCode != nil {
+			for _, line := range m.highlightCode(theme.HighlightCode, lang, text) {
+				out = append(out, styleCodeRow(line))
+			}
+		} else {
+			for line := range strings.SplitSeq(text, "\n") {
+				out = append(out, styleCodeRow(theme.CodeBlock(line)))
+			}
+		}
+		return out
+	}
+	out := []string{theme.CodeBlockBorder("```" + lang)}
 	if theme.HighlightCode != nil {
 		for _, line := range m.highlightCode(theme.HighlightCode, lang, text) {
 			out = append(out, indent+line)

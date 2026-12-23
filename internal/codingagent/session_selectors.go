@@ -171,22 +171,31 @@ func (m *InteractiveMode) takeEditorSlot(component tui.Component) {
 }
 
 func (m *InteractiveMode) runModelSelectorInput(ctx context.Context, ms *tui.ModelSelectorComponent) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	m.tuiInst.Render()
 	inputCh, releaseInput := m.acquireModalInputChannel()
 	defer releaseInput()
 	for !ms.Done() {
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return "", false
 		}
 		select {
 		case <-ctx.Done():
+			return "", false
+		case <-m.currentUpiModalAbortCh():
 			return "", false
 		case err := <-m.inputErrCh:
 			m.inputLoopErr = err
 			return "", false
 		case task := <-m.uiTaskCh:
 			task()
-		case buf := <-inputCh:
+		case <-m.renderWakeCh:
+			m.runScheduledRender()
+		case buf, ok := <-inputCh:
+			if !ok {
+				return "", false
+			}
 			for _, chunk := range m.modalInputChunks(ms, []string{string(buf)}) {
 				ms.HandleInput(chunk)
 				if ms.Done() {
@@ -203,6 +212,8 @@ func (m *InteractiveMode) runModelSelectorInput(ctx context.Context, ms *tui.Mod
 }
 
 func (m *InteractiveMode) runModalTreeSelector(ts *tui.TreeSelectorComponent, opts tui.OverlayOptions) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	h := m.tuiInst.ShowOverlay(ts, opts)
 	defer h.Close()
 	m.tuiInst.Render()
@@ -246,6 +257,8 @@ func (m *InteractiveMode) runEditorSlotSelectSubmenu(sel *tui.SelectSubmenuCompo
 // runEditorSlotComponent shows component in the editor slot and feeds it
 // input until done reports true. It returns false when input fails first.
 func (m *InteractiveMode) runEditorSlotComponent(component tui.Component, handleInput func(string), done func() bool) bool {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	m.takeEditorSlot(component)
 	m.tuiInst.Render()
 
@@ -278,6 +291,8 @@ func (m *InteractiveMode) runEditorSlotCustom(component interface {
 	tui.Component
 	HandleInput(data string)
 }, renderNotify <-chan struct{}, tasks <-chan func(), done <-chan struct{}) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	m.takeEditorSlot(component)
 	m.tuiInst.Render()
 	defer func() {
@@ -287,11 +302,13 @@ func (m *InteractiveMode) runEditorSlotCustom(component interface {
 	inputCh, releaseInput := m.acquireModalInputChannel()
 	defer releaseInput()
 	for {
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return
 		}
 		select {
 		case <-m.modalContextDone():
+			return
+		case <-m.currentUpiModalAbortCh():
 			return
 		case err := <-m.inputErrCh:
 			m.inputLoopErr = err
@@ -429,6 +446,8 @@ func (m *InteractiveMode) runEditorSlotExtensionSelector(sel *tui.ExtensionSelec
 
 // runEditorSlotExtensionSelectorAs runs sel with view, a component that draws it, in the editor slot.
 func (m *InteractiveMode) runEditorSlotExtensionSelectorAs(sel *tui.ExtensionSelectorComponent, view tui.Component) (int, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	if m.layout == nil {
 		return -1, false
 	}
@@ -468,6 +487,8 @@ func (m *InteractiveMode) runEditorSlotExtensionSelectorAs(sel *tui.ExtensionSel
 // Uses the modal input channel to avoid racing with the main input
 // goroutine for stdin reads (same pattern as runEditorSlotTreeSelector).
 func (m *InteractiveMode) runEditorSlotExtensionEditor(ed *ExtensionEditorComponent, result func() (value string, done, cancelled bool)) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	ed.SetExternalEditor(func(command, content string, apply func(string), report func(string)) {
 		m.openExternalEditorBuffer(m.runCtx, command, content, apply, report)
 	})
@@ -492,7 +513,7 @@ func (m *InteractiveMode) runEditorSlotExtensionEditor(ed *ExtensionEditorCompon
 		if _, done, _ := result(); done {
 			break
 		}
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return "", false
 		}
 		select {
@@ -500,6 +521,8 @@ func (m *InteractiveMode) runEditorSlotExtensionEditor(ed *ExtensionEditorCompon
 			m.inputLoopErr = err
 			return "", false
 		case <-ctx.Done():
+			return "", false
+		case <-m.currentUpiModalAbortCh():
 			return "", false
 		case fn := <-m.uiTaskCh:
 			fn()
@@ -525,6 +548,8 @@ func (m *InteractiveMode) runEditorSlotExtensionEditor(ed *ExtensionEditorCompon
 
 // runEditorSlotUserMessageSelector shows the fork picker in the editor slot and returns the selected entry ID.
 func (m *InteractiveMode) runEditorSlotUserMessageSelector(items []tui.UserMessageItem) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	var selectedID string
 	var done, cancelled atomic.Bool
 	sel := tui.NewUserMessageSelectorComponent(items,
@@ -581,6 +606,8 @@ func (o *sessionSelectorOutcome) onCancel()                   { o.cancelled = tr
 func (o *sessionSelectorOutcome) finished() bool              { return o.selected || o.cancelled }
 
 func (m *InteractiveMode) runEditorSlotSessionSelector(sel *SessionSelectorComponent, outcome *sessionSelectorOutcome) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	defer sel.close()
 	sel.drainLoadUpdates()
 	if m.layout == nil {
@@ -598,11 +625,13 @@ func (m *InteractiveMode) runEditorSlotSessionSelector(sel *SessionSelectorCompo
 	defer releaseInput()
 	finished := func() bool { return outcome.finished() || sel.operationError != nil }
 	for !finished() {
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return "", false
 		}
 		select {
 		case <-m.modalContextDone():
+			return "", false
+		case <-m.currentUpiModalAbortCh():
 			return "", false
 		case err := <-m.inputErrCh:
 			m.inputLoopErr = err
@@ -640,6 +669,8 @@ func (m *InteractiveMode) runEditorSlotSessionSelector(sel *SessionSelectorCompo
 }
 
 func (m *InteractiveMode) runEditorSlotTreeSelector(ts *tui.TreeSelectorComponent) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	if m.layout == nil {
 		// Fallback: overlay (shouldn't happen in normal flow).
 		return m.runModalTreeSelector(ts, tui.OverlayOptions{
@@ -973,6 +1004,8 @@ type scopedModelsRefresh struct {
 
 // runModalScopedModels applies selection changes to the available session scope and persists configured IDs only on save.
 func (m *InteractiveMode) runModalScopedModels(sl *tui.ScopedModelsList, refresh <-chan scopedModelsRefresh, selection *scopedModelsSelection) tui.ScopedModelsResult {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	m.takeEditorSlot(sl)
 	m.tuiInst.Render()
 
@@ -984,11 +1017,13 @@ func (m *InteractiveMode) runModalScopedModels(sl *tui.ScopedModelsList, refresh
 	defer releaseInput()
 
 	for !sl.Done() {
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return tui.ScopedModelsResult{Cancelled: true}
 		}
 		select {
 		case <-m.modalContextDone():
+			return tui.ScopedModelsResult{Cancelled: true}
+		case <-m.currentUpiModalAbortCh():
 			return tui.ScopedModelsResult{Cancelled: true}
 		case err := <-m.inputErrCh:
 			m.inputLoopErr = err
@@ -1042,6 +1077,8 @@ func scopedModelIDsEqual(a, b []string) bool {
 // picker and blocks until the user selects a provider or cancels.
 // Mirrors upstream showOAuthSelector pattern (interactive-mode.ts:2452).
 func (m *InteractiveMode) runEditorSlotOAuthSelector(sel *tui.OAuthSelectorComponent) (string, bool) {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	if m.layout == nil {
 		return "", false
 	}
@@ -1098,6 +1135,8 @@ func (m *InteractiveMode) runEditorSlotLoginDialog(dlg *tui.LoginDialogComponent
 // or cancels it; either way the dialog returns (interactive-mode.ts:6243-6276 showAuthSelect). Closing ended returns
 // false without marking the dialog cancelled.
 func (m *InteractiveMode) runEditorSlotLoginDialogPrompts(dlg *tui.LoginDialogComponent, renderNotify <-chan struct{}, selects <-chan authPromptRequest, ended <-chan struct{}) bool {
+	endModal := m.beginUpiModalScope()
+	defer endModal()
 	if m.layout == nil {
 		return false
 	}
@@ -1123,11 +1162,13 @@ func (m *InteractiveMode) runEditorSlotLoginDialogPrompts(dlg *tui.LoginDialogCo
 		m.tuiInst.SetFocus(dlg)
 	}
 	for !dlg.Done() {
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return false
 		}
 		select {
 		case <-m.modalContextDone():
+			return false
+		case <-m.currentUpiModalAbortCh():
 			return false
 		case err := <-m.inputErrCh:
 			m.inputLoopErr = err

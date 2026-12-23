@@ -317,6 +317,14 @@ func (s *FooterComponent) Render(width int) []string {
 	return renderFooter(s.footerDataLocked(totals, routed, snap), width)
 }
 
+// upiFooterData returns a consistent snapshot of the footer's live telemetry for µPi's Deck HUD.
+func (s *FooterComponent) upiFooterData() footerData {
+	totals, routed, snap := s.footerSources()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.footerDataLocked(totals, routed, snap)
+}
+
 // footerSources reads the usage totals and the routed model, which may take
 // the session's locks, without holding s.mu.
 func (s *FooterComponent) footerSources() (footerUsageTotals, *RoutedModelSelection, footerSnapshot) {

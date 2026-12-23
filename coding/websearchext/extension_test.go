@@ -3,6 +3,7 @@ package websearchext
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -197,10 +198,38 @@ func TestEnrichStopsEarlyAtThreeAndCleansUp(t *testing.T) {
 	}
 }
 
-// µPi: guards opt-in registration via builtin:websearch extension (absent when unconfigured, active when MICROPI_SEARXNG_URL is set).
+// µPi: guards zero-config registration via builtin:websearch extension (active by default with web_search + web_fetch, disabled via MICROPI_WEB_SEARCH=0, SearXNG override when MICROPI_SEARXNG_URL is set).
 func TestExtensionOptInRegistration(t *testing.T) {
-	t.Run("disabled when unconfigured", func(t *testing.T) {
+	t.Run("zero-config active when unconfigured", func(t *testing.T) {
 		t.Setenv(EndpointEnvVar, "")
+		t.Setenv(DisableEnvVar, "")
+		dir := t.TempDir()
+		services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{
+			CWD:      dir,
+			AgentDir: dir,
+			ResourceLoaderOptions: &coding.DefaultResourceLoaderOptions{
+				ExtensionFactories:       []extension.InlineExtension{InlineExtension()},
+				AdditionalExtensionPaths: []string{"builtin:" + ExtensionName},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateAgentSessionServices: %v", err)
+		}
+		defer services.Close()
+		res, err := coding.CreateAgentSessionFromServices(coding.CreateAgentSessionFromServicesOptions{Services: services})
+		if err != nil {
+			t.Fatalf("CreateAgentSessionFromServices: %v", err)
+		}
+		defer res.Session.Dispose()
+		tools := res.Session.ActiveToolNames()
+		if !slices.Contains(tools, ToolName) || !slices.Contains(tools, FetchToolName) {
+			t.Fatalf("expected %q and %q active by default (zero-config), got %v", ToolName, FetchToolName, tools)
+		}
+	})
+
+	t.Run("disabled when MICROPI_WEB_SEARCH=0", func(t *testing.T) {
+		t.Setenv(EndpointEnvVar, "")
+		t.Setenv(DisableEnvVar, "0")
 		dir := t.TempDir()
 		services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{
 			CWD:      dir,
@@ -220,12 +249,13 @@ func TestExtensionOptInRegistration(t *testing.T) {
 		}
 		defer res.Session.Dispose()
 		if slices.Contains(res.Session.ActiveToolNames(), ToolName) {
-			t.Fatalf("expected %q absent when unconfigured, got %v", ToolName, res.Session.ActiveToolNames())
+			t.Fatalf("expected %q absent when MICROPI_WEB_SEARCH=0, got %v", ToolName, res.Session.ActiveToolNames())
 		}
 	})
 
 	t.Run("active when MICROPI_SEARXNG_URL is set", func(t *testing.T) {
 		t.Setenv(EndpointEnvVar, "http://127.0.0.1:8080")
+		t.Setenv(DisableEnvVar, "")
 		dir := t.TempDir()
 		services, err := coding.CreateAgentSessionServices(coding.CreateAgentSessionServicesOptions{
 			CWD:      dir,
@@ -387,4 +417,330 @@ func TestExtractHTMLTextExport(t *testing.T) {
 	if got := ExtractHTMLText(strings.NewReader(doc), -5); got != "" {
 		t.Fatalf("ExtractHTMLText(limit=-5) = %q, want empty", got)
 	}
+}
+
+func TestDuckDuckGoHTMLParsingAndWebFetchSnippets(t *testing.T) {
+	sampleDDG := `<html><body>
+		<div class="result">
+			<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fscience.nasa.gov%2Fmission%2Fvoyager%2F">Voyager Mission</a>
+			<a class="result__snippet">Voyager 2 launched August 20, 1977.</a>
+		</div>
+	</body></html>`
+	hits, err := parseDuckDuckGoHTML(strings.NewReader(sampleDDG))
+	if err != nil {
+		t.Fatalf("parseDuckDuckGoHTML: %v", err)
+	}
+	if len(hits) != 1 || hits[0].URL != "https://science.nasa.gov/mission/voyager/" || !strings.Contains(hits[0].Content, "August 20, 1977") {
+		t.Fatalf("unexpected DDG hits: %+v", hits)
+	}
+
+	pages := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+			Body: io.NopCloser(strings.NewReader(`<html><body>
+				<nav>Home About Contact</nav>
+				<p>Unrelated boilerplate about cookie policies and legal notices.</p>
+				<p>Voyager 2 launched on August 20, 1977 from Cape Canaveral, 16 days before Voyager 1.</p>
+				<p>Another unrelated paragraph about newsletter subscriptions.</p>
+			</body></html>`)),
+		}, nil
+	})}
+	client := NewClient("", nil, pages)
+	rawArgs, _ := json.Marshal(map[string]any{
+		"url":       "https://science.nasa.gov/mission/voyager/",
+		"query":     "Voyager 2 launch date",
+		"max_chars": 400,
+	})
+	res, err := client.ExecuteFetch(context.Background(), rawArgs)
+	if err != nil {
+		t.Fatalf("ExecuteFetch: %v", err)
+	}
+	var payload struct {
+		URL     string `json:"url"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal([]byte(res.Content[0].(ai.TextContent).Text), &payload); err != nil {
+		t.Fatalf("unmarshal ExecuteFetch: %v", err)
+	}
+	if !strings.Contains(payload.Content, "August 20, 1977") {
+		t.Fatalf("expected relevant passage in web_fetch output, got: %q", payload.Content)
+	}
+	if strings.Contains(payload.Content, "Home About Contact") {
+		t.Fatalf("expected nav boilerplate stripped, got: %q", payload.Content)
+	}
+}
+
+func TestTrackCSecurityAndParsingRegressions(t *testing.T) {
+	t.Run("SSRF newly blocked IP prefixes", func(t *testing.T) {
+		for _, ip := range []string{
+			"0.0.0.0",
+			"0.1.2.3",
+			"240.0.0.1",
+			"255.255.255.254",
+			"192.0.2.1",
+			"198.51.100.42",
+			"203.0.113.7",
+			"2001:db8::1",
+		} {
+			if publicIP(netip.MustParseAddr(ip)) {
+				t.Errorf("expected %s to be blocked by publicIP", ip)
+			}
+		}
+	})
+
+	t.Run("HTTPS to HTTP redirect downgrade blocked", func(t *testing.T) {
+		origReq, _ := http.NewRequest(http.MethodGet, "https://example.com/start", nil)
+		downReq, _ := http.NewRequest(http.MethodGet, "http://example.com/downgrade", nil)
+		if err := defaultPublicPages.CheckRedirect(downReq, []*http.Request{origReq}); err == nil {
+			t.Fatal("expected HTTPS->HTTP redirect to be rejected")
+		}
+		httpsReq, _ := http.NewRequest(http.MethodGet, "https://example.com/next", nil)
+		if err := defaultPublicPages.CheckRedirect(httpsReq, []*http.Request{origReq}); err != nil {
+			t.Fatalf("expected HTTPS->HTTPS redirect to be allowed, got: %v", err)
+		}
+		// Multi-hop http -> https -> http downgrade must also be rejected.
+		httpStart, _ := http.NewRequest(http.MethodGet, "http://example.com/start", nil)
+		if err := defaultPublicPages.CheckRedirect(downReq, []*http.Request{httpStart, origReq}); err == nil {
+			t.Fatal("expected http->https->http redirect downgrade to be rejected on defaultPublicPages")
+		}
+		if err := defaultFetchPublicPages.CheckRedirect(downReq, []*http.Request{httpStart, origReq}); err == nil {
+			t.Fatal("expected http->https->http redirect downgrade to be rejected on defaultFetchPublicPages")
+		}
+	})
+
+	t.Run("separate fetch/search public HTTP transport defaults", func(t *testing.T) {
+		c := NewClient("", nil, nil)
+		if c.pagesHTTP != defaultPublicPages {
+			t.Fatal("expected default pagesHTTP to be defaultPublicPages")
+		}
+		if c.fetchPublicHTTP() != defaultFetchPublicPages {
+			t.Fatal("expected default fetchPublicHTTP to be defaultFetchPublicPages")
+		}
+		c2 := NewClient("", nil, defaultPublicPages)
+		if c2.fetchPublicHTTP() != defaultFetchPublicPages {
+			t.Fatal("expected NewClient with defaultPublicPages to still use defaultFetchPublicPages for fetch")
+		}
+		custom := &http.Client{}
+		c3 := NewClient("", nil, custom)
+		if c3.fetchPublicHTTP() != custom {
+			t.Fatal("expected custom pagesHTTP to be preserved for fetchPublicHTTP")
+		}
+	})
+
+	t.Run("search API HTTP client refuses redirects", func(t *testing.T) {
+		req, _ := http.NewRequest(http.MethodGet, "https://evil.example/steal", nil)
+		orig, _ := http.NewRequest(http.MethodGet, "https://api.search.brave.com/res/v1/web/search", nil)
+		if err := defaultSearchAPIHTTP.CheckRedirect(req, []*http.Request{orig}); err != http.ErrUseLastResponse {
+			t.Fatalf("expected http.ErrUseLastResponse, got: %v", err)
+		}
+	})
+
+	t.Run("extractHTMLParagraphs mismatched skip tags, head, br, inline tags", func(t *testing.T) {
+		doc := `<html><head><title>Hidden Title</title></head><body>
+			<header><nav>Top Menu</header>
+			<p><b>Go</b>lang is great<br/>Second line</p>
+		</body></html>`
+		got, err := extractHTMLParagraphs(strings.NewReader(doc))
+		if err != nil {
+			t.Fatalf("extractHTMLParagraphs unexpected error: %v", err)
+		}
+		want := "Golang is great\n\nSecond line"
+		if got != want {
+			t.Fatalf("extractHTMLParagraphs = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("HTML5 omitted </head> tag handled by both extractors", func(t *testing.T) {
+		doc := `<!doctype html><html><head><title>Hidden</title><meta charset="utf-8"><body><p>Visible paragraph</p><p>Second paragraph</p></body></html>`
+		gotParas, err := extractHTMLParagraphs(strings.NewReader(doc))
+		if err != nil {
+			t.Fatalf("extractHTMLParagraphs unexpected error: %v", err)
+		}
+		if gotParas != "Visible paragraph\n\nSecond paragraph" {
+			t.Fatalf("extractHTMLParagraphs = %q, want %q", gotParas, "Visible paragraph\n\nSecond paragraph")
+		}
+		gotText := extractHTMLText(strings.NewReader(doc), 200)
+		if gotText != "Visible paragraph Second paragraph" {
+			t.Fatalf("extractHTMLText = %q, want %q", gotText, "Visible paragraph Second paragraph")
+		}
+	})
+
+	t.Run("mid-stream HTML read error propagated by ExecuteFetch", func(t *testing.T) {
+		readErr := errors.New("simulated connection reset")
+		pages := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = pw.Write([]byte("<html><body><p>Partial content"))
+				_ = pw.CloseWithError(readErr)
+			}()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+				Body:       pr,
+			}, nil
+		})}
+		c := NewClient("", nil, pages)
+		rawArgs, _ := json.Marshal(map[string]any{"url": "https://example.com/stream"})
+		_, err := c.ExecuteFetch(context.Background(), rawArgs)
+		if err == nil || !errors.Is(err, readErr) {
+			t.Fatalf("expected ExecuteFetch to propagate mid-stream read error %v, got: %v", readErr, err)
+		}
+	})
+
+	t.Run("extractHTMLText block spacing and appendCollapsed boundary", func(t *testing.T) {
+		got := extractHTMLText(strings.NewReader("<p>Hello</p><p>World</p>"), 100)
+		if got != "Hello World" {
+			t.Fatalf("extractHTMLText block spacing = %q, want %q", got, "Hello World")
+		}
+		// "Hello" is 5 runes; limit=6 leaves room for only 1 more rune, so space+next-word cannot fit.
+		// Must stop at "Hello" rather than gluing "W" from the next text node into "HelloW".
+		clipped := extractHTMLText(strings.NewReader("<p>Hello</p><p>World</p>"), 6)
+		if clipped != "Hello" {
+			t.Fatalf("extractHTMLText boundary = %q, want %q", clipped, "Hello")
+		}
+	})
+
+	t.Run("extractRelevantPassages clipped single paragraph and newlines", func(t *testing.T) {
+		longPara := "Voyager " + strings.Repeat("a", 500)
+		out, truncated := extractRelevantPassages(longPara, "Voyager", 50)
+		if !truncated {
+			t.Fatal("expected truncated=true when single paragraph is clipped")
+		}
+		if len([]rune(out)) != 50 {
+			t.Fatalf("expected 50 runes, got %d (%q)", len([]rune(out)), out)
+		}
+
+		// CRLF normalization + single-\n fallback.
+		crlfText := "Noise line one\r\nVoyager 2 launched in 1977\r\nNoise line three"
+		out2, trunc2 := extractRelevantPassages(crlfText, "Voyager 2", 40)
+		if !trunc2 || out2 != "Voyager 2 launched in 1977" {
+			t.Fatalf("CRLF single-newline fallback = (%q, %v), want (%q, true)", out2, trunc2, "Voyager 2 launched in 1977")
+		}
+
+		// Exact separator budget: 10 + 2 + 10 == 22 should fit both without truncation.
+		twoParas := "alpha12345\n\nalpha67890"
+		out3, trunc3 := extractRelevantPassages(twoParas, "alpha", 22)
+		if trunc3 || out3 != twoParas {
+			t.Fatalf("exact separator budget = (%q, %v), want (%q, false)", out3, trunc3, twoParas)
+		}
+	})
+
+	t.Run("clampFetchMaxCharsU32", func(t *testing.T) {
+		if got := clampFetchMaxCharsU32(0, 6000, 400, 24000); got != 6000 {
+			t.Fatalf("got %d, want 6000", got)
+		}
+		if got := clampFetchMaxCharsU32(100, 6000, 400, 24000); got != 400 {
+			t.Fatalf("got %d, want 400", got)
+		}
+		if got := clampFetchMaxCharsU32(50000, 6000, 400, 24000); got != 24000 {
+			t.Fatalf("got %d, want 24000", got)
+		}
+		if got := clampFetchMaxCharsU32(1200, 6000, 400, 24000); got != 1200 {
+			t.Fatalf("got %d, want 1200", got)
+		}
+	})
+
+	t.Run("Wikipedia fallback preserves multiple hits on same host", func(t *testing.T) {
+		t.Setenv("BRAVE_API_KEY", "")
+		t.Setenv("TAVILY_API_KEY", "")
+		t.Setenv("PERPLEXITY_API_KEY", "")
+		pages := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "html.duckduckgo.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/html"}},
+					Body:       io.NopCloser(strings.NewReader("<html><body>no results</body></html>")),
+				}, nil
+			}
+			if r.URL.Host == "en.wikipedia.org" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{"query":{"search":[
+						{"title":"Go (programming language)","snippet":"Go is a language"},
+						{"title":"Go (game)","snippet":"Board game"},
+						{"title":"Go (game)","snippet":"Duplicate should dedup"},
+						{"title":"Goroutine","snippet":"Lightweight thread"},
+						{"title":"Gopher","snippet":"Mascot"}
+					]}}`)),
+				}, nil
+			}
+			t.Fatalf("unexpected host: %s", r.URL.Host)
+			return nil, nil
+		})}
+		c := NewClient("", nil, pages)
+		hits, err := c.searchAuto(context.Background(), "go language")
+		if err != nil {
+			t.Fatalf("searchAuto: %v", err)
+		}
+		if len(hits) != 4 {
+			t.Fatalf("expected 4 unique Wikipedia hits, got %d: %+v", len(hits), hits)
+		}
+	})
+
+	t.Run("searchAuto propagates wiki error when DDG returns 0 hits and does not cache empty", func(t *testing.T) {
+		t.Setenv("BRAVE_API_KEY", "")
+		t.Setenv("TAVILY_API_KEY", "")
+		t.Setenv("PERPLEXITY_API_KEY", "")
+		var calls atomic.Int32
+		pages := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if r.URL.Host == "html.duckduckgo.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/html"}},
+					Body:       io.NopCloser(strings.NewReader("<html><body></body></html>")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		})}
+		c := NewClient("", nil, pages)
+		if _, err := c.searchAuto(context.Background(), "nothing"); err == nil {
+			t.Fatal("expected error when DDG returns 0 hits and Wikipedia fails")
+		}
+		// Empty results (both DDG and Wikipedia returning 0 hits) must not be cached.
+		pagesEmpty := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			if r.URL.Host == "html.duckduckgo.com" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/html"}},
+					Body:       io.NopCloser(strings.NewReader("<html><body></body></html>")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"query":{"search":[]}}`)),
+			}, nil
+		})}
+		c2 := NewClient("", nil, pagesEmpty)
+		calls.Store(0)
+		hits, err := c2.searchAuto(context.Background(), "empty-query")
+		if err != nil || len(hits) != 0 {
+			t.Fatalf("first empty call: hits=%v err=%v", hits, err)
+		}
+		firstCalls := calls.Load()
+		_, _ = c2.searchAuto(context.Background(), "empty-query")
+		if calls.Load() == firstCalls {
+			t.Fatal("expected empty search results not to be cached")
+		}
+	})
+
+	t.Run("clipRunes guards non-positive maxRunes", func(t *testing.T) {
+		if got := clipRunes("hello", -1); got != "" {
+			t.Fatalf("clipRunes(-1) = %q, want empty", got)
+		}
+		if got := clipRunes("hello", 0); got != "" {
+			t.Fatalf("clipRunes(0) = %q, want empty", got)
+		}
+		if got := clipRunes("", 5); got != "" {
+			t.Fatalf("clipRunes('') = %q, want empty", got)
+		}
+	})
 }

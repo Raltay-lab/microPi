@@ -64,11 +64,13 @@ func (m *InteractiveMode) runModalOperation(work func() error) error {
 func waitModalValue[T any](m *InteractiveMode, input <-chan T, consume func(T) bool) (T, bool) {
 	var zero T
 	for {
-		if m.modalStopped() {
+		if m.modalStopped() || m.upiModalUnwinding {
 			return zero, false
 		}
 		select {
 		case <-m.modalContextDone():
+			return zero, false
+		case <-m.currentUpiModalAbortCh():
 			return zero, false
 		case err := <-m.inputErrCh:
 			m.inputLoopErr = err

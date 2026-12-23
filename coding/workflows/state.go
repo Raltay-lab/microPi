@@ -27,8 +27,10 @@ type Controller struct {
 	pi   extension.API
 
 	mu                   sync.Mutex
-	activeMode           string // "" | "grill" | "plan" | "goal" | "teamwork"
+	activeMode           string // "" | "grill" | "plan" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
 	grillTopic           string
+	hydraTopic           string
+	hydraPeers           int
 	deepReasoning        bool
 	deepSingleShot       bool
 	deepPhase            string // "" | "analyzing" | "critic" | "refining"
@@ -410,6 +412,10 @@ func (c *Controller) hasUI(ctx context.Context) bool {
 func (c *Controller) deactivateOtherModes(keepMode string) {
 	c.mu.Lock()
 	prev := c.activeMode
+	if keepMode != "autoresearch" {
+		c.autoresearchPlanning = false
+		c.autoresearchPlanGoal = ""
+	}
 	c.mu.Unlock()
 	if prev == "" || prev == keepMode {
 		return
@@ -425,8 +431,19 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 		c.stopTeamwork("")
 	case "swarm":
 		c.stopSwarm("")
+	case "hydra":
+		c.stopHydra()
 	case "autoresearch":
 		c.stopAutoresearch("")
+	}
+}
+
+func modeDisablesUpdateSteps(mode string) bool {
+	switch mode {
+	case "plan", "goal", "teamwork", "swarm", "autoresearch":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -472,12 +489,13 @@ func (c *Controller) syncActiveWorkflowTools() {
 		want["update_notes"] = true
 	}
 
+	shouldDisableSteps := modeDisablesUpdateSteps(mode)
 	current := c.pi.GetActiveTools()
 	next := make([]string, 0, len(current)+len(want)+1)
 	present := make(map[string]bool, len(current))
 	disabledSteps := false
 	for _, name := range current {
-		if name == "update_steps" && mode != "" {
+		if name == "update_steps" && shouldDisableSteps {
 			// Deactivate generic update_steps while a workflow mode with its own progress tool is active.
 			disabledSteps = true
 			continue
@@ -492,11 +510,11 @@ func (c *Controller) syncActiveWorkflowTools() {
 			next = append(next, name)
 		}
 	}
-	if mode != "" && disabledSteps {
+	if shouldDisableSteps && disabledSteps {
 		c.mu.Lock()
 		c.updateStepsDisabledByMode = true
 		c.mu.Unlock()
-	} else if mode == "" && restoreSteps {
+	} else if !shouldDisableSteps && restoreSteps {
 		if !present["update_steps"] {
 			present["update_steps"] = true
 			next = append(next, "update_steps")
@@ -526,6 +544,8 @@ func (c *Controller) snapshotLocked() coding.WorkflowSnapshot {
 	snap := coding.WorkflowSnapshot{
 		ActiveMode:    c.activeMode,
 		GrillTopic:    c.grillTopic,
+		HydraTopic:    c.hydraTopic,
+		HydraPeers:    c.hydraPeers,
 		DeepReasoning: c.deepReasoning,
 		DeepPhase:     c.deepPhase,
 		Steps:         slices.Clone(c.steps),
@@ -705,6 +725,12 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 		} else {
 			parts = append(parts, "swarm")
 		}
+	case "hydra":
+		if s.HydraPeers > 0 {
+			parts = append(parts, fmt.Sprintf("hydra (%d peers)", s.HydraPeers))
+		} else {
+			parts = append(parts, "hydra")
+		}
 	case "autoresearch":
 		parts = append(parts, "autoresearch")
 	}
@@ -836,6 +862,8 @@ func (c *Controller) Action(ctx context.Context, action string, payload map[stri
 		}
 	case "grill_stop":
 		c.stopGrill()
+	case "hydra_stop":
+		c.stopHydra()
 	default:
 		return c.Snapshot(), fmt.Errorf("unknown workflow action %q", action)
 	}

@@ -69,6 +69,10 @@ func Factory() extension.ExtensionFactory {
 				if sm := ctrl.swarmContextMessage(); sm != "" {
 					parts = append(parts, sm)
 				}
+			case "hydra":
+				if hm := ctrl.hydraContextMessage(); hm != "" {
+					parts = append(parts, hm)
+				}
 			}
 			if dm := ctrl.deepContextMessage(); dm != "" {
 				parts = append(parts, dm)
@@ -218,6 +222,7 @@ func Factory() extension.ExtensionFactory {
 		registerDeepCommand(pi)
 		registerTeamworkCommand(pi)
 		registerSwarmCommand(pi)
+		registerHydraCommand(pi)
 		registerAutoresearchCommand(pi)
 		return nil
 	}

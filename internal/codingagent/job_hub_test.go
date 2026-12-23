@@ -545,3 +545,282 @@ func TestJobHubRebindBackgroundJobsUpdatesDock(t *testing.T) {
 		t.Fatalf("dock missing teamwork subagent after rebind: %q", plain)
 	}
 }
+
+func TestJobHubGridFooterVisibilityAndGating(t *testing.T) {
+	restoreStartupTheme(t)
+	restoreTUIKeybindings(t)
+	tui.SetThemeByName("dark")
+	_ = DefaultKeybindingsManager()
+
+	mgr := jobs.NewManager()
+	doneSub := mgr.Add(jobs.JobSpec{
+		IDPrefix:  "sa",
+		Kind:      jobs.KindSubagent,
+		Role:      "Reviewer",
+		AgentType: "review",
+		Command:   "Review diff",
+		Output:    func() string { return "[assistant] Done reviewing\n" },
+	}, time.Now().Add(-10*time.Second))
+	code := 0
+	doneSub.End(jobs.StatusDone, &code, "[assistant] Done reviewing\n")
+
+	mgr.Add(jobs.JobSpec{
+		IDPrefix:  "sa",
+		Kind:      jobs.KindSubagent,
+		Role:      "Coder",
+		AgentType: "coder",
+		Command:   "Implement fix",
+		Output:    func() string { return "[assistant] Working on it\n" },
+	}, time.Now())
+
+	hub := NewJobHubComponent(mgr, JobHubOptions{Rows: func() int { return 20 }})
+	defer hub.Dispose()
+	hub.HandleInput("g") // switch to Grid
+
+	lines := hub.Render(120)
+	if len(lines) != 20 {
+		t.Fatalf("grid rendered %d lines, want 20", len(lines))
+	}
+	last := widthx.StripAnsi(lines[len(lines)-1])
+	if !strings.Contains(last, "list view") || !strings.Contains(last, "close") {
+		t.Fatalf("grid footer clipped or missing hints: %q", last)
+	}
+	if !strings.Contains(last, "m message") || !strings.Contains(last, "x stop") {
+		t.Fatalf("running subagent grid footer missing message/stop hints: %q", last)
+	}
+	// Check penultimate line is the horizontal rule.
+	if !strings.Contains(widthx.StripAnsi(lines[len(lines)-2]), "────") {
+		t.Fatalf("penultimate grid line is not bottom rule: %q", widthx.StripAnsi(lines[len(lines)-2]))
+	}
+
+	// Move to ended subagent (sa1); message and stop hints must be gated off.
+	hub.HandleInput("\t")
+	lines = hub.Render(120)
+	last = widthx.StripAnsi(lines[len(lines)-1])
+	if strings.Contains(last, "m message") || strings.Contains(last, "x stop") {
+		t.Fatalf("ended subagent grid footer should not show message/stop hints: %q", last)
+	}
+	if !strings.Contains(last, "chat/output") {
+		t.Fatalf("ended subagent grid footer missing chat/output hint: %q", last)
+	}
+}
+
+func TestJobHubNarrowEmptyStatesFit60Cols(t *testing.T) {
+	restoreStartupTheme(t)
+	restoreTUIKeybindings(t)
+	tui.SetThemeByName("dark")
+	_ = DefaultKeybindingsManager()
+
+	hub := NewJobHubComponent(nil, JobHubOptions{Rows: func() int { return 12 }})
+	defer hub.Dispose()
+
+	checkWidth := func(modeName string, lines []string) {
+		t.Helper()
+		for i, l := range lines {
+			if w := widthx.VisibleWidth(l); w > 60 {
+				t.Errorf("%s line %d overflowed 60 cols (got %d): %q", modeName, i, w, widthx.StripAnsi(l))
+			}
+		}
+	}
+
+	// List empty state
+	checkWidth("list-empty", hub.Render(60))
+
+	// Grid empty state
+	hub.HandleInput("g")
+	checkWidth("grid-empty", hub.Render(60))
+
+	// Feed empty state
+	hub.HandleInput("f")
+	checkWidth("feed-empty", hub.Render(60))
+}
+
+func TestJobHubGridComposePrompt(t *testing.T) {
+	restoreStartupTheme(t)
+	restoreTUIKeybindings(t)
+	tui.SetThemeByName("dark")
+	_ = DefaultKeybindingsManager()
+
+	mgr := jobs.NewManager()
+	var delivered []string
+	mgr.Add(jobs.JobSpec{
+		IDPrefix:  "sa",
+		Kind:      jobs.KindSubagent,
+		Role:      "Worker",
+		AgentType: "worker",
+		Command:   "Run task",
+		Deliver: func(msg jobs.HubMessage) error {
+			delivered = append(delivered, msg.Body)
+			return nil
+		},
+	}, time.Now())
+
+	hub := NewJobHubComponent(mgr, JobHubOptions{Rows: func() int { return 16 }})
+	defer hub.Dispose()
+	hub.HandleInput("g") // Grid mode
+	hub.HandleInput("m") // start composing
+	hub.HandleInput("ping grid")
+
+	lines := hub.Render(90)
+	last := widthx.StripAnsi(lines[len(lines)-1])
+	if !strings.Contains(last, "message sa1: ping grid█") {
+		t.Fatalf("grid compose prompt = %q, want 'message sa1: ping grid█'", last)
+	}
+
+	hub.HandleInput("\r")
+	if len(delivered) != 1 || delivered[0] != "ping grid" {
+		t.Fatalf("delivered = %v, want [ping grid]", delivered)
+	}
+}
+
+func TestJobHubGridPaginationAnd2DNavigation(t *testing.T) {
+	restoreStartupTheme(t)
+	restoreTUIKeybindings(t)
+	tui.SetThemeByName("dark")
+	_ = DefaultKeybindingsManager()
+
+	mgr := jobs.NewManager()
+	// Add 6 subagents (newest-first in list: sa6, sa5, sa4, sa3, sa2, sa1).
+	for i := 1; i <= 6; i++ {
+		mgr.Add(jobs.JobSpec{
+			IDPrefix:  "sa",
+			Kind:      jobs.KindSubagent,
+			Role:      "Agent",
+			AgentType: "worker",
+			Command:   "work",
+		}, time.Now().Add(time.Duration(i)*time.Second))
+	}
+
+	// Width 80 (< gridBoardMinW so no board), height 18 -> bodyH=13 -> maxCols=2, maxRows=2 -> capacity=4 (2x2 grid).
+	hub := NewJobHubComponent(mgr, JobHubOptions{Rows: func() int { return 18 }})
+	defer hub.Dispose()
+	hub.HandleInput("g")
+
+	lines := hub.Render(80)
+	if hub.lastGridCols != 2 {
+		t.Fatalf("lastGridCols = %d, want 2", hub.lastGridCols)
+	}
+	text := widthx.StripAnsi(strings.Join(lines, "\n"))
+	if !strings.Contains(text, "sa6") || !strings.Contains(text, "sa3") || strings.Contains(text, "sa2") {
+		t.Fatalf("page 0 should show sa6..sa3 and not sa2:\n%s", text)
+	}
+
+	// Down moves by +lastGridCols (+2): index 0 (sa6) -> index 2 (sa4).
+	hub.HandleInput("\x1b[B")
+	if hub.selected != 2 || hub.selectedID != "sa4" {
+		t.Fatalf("after down: selected=%d (%s), want 2 (sa4)", hub.selected, hub.selectedID)
+	}
+
+	// Right moves by +1: index 2 (sa4) -> index 3 (sa3).
+	hub.HandleInput("\x1b[C")
+	if hub.selected != 3 || hub.selectedID != "sa3" {
+		t.Fatalf("after right: selected=%d (%s), want 3 (sa3)", hub.selected, hub.selectedID)
+	}
+
+	// Down moves by +2: index 3 -> index 5 (sa1), advancing to page 1 (sa2, sa1).
+	hub.HandleInput("\x1b[B")
+	if hub.selected != 5 || hub.selectedID != "sa1" {
+		t.Fatalf("after second down: selected=%d (%s), want 5 (sa1)", hub.selected, hub.selectedID)
+	}
+	lines = hub.Render(80)
+	text = widthx.StripAnsi(strings.Join(lines, "\n"))
+	if !strings.Contains(text, "sa2") || !strings.Contains(text, "sa1") || strings.Contains(text, "sa6") {
+		t.Fatalf("page 1 should show sa2..sa1 and not sa6:\n%s", text)
+	}
+
+	// Left moves by -1: index 5 -> index 4 (sa2).
+	hub.HandleInput("\x1b[D")
+	if hub.selected != 4 || hub.selectedID != "sa2" {
+		t.Fatalf("after left: selected=%d (%s), want 4 (sa2)", hub.selected, hub.selectedID)
+	}
+
+	// Up moves by -2: index 4 -> index 2 (sa4).
+	hub.HandleInput("\x1b[A")
+	if hub.selected != 2 || hub.selectedID != "sa4" {
+		t.Fatalf("after up: selected=%d (%s), want 2 (sa4)", hub.selected, hub.selectedID)
+	}
+
+	// Verify pure Go-Prove-It helpers.
+	if got := gridMaxDivisionsU32(80, 28); got != 2 {
+		t.Errorf("gridMaxDivisionsU32(80, 28) = %d, want 2", got)
+	}
+	if got := gridMaxDivisionsU32(10, 0); got != 1 {
+		t.Errorf("gridMaxDivisionsU32(10, 0) = %d, want 1", got)
+	}
+	if got := gridPageStartU32(5, 4); got != 4 {
+		t.Errorf("gridPageStartU32(5, 4) = %d, want 4", got)
+	}
+	if got := gridPageStartU32(5, 0); got != 0 {
+		t.Errorf("gridPageStartU32(5, 0) = %d, want 0", got)
+	}
+	if got := shareSpan(-5, 3); len(got) != 3 || got[0] != 0 || got[1] != 0 || got[2] != 0 {
+		t.Errorf("shareSpan(-5, 3) = %v, want [0 0 0]", got)
+	}
+}
+
+func TestJobHubGridMultiLineDeliveredMessageDedup(t *testing.T) {
+	restoreStartupTheme(t)
+	tui.SetThemeByName("dark")
+	th := tui.ActiveTheme()
+	raw := strings.Join([]string{
+		"[message] from sa2: first line",
+		"[user] [Message from agent sa2, delivered by µPi]:",
+		"first line duplicate",
+		"second line duplicate",
+		"third line duplicate",
+		"[assistant] Got your message!",
+	}, "\n")
+	roleByID := map[string]string{"sa1": "Coder", "sa2": "Reviewer"}
+	chatLines := formatPaneChatLines(th, raw, "sa1", roleByID, 60, "", tui.ColorModeTrueColor)
+	joined := widthx.StripAnsi(strings.Join(chatLines, "\n"))
+	for _, dup := range []string{"first line duplicate", "second line duplicate", "third line duplicate"} {
+		if strings.Contains(joined, dup) {
+			t.Errorf("multi-line delivered duplicate %q was not deduplicated:\n%s", dup, joined)
+		}
+	}
+	if !strings.Contains(joined, "first line") || !strings.Contains(joined, "Got your message!") {
+		t.Errorf("expected original message and assistant reply to remain:\n%s", joined)
+	}
+}
+
+func TestJobHubListViewNarrowHeightKeepsFooter(t *testing.T) {
+	restoreStartupTheme(t)
+	restoreTUIKeybindings(t)
+	tui.SetThemeByName("dark")
+	_ = DefaultKeybindingsManager()
+
+	mgr := jobs.NewManager()
+	for i := 0; i < 4; i++ {
+		mgr.Add(jobs.JobSpec{
+			IDPrefix:  "sa",
+			Kind:      jobs.KindSubagent,
+			Role:      "Worker",
+			AgentType: "worker",
+			Command:   "do work",
+		}, time.Now())
+	}
+
+	for rows := 8; rows <= 13; rows++ {
+		r := rows
+		hub := NewJobHubComponent(mgr, JobHubOptions{Rows: func() int { return r }})
+		lines := hub.Render(100)
+		if len(lines) > rows {
+			hub.Dispose()
+			t.Fatalf("rows=%d: rendered %d lines", rows, len(lines))
+		}
+		last := widthx.StripAnsi(lines[len(lines)-1])
+		if !strings.Contains(last, "↑↓ select") || !strings.Contains(last, "close") {
+			hub.Dispose()
+			t.Errorf("rows=%d: footer clipped: %q", rows, last)
+			continue
+		}
+		hub.HandleInput("m")
+		hub.HandleInput("hi")
+		composeLines := hub.Render(100)
+		hub.Dispose()
+		composeLast := widthx.StripAnsi(composeLines[len(composeLines)-1])
+		if !strings.Contains(composeLast, "message ") || !strings.Contains(composeLast, "hi█") {
+			t.Errorf("rows=%d: compose prompt clipped: %q", rows, composeLast)
+		}
+	}
+}

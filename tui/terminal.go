@@ -1146,7 +1146,22 @@ func BuildTerminalTitle(sessionName, cwd string) string {
 	return fmt.Sprintf("%s - %s", codingAgentAppTitle(), base)
 }
 
+var appTitleOverride atomic.Pointer[string]
+
+// SetAppTitle overrides the application title prefix used by BuildTerminalTitle (default "pig").
+func SetAppTitle(title string) {
+	if title == "" {
+		appTitleOverride.Store(nil)
+		return
+	}
+	v := title
+	appTitleOverride.Store(&v)
+}
+
 func codingAgentAppTitle() string {
+	if override := appTitleOverride.Load(); override != nil && *override != "" {
+		return *override
+	}
 	// Keep terminal package decoupled from internal/codingagent to avoid an import cycle.
 	return "pig"
 }

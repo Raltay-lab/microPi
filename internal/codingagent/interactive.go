@@ -774,8 +774,13 @@ type InteractiveMode struct {
 	activeSelectorToken   *int
 	activeSelectorDispose func()
 	// jobHub is the job hub while it is shown (interactive-mode.ts jobHub). Owner loop only.
-	jobHub          *JobHubComponent
-	jobHubDock      *JobHubDockComponent
+	jobHub             *JobHubComponent
+	jobHubDock         *JobHubDockComponent
+	upiLiveHUD         *UpiLiveHUD
+	upiPowerlineBar    *UpiPowerlineBar
+	upiModalAbortStack []chan struct{}
+	upiModalUnwinding  bool
+	upiPendingTab      string
 	jobStatusUnsub  func()
 	commandExplorer *CommandExplorerComponent
 	// btwMu guards btwOpening, btwOpenDone, btwStopped, and btwClose for the active /btw side-conversation modal.
@@ -1229,6 +1234,8 @@ type InteractiveModeOptions struct {
 	// (kernelFrameTimer; Linux). The pig command sets it. Left unset, the runtime's timer keeps the deadline, whose time a testing/synctest bubble
 	// controls; a kernel timer's is the machine's.
 	KernelFrameDeadline bool
+	// MicroPiUI enables µPi's Obsidian & Gold TUIOS Deck interface, default upi-dark theme, Gold µπ logo, and µPi branding.
+	MicroPiUI bool
 	// SettingsManager provides read/write access to global settings.
 	// Wired by main.go via coding.AgentSessionServices.
 	SettingsManager *SettingsManager

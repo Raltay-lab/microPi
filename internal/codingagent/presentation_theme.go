@@ -42,8 +42,9 @@ type interactiveThemeState struct {
 
 // presentationTheme is the theme-controller state machine shared by InteractiveMode and standalone presentations. Every method runs on the presentation owner loop.
 type presentationTheme struct {
-	state      *interactiveThemeState
-	getSetting func() *string
+	state            *interactiveThemeState
+	defaultThemeName string
+	getSetting       func() *string
 	output     func() io.Writer
 	renderer   func() tui.TUI
 	showError  func(string)
@@ -76,10 +77,13 @@ func (theme presentationTheme) getThemeSelection() *string {
 	return nil
 }
 
-// resolveThemeName is the theme for the current setting and terminal appearance. Without a setting the system theme applies.
+// resolveThemeName is the theme for the current setting and terminal appearance. Without a setting the defaultThemeName (if configured, e.g. "upi-dark") or the system theme applies.
 func (theme presentationTheme) resolveThemeName() string {
 	if name, ok := tui.ResolveThemeSettingPresence(theme.getThemeSetting(), tui.GetTerminalTheme()); ok {
 		return name
+	}
+	if theme.defaultThemeName != "" {
+		return theme.defaultThemeName
 	}
 	return tui.SystemThemeName
 }

@@ -93,7 +93,7 @@ func highestThinkingLevel(levels []ai.ModelThinkingLevel) ai.ModelThinkingLevel 
 
 func isDeepCriticExemptMode(mode string) bool {
 	switch mode {
-	case "goal", "swarm", "teamwork", "autoresearch":
+	case "goal", "swarm", "teamwork", "autoresearch", "hydra":
 		return true
 	default:
 		return false
@@ -152,25 +152,17 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 	c.mu.Lock()
 	active := c.deepReasoning
 	criticDone := c.deepCriticDone
-	singleShot := c.deepSingleShot
 	inActiveWorkflow := isDeepCriticExemptMode(c.activeMode)
 	c.mu.Unlock()
 
 	if !active {
 		return extension.AgentBeforeSettleEventResult{}, false
 	}
-	if evt.Outcome != extension.AgentActivityCompleted {
-		if singleShot {
-			c.setDeepMode(false, false)
-		}
-		return extension.AgentBeforeSettleEventResult{}, false
-	}
-	// Skip the challenger critic while an autonomous workflow mode (goal, swarm, teamwork, autoresearch) is active.
-	if inActiveWorkflow {
-		return extension.AgentBeforeSettleEventResult{}, false
-	}
-
-	if !criticDone && c.config().Deep.CriticEnabled() && c.sess != nil {
+	// Run the challenger critic only on completed turns when no autonomous workflow mode
+	// (goal, swarm, teamwork, autoresearch, hydra) is active. All non-refining paths
+	// (aborted/error turns, exempt workflows, passed critic, or mode-switch during critic)
+	// fall through to the post-turn deepPhase/singleShot cleanup below.
+	if evt.Outcome == extension.AgentActivityCompleted && !inActiveWorkflow && !criticDone && c.config().Deep.CriticEnabled() && c.sess != nil {
 		lastReply := ""
 		if ptr := c.sess.LastAssistantText(); ptr != nil {
 			lastReply = strings.TrimSpace(*ptr)
@@ -207,23 +199,22 @@ func (c *Controller) onDeepBeforeSettle(ctx context.Context, evt *extension.Agen
 						c.deepPhase = "refining"
 					}
 					c.mu.Unlock()
-					if !stillDeep {
-						return extension.AgentBeforeSettleEventResult{}, false
-					}
-					c.notify()
+					if stillDeep {
+						c.notify()
 
-					cont := true
-					drafts := append([]extension.SessionBoundaryDraft(nil), evt.Entries...)
-					drafts = append(drafts, extension.SessionBoundaryDraft{
-						Type:       extension.SessionBoundaryDraftCustomMessage,
-						CustomType: "micropi-deep-critic",
-						Content:    "[Deep Reasoning Challenger Review — Address these findings before finalizing]\n" + res.Verdict.Summary,
-						Display:    false,
-					})
-					return extension.AgentBeforeSettleEventResult{
-						Entries:  &drafts,
-						Continue: &cont,
-					}, true
+						cont := true
+						drafts := append([]extension.SessionBoundaryDraft(nil), evt.Entries...)
+						drafts = append(drafts, extension.SessionBoundaryDraft{
+							Type:       extension.SessionBoundaryDraftCustomMessage,
+							CustomType: "micropi-deep-critic",
+							Content:    "[Deep Reasoning Challenger Review — Address these findings before finalizing]\n" + res.Verdict.Summary,
+							Display:    false,
+						})
+						return extension.AgentBeforeSettleEventResult{
+							Entries:  &drafts,
+							Continue: &cont,
+						}, true
+					}
 				}
 			}
 		}
@@ -284,15 +275,16 @@ func registerDeepCommand(pi extension.API) {
 				}
 				return nil
 			default:
-				// Avoid latching single-shot state onto an already-running turn.
-				if ctrl.sess != nil && ctrl.sess.IsStreaming() && !ctrl.isDeepActive() {
+				// Avoid mutating deep state (single-shot latch, phase, critic flag) while a turn is already streaming.
+				if ctrl.sess != nil && ctrl.sess.IsStreaming() {
 					if ui != nil {
-						ui.Notify("Wait for the current turn to finish before running single-shot /deep <prompt>, or use /deep on.", "warning")
+						ui.Notify("Wait for the current turn to finish before running /deep <prompt>, or use /deep on.", "warning")
 					}
 					return nil
 				}
-				singleShot := !ctrl.isDeepActive()
-				ctrl.setDeepMode(true, singleShot)
+				if !ctrl.isDeepActive() {
+					ctrl.setDeepMode(true, true)
+				}
 				if ui != nil {
 					ui.Notify("Running Deep Reasoning turn.", "info")
 				}

@@ -92,6 +92,11 @@ func (m *InteractiveMode) loadThemes() {
 		overrides = m.opts.SettingsManager.GetTerminalCapabilityOverrides()
 	}
 	mode := tui.GetTerminalColorMode(tui.ApplyCapabilityOverrides(tui.DetectCapabilities(func() bool { return false }), overrides))
+	if m.opts.MicroPiUI {
+		if upiTheme, err := tui.LoadBuiltinThemeWithMode("upi-dark", mode); err == nil {
+			registry.Add(upiTheme)
+		}
+	}
 	m.loadedThemes, m.themeDiagnostics = loadThemeResources(registry, m.opts.ThemePaths, mode)
 	customThemesDir := ""
 	if m.opts.AgentDir != "" {

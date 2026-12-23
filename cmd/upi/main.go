@@ -21,8 +21,10 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "clip-serve" {
 		os.Exit(codingagent.RunClipServeCLI(context.Background(), os.Args[2:], os.Stdout, os.Stderr))
 	}
-	// µPi: register native built-in subagents, workflows & opt-in memory extensions (disableable via -builtin:* / --no-extensions).
+	// µPi: register native built-in subagents, workflows & opt-in memory extensions (disableable via -builtin:* / --no-extensions)
+	// and enable the µPi Obsidian & Gold TUIOS Deck UI by default.
 	cli.Main(os.Args[1:], &cli.MainOptions{
 		ExtensionFactories: micropiext.BuiltInExtensions(),
+		MicroPiUI:          true,
 	})
 }
