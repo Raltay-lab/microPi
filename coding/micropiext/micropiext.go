@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/coding/chatrecallext"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/builtin"
 	"github.com/MichaelKinsy/PiG/coding/fastxivext"
@@ -32,6 +33,7 @@ var BuiltInNames = append([]string{
 	fastxivext.ExtensionName,
 	ollamacloudext.ExtensionName,
 	websearchext.ExtensionName,
+	chatrecallext.ExtensionName,
 }, feynmanBuiltInNames()...)
 
 // BuiltInExtensions returns microPi's native built-in extension factories for cli.MainOptions
@@ -45,6 +47,7 @@ func BuiltInExtensions() []extension.InlineExtension {
 		fastxivext.InlineExtension(),
 		ollamacloudext.InlineExtension(),
 		websearchext.InlineExtension(),
+		chatrecallext.InlineExtension(),
 	}
 	// µPi: append builtin:feynman when not stripped via -tags pig_strip_feynman or runtime pigstrip.
 	return append(exts, feynmanBuiltInExtensions()...)
