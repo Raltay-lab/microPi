@@ -3414,7 +3414,7 @@ func (sm *SettingsManager) SetCompactionMaxContextTokens(tokens int) error {
 }
 
 // SetCompactionMaxContextPercent sets compaction.maxContextPercent in global settings.
-// 0 clears the percentage setting; 1..100 sets the auto-compaction threshold as a percentage of the model window.
+// 0 disables the default percentage cap (sets disableMaxContextCap: true); 1..100 sets the auto-compaction threshold as a percentage of the model window.
 func (sm *SettingsManager) SetCompactionMaxContextPercent(percent int) error {
 	if percent < 0 || percent > 100 {
 		return fmt.Errorf("invalid compaction.maxContextPercent setting: %d. Expected 0 (off) or an integer from 1 to 100.", percent)
@@ -3424,12 +3424,16 @@ func (sm *SettingsManager) SetCompactionMaxContextPercent(percent int) error {
 			s.Compaction = &CompactionSettingsJSON{}
 		}
 		delete(s.Compaction.extra, "maxContextPercent")
+		delete(s.Compaction.extra, "disableMaxContextCap")
+		s.Compaction.disableMaxContextCapNull = false
 		if percent == 0 {
 			s.Compaction.MaxContextPercent = nil
+			s.Compaction.DisableMaxContextCap = new(true)
 			return
 		}
 		v := float64(percent)
 		s.Compaction.MaxContextPercent = &v
+		s.Compaction.DisableMaxContextCap = nil
 	})
 }
 

@@ -833,8 +833,8 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 			PrepareRequest:             prepareRequest,
 			// Read per request so a mid-session change applies (sdk.ts convertToLlmWithBlockImages).
 			TransformLLMMessages: transformLLMMessages(nil, true),
-			// µPi: deterministic stuck-/doom-loop detector with 1-shot nudge (opt-out via MICROPI_LOOP_DETECTOR=0 or PI_LOOP_DETECTOR=0).
-			LoopDetector: sessionLoopDetectorConfig(),
+			// µPi: deterministic stuck-/doom-loop detector with 1-shot nudge (opt-out via MICROPI_LOOP_DETECTOR=0, PI_LOOP_DETECTOR=0, or upi.loopDetector=false).
+			LoopDetector: sessionLoopDetectorConfig(svcs.SettingsManager()),
 			// µPi: fault-tolerant tool-argument parsing and JSON auto-repair (opt-out via MICROPI_LENIENT_TOOL_ARGS=0 or PI_LENIENT_TOOL_ARGS=0).
 			LenientToolArgs: sessionLenientToolArgs(),
 		})
@@ -4859,9 +4859,12 @@ type BaseToolOverride struct {
 
 // µPi: sessionLoopDetectorConfig returns the default stuck-/doom-loop detector
 // configuration for coding sessions, or nil when disabled via
-// MICROPI_LOOP_DETECTOR=0 or PI_LOOP_DETECTOR=0.
-func sessionLoopDetectorConfig() *agent.LoopDetectorConfig {
+// MICROPI_LOOP_DETECTOR=0, PI_LOOP_DETECTOR=0, or settings upi.loopDetector=false.
+func sessionLoopDetectorConfig(sm *SettingsManager) *agent.LoopDetectorConfig {
 	if os.Getenv("MICROPI_LOOP_DETECTOR") == "0" || os.Getenv("PI_LOOP_DETECTOR") == "0" {
+		return nil
+	}
+	if sm != nil && !sm.GetExtraBool(true, "upi", "loopDetector") {
 		return nil
 	}
 	return agent.DefaultLoopDetectorConfig()
