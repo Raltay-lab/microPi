@@ -1066,6 +1066,7 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 	}
 	sess.inner.Store(inner)
 	sess.noSession.Store(opts.NoSession)
+	sess.meter.startedAt = time.Now()
 	sess.SetMaxTokens(opts.MaxTokens)
 	sess.resourceLoader.Store(resourceLoader)
 	sess.SetScopedModels(opts.ScopedModels)
@@ -1822,7 +1823,12 @@ func (s *Session) ReplaceInner(sess *icodingagent.Session) {
 	s.AbortBranchSummary()
 	s.resetThresholdCompactionFailure()
 	s.meterMu.Lock()
-	s.meter = sessionMeterState{}
+	intervalSet, intervalOverride := s.meter.intervalSet, s.meter.intervalOverride
+	s.meter = sessionMeterState{
+		startedAt:        time.Now(),
+		intervalSet:      intervalSet,
+		intervalOverride: intervalOverride,
+	}
 	s.meterMu.Unlock()
 	s.mediaLimits.resetSession()
 	s.installCacheWarmer(sess, nil)

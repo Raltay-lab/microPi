@@ -1105,6 +1105,13 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			0, []string{"0", "1000000", "2000000", "4000000", "8000000"},
 			"upi", "maxTokens",
 		),
+		extraIntChoiceItem(
+			"upi-token-meter-interval", 1,
+			"Per-turn resource meter interval", "upi.tokenMeterInterval",
+			"Append a 1-line context/token/cost/time meter to the model every N tool turns (1 = every turn, 0 = off).",
+			1, []string{"1", "5", "10", "0"},
+			"upi", "tokenMeterInterval",
+		),
 		{
 			ID:           "cache-warming",
 			Category:     1,
@@ -1375,6 +1382,12 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			"Stuck tool-call loop detector", "upi.loopDetector",
 			"Detect repeated identical tool calls/outputs or ping-pong loops with 1-shot nudge + hard stop.",
 			true, "upi", "loopDetector",
+		),
+		extraBoolItem(
+			"upi-turn-snapshots", 4,
+			"Per-turn workspace snapshots (/undo)", "upi.turnSnapshots",
+			"Checkpoint workspace files in a private shadow git repo before each turn so /undo can revert agent edits.",
+			true, "upi", "turnSnapshots",
 		),
 
 		// ==================== 6. INPUT & KEYS ====================
