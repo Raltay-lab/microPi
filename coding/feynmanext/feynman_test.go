@@ -364,7 +364,7 @@ func TestInitScaffoldNoClobberAndNeverTouchesChangelogOrAgents(t *testing.T) {
 }
 
 func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
-	setupIsolatedFeynmanDirs(t)
+	agentDir, _ := setupIsolatedFeynmanDirs(t)
 
 	// Set secret sentinel values that MUST NEVER appear in status output.
 	secrets := map[string]string{
@@ -432,7 +432,7 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 		}
 	}
 
-	// Verify active web_search reporting and MICROPI_WEB_SEARCH=0 disabled state.
+	// Verify active web_search reporting, MICROPI_WEB_SEARCH=0, and settings.json disabled states.
 	fake.ActiveTools = []string{"web_search", "web_fetch"}
 	if activeCard := ext.formatStatusCard(nil, ""); !strings.Contains(activeCard, "websearch: active (DuckDuckGo (zero-config)) | web_fetch: active") {
 		t.Fatalf("expected active zero-config websearch status, got:\n%s", activeCard)
@@ -443,6 +443,17 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 		t.Fatalf("expected MICROPI_WEB_SEARCH=0 disabled status, got:\n%s", disabledCard)
 	}
 	t.Setenv("MICROPI_WEB_SEARCH", "")
+
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"webSearch":{"enabled":false}}`), 0o600); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+	if settingsCard := ext.formatStatusCard(nil, ""); !strings.Contains(settingsCard, "websearch: disabled (settings.json: webSearch.enabled=false) | web_fetch: disabled (settings.json: webSearch.enabled=false)") {
+		t.Fatalf("expected settings.json disabled status, got:\n%s", settingsCard)
+	}
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatalf("remove settings.json: %v", err)
+	}
 
 	// Verify absent reporting when keys are unset.
 	for k := range secrets {
@@ -669,7 +680,7 @@ func TestModeGuardSnapshotsAndInputInterception(t *testing.T) {
 }
 
 func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
-	setupIsolatedFeynmanDirs(t)
+	agentDir, _ := setupIsolatedFeynmanDirs(t)
 	fixedNow := time.Date(2026, 12, 21, 13, 45, 0, 0, time.UTC)
 
 	// Case 1: Minimal capabilities (no fastxiv, no websearch, no MCPs).
@@ -710,8 +721,11 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 	if strings.Contains(bodyMin, "Mode guard:") {
 		t.Fatalf("did not expect Mode guard when idle:\n%s", bodyMin)
 	}
+	if strings.Contains(bodyMin, "chat_recall:") {
+		t.Fatalf("did not expect chat_recall when inactive:\n%s", bodyMin)
+	}
 
-	// Case 2: Rich capabilities (fastxiv incl. arxiv_fetch, websearch, web_fetch, fastcrw MCP, alphaxiv MCP, zotero MCP) + /plan mode guard.
+	// Case 2: Rich capabilities (fastxiv incl. arxiv_fetch, websearch, web_fetch, chat_recall, fastcrw MCP, alphaxiv MCP, zotero MCP) + /plan mode guard.
 	fakeRich := extensiontest.NewFake()
 	fakeRich.ActiveTools = []string{
 		"arxiv_search", "arxiv_paper", "arxiv_fetch",
@@ -719,6 +733,7 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 		"web_search", "web_fetch",
 		"paper_read", "pdf_info", "read",
 		"memory_recall",
+		"chat_search", "chat_read",
 		"invoke_subagent", "wait",
 		"tool_search", "codemode",
 	}
@@ -753,6 +768,7 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 		"url_fetch: web_fetch (supports optional query for focused passage extraction); fastcrw MCP",
 		"document_reading: paper_read, pdf_info, read",
 		"persistent_memory: memory_recall",
+		"- chat_recall: chat_search, chat_read (search/read earlier or compacted turns in this session)",
 		"mcp_servers: alphaxiv, fastcrw, zotero",
 		"Mode guard: `/plan` read-only mode is active",
 	} {
@@ -761,13 +777,25 @@ func TestCapabilitiesAndBeforeAgentStartInjection(t *testing.T) {
 		}
 	}
 
-	// Verify MICROPI_WEB_SEARCH=0 disabled note when no web_search or discovery tools are active.
+	// Verify MICROPI_WEB_SEARCH=0 and settings.json disabled notes when no web_search or discovery tools are active.
 	t.Setenv("MICROPI_WEB_SEARCH", "0")
 	bodyDisabledWS := buildBeforeAgentStartMessage(fixedNow, capabilitySnapshot{}, "")
-	if !strings.Contains(bodyDisabledWS, "web_search: disabled (MICROPI_WEB_SEARCH=0;") {
+	if !strings.Contains(bodyDisabledWS, "web_search: disabled (MICROPI_WEB_SEARCH=0; re-enable in /settings, unset MICROPI_WEB_SEARCH, or configure a web search MCP)") {
 		t.Fatalf("expected MICROPI_WEB_SEARCH=0 hint in capabilities block:\n%s", bodyDisabledWS)
 	}
 	t.Setenv("MICROPI_WEB_SEARCH", "")
+
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"webSearch":{"enabled":false}}`), 0o600); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+	bodyDisabledSettings := buildBeforeAgentStartMessage(fixedNow, capabilitySnapshot{}, "")
+	if !strings.Contains(bodyDisabledSettings, "web_search: disabled (settings.json: webSearch.enabled=false; re-enable in /settings, unset MICROPI_WEB_SEARCH, or configure a web search MCP)") {
+		t.Fatalf("expected settings.json disabled hint in capabilities block:\n%s", bodyDisabledSettings)
+	}
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatalf("remove settings.json: %v", err)
+	}
 
 	// Verify inactive arxiv_fetch is not listed in <feynman_capabilities>.
 	if strings.Contains(bodyMin, "arxiv_fetch") {

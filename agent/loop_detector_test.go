@@ -1010,3 +1010,65 @@ func BenchmarkLoopDetectorHashNormalized(b *testing.B) {
 		}
 	})
 }
+
+// µPi: guards that strictly read-only research tools from builtin:feynman and
+// builtin:fastxiv use the tighter read-only loop-detection tier (nudge at 4),
+// while disk-writing research tools remain on the general tier.
+func TestLoopDetectorReadOnlyResearchToolsTier(t *testing.T) {
+	cfg := DefaultLoopDetectorConfig()
+
+	readOnlyResearchTools := []string{
+		"science_search",
+		"paper_read",
+		"paper_list_annotations",
+		"pdf_info",
+		"hf_dataset_info",
+		"hf_repo_files",
+		"hf_repo_read_file",
+		"arxiv_search",
+		"arxiv_paper",
+		"arxiv_related",
+	}
+	for _, name := range readOnlyResearchTools {
+		if !cfg.ReadOnlyTools[name] {
+			t.Errorf("DefaultLoopDetectorConfig().ReadOnlyTools missing read-only research tool %q", name)
+		}
+	}
+
+	diskWritingResearchTools := []string{
+		"paper_annotate",
+		"pdf_to_images",
+		"arxiv_fetch",
+	}
+	for _, name := range diskWritingResearchTools {
+		if cfg.ReadOnlyTools[name] {
+			t.Errorf("DefaultLoopDetectorConfig().ReadOnlyTools must not include disk-writing tool %q", name)
+		}
+	}
+
+	cases := []struct {
+		name string
+		args string
+		out  string
+	}{
+		{name: "science_search", args: `{"query":"transformer attention"}`, out: "search results"},
+		{name: "paper_read", args: `{"path":"paper.pdf","pages":"1-3"}`, out: "page text"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newLoopDetector(DefaultLoopDetectorConfig())
+			msg := makeAssistantToolTurn(makeToolCall("c1", tc.name, tc.args))
+			res := []ToolResultMessage{makeToolResult("c1", tc.name, tc.out, false)}
+
+			for turn := 1; turn <= 3; turn++ {
+				if got := d.observe(msg, res); got.action != loopActionNone {
+					t.Fatalf("turn %d: got (%v, %q), want none", turn, got.action, got.rule)
+				}
+			}
+			got := d.observe(msg, res)
+			if got.action != loopActionNudge || got.rule != "identical-readonly" {
+				t.Fatalf("turn 4: got (%v, %q), want (nudge, identical-readonly)", got.action, got.rule)
+			}
+		})
+	}
+}

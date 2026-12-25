@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -930,5 +932,36 @@ func TestExecuteFetchAntiBotAndNegativeCache60s(t *testing.T) {
 	}
 	if got := okHits.Load(); got != 2 {
 		t.Fatalf("200 OK remote hits = %d, want 2", got)
+	}
+}
+
+// µPi: guards DisableReason and IsDisabled across default, MICROPI_WEB_SEARCH env values,
+// settings.json webSearch.enabled=false, and env override precedence.
+func TestDisableReasonEnvAndSettings(t *testing.T) {
+	agentDir := t.TempDir()
+	t.Setenv("MICROPI_CODING_AGENT_DIR", agentDir)
+	t.Setenv(DisableEnvVar, "")
+
+	if got := DisableReason(); got != "" || IsDisabled() {
+		t.Fatalf("default: DisableReason()=%q IsDisabled()=%v, want \"\" / false", got, IsDisabled())
+	}
+
+	t.Setenv(DisableEnvVar, "0")
+	if got := DisableReason(); got != "MICROPI_WEB_SEARCH=0" || !IsDisabled() {
+		t.Fatalf("env=0: DisableReason()=%q IsDisabled()=%v, want \"MICROPI_WEB_SEARCH=0\" / true", got, IsDisabled())
+	}
+
+	t.Setenv(DisableEnvVar, "")
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"webSearch":{"enabled":false}}`), 0o600); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+	if got := DisableReason(); got != "settings.json: webSearch.enabled=false" || !IsDisabled() {
+		t.Fatalf("settings.json disabled: DisableReason()=%q IsDisabled()=%v, want \"settings.json: webSearch.enabled=false\" / true", got, IsDisabled())
+	}
+
+	t.Setenv(DisableEnvVar, "1")
+	if got := DisableReason(); got != "" || IsDisabled() {
+		t.Fatalf("env=1 override: DisableReason()=%q IsDisabled()=%v, want \"\" / false", got, IsDisabled())
 	}
 }

@@ -2,6 +2,7 @@ package codingagent
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1502,8 +1503,25 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 	}
 }
 
+// µPi: pull registered themes dynamically from the active theme registry so
+// built-in, extension (e.g. feynman), and user custom themes all appear in /settings.
 func availableSettingsThemes() []string {
-	return []string{"upi-dark", "dark", "light", "system"}
+	reg := tui.ActiveThemeRegistry()
+	if reg == nil {
+		return []string{"upi-dark", "dark", "light", "system"}
+	}
+	names := reg.Names()
+	if len(names) == 0 {
+		return []string{"upi-dark", "dark", "light", "system"}
+	}
+	if idx := slices.Index(names, "upi-dark"); idx > 0 {
+		ordered := make([]string, 0, len(names))
+		ordered = append(ordered, "upi-dark")
+		ordered = append(ordered, names[:idx]...)
+		ordered = append(ordered, names[idx+1:]...)
+		return ordered
+	}
+	return names
 }
 
 // runUpiFullscreenSettings opens µPi's OMP-style fullscreen categorized settings menu as an overlay

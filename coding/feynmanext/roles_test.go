@@ -15,6 +15,7 @@ import (
 	"weak"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/coding/chatrecallext"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
@@ -165,6 +166,7 @@ func TestExtraChildToolProviderActiveFilteringAndOfflineWriter(t *testing.T) {
 	sess := newTestSession(t, agentDir, cwd, newTestUI(),
 		subagents.InlineExtension(),
 		fastxivext.InlineExtension(),
+		chatrecallext.InlineExtension(),
 		webSearchStub,
 		InlineExtension(),
 	)
@@ -184,6 +186,8 @@ func TestExtraChildToolProviderActiveFilteringAndOfflineWriter(t *testing.T) {
 		"arxiv_related",
 		"arxiv_fetch",
 		websearchext.ToolName,
+		chatrecallext.SearchToolName,
+		chatrecallext.ReadToolName,
 	}
 
 	toolNamesOf := func(defs []extension.ToolDefinition) []string {

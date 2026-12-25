@@ -176,9 +176,10 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 		}
 	}
 
-	// websearch status (zero-config since microPi 0.5.19; opt-out via MICROPI_WEB_SEARCH=0).
-	webSearchStatus := "disabled (MICROPI_WEB_SEARCH=0)"
-	if !websearchext.IsDisabled() {
+	// µPi: websearch status (zero-config since microPi 0.5.19; opt-out via MICROPI_WEB_SEARCH=0 or settings.json).
+	reason := websearchext.DisableReason()
+	webSearchStatus := "disabled (" + reason + ")"
+	if reason == "" {
 		endpoint := websearchext.ResolveEndpoint()
 		backend := websearchext.NewClient(endpoint, nil, nil).ActiveBackendName()
 		switch {
@@ -198,8 +199,8 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 		webFetchStatus = "active"
 	case slices.ContainsFunc(allTools, func(t extension.ToolInfo) bool { return t.Name == websearchext.FetchToolName }):
 		webFetchStatus = "registered (inactive)"
-	case websearchext.IsDisabled():
-		webFetchStatus = "disabled (MICROPI_WEB_SEARCH=0)"
+	case reason != "":
+		webFetchStatus = "disabled (" + reason + ")"
 	}
 
 	// MCP servers.

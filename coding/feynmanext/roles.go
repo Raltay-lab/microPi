@@ -8,6 +8,7 @@ import (
 	"weak"
 
 	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/coding/chatrecallext"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
@@ -41,6 +42,8 @@ var feynmanChildResearchToolNames = []string{
 	"arxiv_related",
 	"arxiv_fetch",
 	websearchext.ToolName,
+	chatrecallext.SearchToolName,
+	chatrecallext.ReadToolName,
 }
 
 // feynmanWriterOfflineTools restricts feynman-writer strictly to local offline workspace tools

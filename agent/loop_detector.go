@@ -108,6 +108,18 @@ func defaultReadOnlyTools() map[string]bool {
 		"web_fetch":      true,
 		"chat_search":    true,
 		"chat_read":      true,
+		// µPi: strictly read-only research tools from builtin:feynman and builtin:fastxiv.
+		// Disk-writing tools (paper_annotate, pdf_to_images, arxiv_fetch) stay on the general tier.
+		"science_search":         true,
+		"paper_read":             true,
+		"paper_list_annotations": true,
+		"pdf_info":               true,
+		"hf_dataset_info":        true,
+		"hf_repo_files":          true,
+		"hf_repo_read_file":      true,
+		"arxiv_search":           true,
+		"arxiv_paper":            true,
+		"arxiv_related":          true,
 	}
 }
 

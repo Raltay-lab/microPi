@@ -37,14 +37,15 @@ const (
 
 var fetchToolParamsSchema = json.RawMessage(`{"type":"object","properties":{"url":{"type":"string","maxLength":2048,"description":"Public http(s) URL to fetch."},"query":{"type":"string","maxLength":512,"description":"Optional focus query; when provided, extracts only the most relevant passages instead of the entire page (Hydra-style snippet extraction)."},"max_chars":{"type":"integer","minimum":400,"maximum":24000,"description":"Maximum characters to return (default 6000)."}},"required":["url"],"additionalProperties":false}`)
 
-// IsDisabled reports whether MICROPI_WEB_SEARCH explicitly disables web search.
-func IsDisabled() bool {
+// µPi: DisableReason returns the explicit reason web search is disabled (env opt-out
+// or settings.json webSearch.enabled=false), or "" when enabled.
+func DisableReason() string {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(DisableEnvVar)))
 	if v == "0" || v == "false" || v == "off" {
-		return true
+		return DisableEnvVar + "=" + v
 	}
 	if v == "1" || v == "true" || v == "on" {
-		return false
+		return ""
 	}
 	agentDir, err := codingagent.ResolveAgentDir()
 	if err != nil || agentDir == "" {
@@ -57,10 +58,15 @@ func IsDisabled() bool {
 			} `json:"webSearch"`
 		}
 		if json.Unmarshal(raw, &cfg) == nil && cfg.WebSearch.Enabled != nil && !*cfg.WebSearch.Enabled {
-			return true
+			return "settings.json: webSearch.enabled=false"
 		}
 	}
-	return false
+	return ""
+}
+
+// IsDisabled reports whether web search is explicitly disabled via env or settings.json.
+func IsDisabled() bool {
+	return DisableReason() != ""
 }
 
 // ActiveBackendName returns a human-readable label of the search backend that will be used.

@@ -7,6 +7,8 @@ description: Search prior microPi session transcripts on disk. Use when the user
 
 This skill is inline and read-only (safe to use during `/plan` mode).
 
+Use `chat_search` and `chat_read` to recall earlier or compacted turns in the **current active session**. Use this skill's `grep` commands over `~/.micropi/agent/sessions/` to search **prior sessions on disk**.
+
 microPi stores session transcripts as JSONL files under `~/.micropi/agent/sessions/` (organized by workspace subdirectory, or under `$MICROPI_CODING_AGENT_DIR/sessions/` when overridden). Each line is a JSON record with a `type` (such as `session`, `message`, `model_change`) and, for messages, `message.content`.
 
 ```bash

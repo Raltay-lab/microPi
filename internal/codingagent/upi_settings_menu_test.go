@@ -1,8 +1,11 @@
 package codingagent
 
 import (
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/MichaelKinsy/PiG/tui"
 )
 
 func TestUpiSettingsExtraPathRoundTripAndDelete(t *testing.T) {
@@ -128,5 +131,39 @@ func TestUpiSettingsMenuNavigationSearchEditAndReset(t *testing.T) {
 	menu.HandleInput("\x1b")
 	if !closed {
 		t.Fatalf("second Esc should close menu")
+	}
+}
+
+// µPi: guards that /settings exposes dynamically registered extension/custom themes with upi-dark first.
+func TestUpiSettingsMenuIncludesRegisteredExtensionThemes(t *testing.T) {
+	prevRegistry := tui.ActiveThemeRegistry()
+	t.Cleanup(func() { tui.SetThemeRegistry(prevRegistry) })
+
+	reg := tui.NewThemeRegistry()
+	upiDark, err := tui.LoadBuiltinThemeWithMode("upi-dark", tui.TerminalColorModeTrueColor)
+	if err != nil {
+		t.Fatalf("LoadBuiltinThemeWithMode(upi-dark): %v", err)
+	}
+	reg.Add(upiDark)
+	reg.Add(&tui.Theme{Name: "feynman"})
+	tui.SetThemeRegistry(reg)
+
+	sm := NewSettingsManager(t.TempDir(), t.TempDir())
+	menu := NewUpiSettingsMenu(nil, sm, func() int { return 24 }, nil)
+
+	themeItem := menu.findByID("theme")
+	if themeItem == nil {
+		t.Fatal("expected theme setting item in UpiSettingsMenu")
+	}
+	if len(themeItem.Choices) == 0 || themeItem.Choices[0] != "upi-dark" {
+		t.Fatalf("expected upi-dark first in theme choices, got %v", themeItem.Choices)
+	}
+	for _, want := range []string{"upi-dark", "system", "dark", "light", "feynman"} {
+		if !slices.Contains(themeItem.Choices, want) {
+			t.Errorf("expected theme choices %v to include %q", themeItem.Choices, want)
+		}
+	}
+	if len(themeItem.Choices) != 5 {
+		t.Errorf("expected 5 unique theme choices, got %d: %v", len(themeItem.Choices), themeItem.Choices)
 	}
 }

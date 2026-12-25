@@ -461,25 +461,6 @@ var btwReadOnlyTools = map[string]struct{}{
 
 func btwReadOnlyGuard() agent.BeforeToolCallHook {
 	return func(_ context.Context, _, toolName string, args json.RawMessage) agent.ToolCallHookResult {
-		// µPi: web_fetch writes to disk when save_path is set; block invalid JSON or non-empty save_path in /btw.
-		if toolName == "web_fetch" {
-			var wfArgs struct {
-				SavePath string `json:"save_path"`
-			}
-			if err := json.Unmarshal(args, &wfArgs); err != nil {
-				return agent.ToolCallHookResult{
-					Block:  true,
-					Reason: "/btw side conversations are read-only; invalid web_fetch arguments are blocked",
-				}
-			}
-			if strings.TrimSpace(wfArgs.SavePath) != "" {
-				return agent.ToolCallHookResult{
-					Block:  true,
-					Reason: "/btw side conversations are read-only; web_fetch with save_path is blocked",
-				}
-			}
-			return agent.ToolCallHookResult{}
-		}
 		// µPi: pdf_to_images writes PNGs into arbitrary paths when out_dir is set; block invalid JSON or non-empty out_dir in /btw.
 		if toolName == "pdf_to_images" {
 			var pdfArgs struct {

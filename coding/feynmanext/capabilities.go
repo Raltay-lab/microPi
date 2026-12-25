@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MichaelKinsy/PiG/coding"
+	"github.com/MichaelKinsy/PiG/coding/chatrecallext"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
@@ -26,6 +27,7 @@ type capabilitySnapshot struct {
 	URLFetchTools   []string
 	DocReadTools    []string
 	MemoryTools     []string
+	ChatRecallTools []string
 	SubagentTools   []string
 	DiscoveryTools  []string
 	MCPServers      []string
@@ -77,6 +79,12 @@ func buildCapabilitySnapshot(api extension.API, sess *coding.Session) capability
 	for _, name := range []string{"memory_recall", "memory_propose", "memory_flag_stale"} {
 		if isActive(name) {
 			snap.MemoryTools = append(snap.MemoryTools, name)
+		}
+	}
+	// µPi: detect active lossless chat recall tools for the current session branch.
+	for _, name := range []string{chatrecallext.SearchToolName, chatrecallext.ReadToolName} {
+		if isActive(name) {
+			snap.ChatRecallTools = append(snap.ChatRecallTools, name)
 		}
 	}
 	for _, name := range []string{"invoke_subagent", "wait"} {
@@ -296,6 +304,9 @@ func buildBeforeAgentStartMessage(now time.Time, cap capabilitySnapshot, blockin
 	fmt.Fprintf(&b, "- url_fetch: %s\n", formatURLFetchCapability(cap))
 	fmt.Fprintf(&b, "- document_reading: %s\n", formatDocReadCapability(cap))
 	fmt.Fprintf(&b, "- persistent_memory: %s\n", formatSimpleCapability(cap.MemoryTools, "inactive"))
+	if len(cap.ChatRecallTools) > 0 {
+		fmt.Fprintf(&b, "- chat_recall: %s (search/read earlier or compacted turns in this session)\n", strings.Join(cap.ChatRecallTools, ", "))
+	}
 	fmt.Fprintf(&b, "- subagents: %s\n", formatSimpleCapability(cap.SubagentTools, "inactive"))
 	if len(cap.MCPServers) > 0 {
 		fmt.Fprintf(&b, "- mcp_servers: %s\n", strings.Join(cap.MCPServers, ", "))
@@ -356,8 +367,8 @@ func formatWebSearchCapability(cap capabilitySnapshot) string {
 		if len(cap.DiscoveryTools) > 0 {
 			return "none active directly (check " + strings.Join(cap.DiscoveryTools, "/") + " for web search MCPs)"
 		}
-		if websearchext.IsDisabled() {
-			return "disabled (MICROPI_WEB_SEARCH=0; unset or configure a web search MCP)"
+		if reason := websearchext.DisableReason(); reason != "" {
+			return fmt.Sprintf("disabled (%s; re-enable in /settings, unset MICROPI_WEB_SEARCH, or configure a web search MCP)", reason)
 		}
 		return "unavailable (enable builtin:websearch or configure a web search MCP)"
 	}

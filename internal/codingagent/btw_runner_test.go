@@ -360,8 +360,6 @@ func TestBtwRunner_ReadOnlyToolGuard(t *testing.T) {
 		{"hf_repo_files", `{"repo":"openai-community/gpt2"}`},
 		{"hf_repo_read_file", `{"repo":"openai-community/gpt2","path":"README.md"}`},
 		{"web_fetch", `{"url":"https://example.org/paper"}`},
-		{"web_fetch", `{"url":"https://example.org/paper","save_path":""}`},
-		{"web_fetch", `{"url":"https://example.org/paper","save_path":"   "}`},
 		{"paper_read", `{"source":"2405.12345"}`},
 		{"bash", `{"command":"ls -la","tty":false}`},
 		{"bash", `{"command":"git status"}`},
@@ -392,11 +390,7 @@ func TestBtwRunner_ReadOnlyToolGuard(t *testing.T) {
 		{"manage_subagents", `{}`},
 		{"define_subagent", `{}`},
 		{"plan_update", `{}`},
-		// µPi: web_fetch(save_path) and pdf_to_images(out_dir) write files to disk; block non-empty targets and invalid JSON.
-		{"web_fetch", `{"url":"https://example.org/paper","save_path":"go.mod"}`},
-		{"web_fetch", `{"url":"https://example.org/paper","save_path":"/tmp/out.txt"}`},
-		{"web_fetch", `{invalid`},
-		{"web_fetch", `{"url":"https://example.org/paper","save_path":123}`},
+		// µPi: pdf_to_images(out_dir) writes files to disk; block non-empty targets and invalid JSON.
 		{"pdf_to_images", `{"path":"doc.pdf","out_dir":"rendered"}`},
 		{"pdf_to_images", `{"path":"doc.pdf","out_dir":"/tmp/rendered"}`},
 		{"pdf_to_images", `{invalid`},
