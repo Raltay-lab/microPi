@@ -664,6 +664,22 @@ func TestFeynmanJudgePromptsAndStrictWorkflowContracts(t *testing.T) {
 		!strings.Contains(feynmanVerifierPrompt, `verdict(decision="fail"`) {
 		t.Fatal("feynmanVerifierPrompt missing structured judge mode rubric")
 	}
+	for _, want := range []string{
+		"isRetracted",
+		"updatedBy",
+		"retraction status not checked",
+		`source="crossref"`,
+		`source="openalex"`,
+		"not curl",
+	} {
+		if !strings.Contains(feynmanVerifierPrompt, want) {
+			t.Fatalf("feynmanVerifierPrompt missing retraction-check rule %q", want)
+		}
+	}
+	_, judgeSection, hasJudge := strings.Cut(feynmanVerifierPrompt, "## Structured Judge Mode")
+	if !hasJudge || !strings.Contains(judgeSection, "retracted/withdrawn/removed papers cited as claim support") {
+		t.Fatal("feynmanVerifierPrompt Structured Judge Mode missing retracted/withdrawn/removed fail condition")
+	}
 	if !strings.Contains(feynmanReviewerPrompt, "Structured Judge Mode") ||
 		!strings.Contains(feynmanReviewerPrompt, "standalone /review mode only") ||
 		!strings.Contains(feynmanReviewerPrompt, "omit any prose Verdict heading") {
@@ -681,6 +697,13 @@ func TestFeynmanJudgePromptsAndStrictWorkflowContracts(t *testing.T) {
 		text := string(raw)
 		if !strings.Contains(text, "verdict") || !strings.Contains(text, "true") {
 			t.Fatalf("strict workflow prompt %s must require verdict: true", kind)
+		}
+		if kind == workflowDeepResearch || kind == workflowLit {
+			for _, want := range []string{"retraction/correction notices", `source="crossref"`, `source="openalex"`} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("workflow prompt %s missing direct-search retraction reminder %q", kind, want)
+				}
+			}
 		}
 	}
 

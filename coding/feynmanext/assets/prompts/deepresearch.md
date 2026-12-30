@@ -114,6 +114,7 @@ Before citation, sweep the draft:
 If direct search (no researcher subagents) was chosen:
 - Perform citation yourself.
 - Verify reachable HTML/doc/paper URLs with available fetch/search tools (`web_fetch`, `paper_read`, `science_search`, `arxiv_paper`).
+- Check cited paper DOIs for retraction/correction notices via `science_search` (`source="crossref"` and `source="openalex"`), removing or flagging affected claims rather than citing retracted papers as support.
 - Write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` with inline `[1]`/`[2]` citations and a unified numbered `Sources` section.
 - Do not spawn `feynman-verifier` for simple direct-search runs.
 

@@ -63,7 +63,7 @@ Follow `<feynman_capabilities>` for live tool availability in this session:
 }
 ```
 
-   If `feynman-verifier` records `verdict: "fail"`, resolve its findings and re-run with `verdict: true`. For narrow direct-search runs, verify URLs and identifiers yourself and write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md`.
+   If `feynman-verifier` records `verdict: "fail"`, resolve its findings and re-run with `verdict: true`. For narrow direct-search runs, verify URLs and identifiers yourself, check cited DOIs for retraction/correction notices via `science_search` (`source="crossref"` and `source="openalex"`), and write `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md`.
 
 5. **Verify** — Only after `{{SCRATCH_DIR}}/drafts/{{SLUG}}-cited.md` exists and `feynman-verifier` passed, for multi-agent runs spawn `feynman-reviewer` in structured judge mode (`fork: true`, `verdict: true`, `wait: true`) as an evidence-integrity pass to check the cited draft for unsupported claims, logical gaps, zombie sections, and single-source critical findings, writing `{{SCRATCH_DIR}}/drafts/{{SLUG}}-verification.md` (omitting any prose `## Verdict` heading) and recording a structured `pass`/`fail` verdict. For narrow direct-search runs, perform this verification pass yourself. If `feynman-reviewer` records `verdict: "fail"` (`FATAL`/`MAJOR` integrity blockers), fix them before delivering (writing `{{SCRATCH_DIR}}/drafts/{{SLUG}}-revised.md` if >3 substantive fixes are needed) and re-run `feynman-reviewer` with `verdict: true` until `pass` (also re-run `feynman-verifier` with `verdict: true` if post-review edits add new citations or factual claims). Accept `MINOR` notes.
 

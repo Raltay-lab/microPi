@@ -270,6 +270,8 @@ func TestAnnotationsCanonicalizationCRUDPersistenceAndConcurrency(t *testing.T) 
 		{"arXiv:math.GT/0309136v1", "math.GT/0309136"},
 		{"doi:10.1038/s41586-021-03819-2", "doi:10.1038/s41586-021-03819-2"},
 		{"https://doi.org/10.1038/S41586-021-03819-2", "doi:10.1038/s41586-021-03819-2"},
+		{"https://doi.org/10.1016%2FS0140-6736%2897%2911096-0", "doi:10.1016/s0140-6736(97)11096-0"},
+		{"10.1038/s41586-021-03819-2.", "doi:10.1038/s41586-021-03819-2"},
 		{"http://dx.doi.org/10.1145/12345.67890", "doi:10.1145/12345.67890"},
 		{"10.48550/arXiv.2405.12345", "doi:10.48550/arxiv.2405.12345"},
 		{"HTTPS://Example.COM/Papers/Alpha/#intro", "https://example.com/Papers/Alpha"},

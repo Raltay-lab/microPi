@@ -61,9 +61,6 @@ var (
 	preprintPublisherRe     = regexp.MustCompile(`^10\.\d{4,9}$`)
 	preprintFunderPrefixRe  = regexp.MustCompile(`(?i)^(?:funder|ror):\s*`)
 	preprintRORIDRe         = regexp.MustCompile(`^[0-9a-z]{9}$`)
-	preprintDOIPrefixRe     = regexp.MustCompile(`(?i)^https?://(?:dx\.)?doi\.org/`)
-	preprintDOISchemeRe     = regexp.MustCompile(`(?i)^doi:\s*`)
-	preprintDOIRe           = regexp.MustCompile(`(?i)^10\.\d{4,9}/\S+$`)
 )
 
 type preprintQueryOptions struct {
@@ -502,12 +499,7 @@ func (c *scienceClient) searchPreprints(ctx context.Context, req scienceSearchRe
 		}), nil
 	}
 
-	cleanDOI := preprintDOIPrefixRe.ReplaceAllString(query, "")
-	cleanDOI = preprintDOISchemeRe.ReplaceAllString(cleanDOI, "")
-	var doi string
-	if preprintDOIRe.MatchString(cleanDOI) {
-		doi = cleanDOI
-	}
+	doi := parseScienceDOIQuery(query)
 
 	dateFrom, dateTo := c.preprintResolveWindow(opts)
 	cat := preprintCategorySuffix(opts.category)

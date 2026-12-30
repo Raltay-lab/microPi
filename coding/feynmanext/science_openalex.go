@@ -49,10 +49,8 @@ var (
 	openAlexDOIPrefixRe      = regexp.MustCompile(`(?i)^https?://(?:dx\.)?doi\.org/`)
 	openAlexWorkURLRe        = regexp.MustCompile(`(?i)^https?://openalex\.org/(W\d+)$`)
 	openAlexWorkIDRe         = regexp.MustCompile(`(?i)^W\d+$`)
-	openAlexDOIURLCaptureRe  = regexp.MustCompile(`(?i)^https?://(?:dx\.)?doi\.org/(10\..+)$`)
 	openAlexDOISchemeRe      = regexp.MustCompile(`(?i)^doi:\s*10\.`)
 	openAlexDOISchemeStripRe = regexp.MustCompile(`(?i)^doi:\s*`)
-	openAlexBareDOIRe        = regexp.MustCompile(`^10\..+/.+`)
 	openAlexISSNRe           = regexp.MustCompile(`(?i)^(?:issn:)?\d{4}-\d{3}[\dXx]$`)
 	openAlexISSNPrefixRe     = regexp.MustCompile(`(?i)^issn:`)
 	openAlexSourceIDRe       = regexp.MustCompile(`(?i)^S\d+$`)
@@ -705,14 +703,8 @@ func normalizeOpenAlexWorkID(val string) string {
 	if m := openAlexWorkURLRe.FindStringSubmatch(clean); len(m) == 2 {
 		return strings.ToUpper(m[1])
 	}
-	if m := openAlexDOIURLCaptureRe.FindStringSubmatch(clean); len(m) == 2 {
-		return "doi:" + m[1]
-	}
-	if openAlexDOISchemeRe.MatchString(clean) {
-		return "doi:" + openAlexDOISchemeStripRe.ReplaceAllString(clean, "")
-	}
-	if openAlexBareDOIRe.MatchString(clean) {
-		return "doi:" + clean
+	if doi := parseScienceDOIQuery(clean); doi != "" {
+		return "doi:" + doi
 	}
 	if openAlexWorkIDRe.MatchString(clean) {
 		return strings.ToUpper(clean)
@@ -836,7 +828,8 @@ func (c *scienceClient) resolveOpenAlexDOIWork(ctx context.Context, doiWorkID st
 			title = mapString(w, "display_name")
 		}
 		cl := map[string]any{
-			"openalexId": shortOpenAlexID(w["id"]),
+			"openalexId":  shortOpenAlexID(w["id"]),
+			"isRetracted": mapBool(w, "is_retracted"),
 		}
 		if title != "" {
 			cl["title"] = title

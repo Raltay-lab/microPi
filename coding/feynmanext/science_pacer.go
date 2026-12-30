@@ -60,9 +60,13 @@ const (
 )
 
 var (
-	kvTokenRe  = regexp.MustCompile(`(?:[^\s"]+|"[^"]*")+`)
-	kvAssignRe = regexp.MustCompile(`^([a-zA-Z_]+)=(.+)$`)
-	oaFailRe   = regexp.MustCompile(`^OpenAlex request failed: (?:429|5\d\d)\b`)
+	kvTokenRe              = regexp.MustCompile(`(?:[^\s"]+|"[^"]*")+`)
+	kvAssignRe             = regexp.MustCompile(`^([a-zA-Z_]+)=(.+)$`)
+	oaFailRe               = regexp.MustCompile(`^OpenAlex request failed: (?:429|5\d\d)\b`)
+	scienceHTTPPrefixRe    = regexp.MustCompile(`(?i)^https?:`)
+	scienceDOIPercentHexRe = regexp.MustCompile(`(?i)%[0-9a-f]{2}`)
+	scienceDOIQueryRe      = regexp.MustCompile(`(?i)^(?:doi:\s*|https?://(?:dx\.)?doi\.org/)?(10\.\d{4,9}/\S+)$`)
+	scienceDOIBareRe       = regexp.MustCompile(`^10\.\d{4,9}/\S+$`)
 )
 
 // requestPacer serializes requests (concurrency 1), ensuring each request starts
@@ -492,6 +496,36 @@ func scienceDOIURL(doi string) string {
 		return ""
 	}
 	return "https://doi.org/" + strings.TrimSpace(doi)
+}
+
+// parseScienceDOIQuery extracts a DOI as copied from links and prose:
+// percent-encoded in a doi.org URL or ending a sentence.
+// Ported from Feynman extensions/research-tools/science-database-utils.ts:parseDoiQuery.
+func parseScienceDOIQuery(query string) string {
+	trimmed := strings.TrimSpace(query)
+	normalized := trimmed
+	if scienceHTTPPrefixRe.MatchString(trimmed) {
+		if decoded, err := url.PathUnescape(trimmed); err == nil {
+			normalized = decoded
+		} else {
+			normalized = scienceDOIPercentHexRe.ReplaceAllStringFunc(trimmed, func(code string) string {
+				b, parseErr := strconv.ParseUint(code[1:], 16, 8)
+				if parseErr != nil {
+					return code
+				}
+				return string([]byte{byte(b)})
+			})
+		}
+	}
+	m := scienceDOIQueryRe.FindStringSubmatch(normalized)
+	if len(m) < 2 {
+		return ""
+	}
+	doi := strings.TrimRight(m[1], ".,;")
+	if !scienceDOIBareRe.MatchString(doi) {
+		return ""
+	}
+	return doi
 }
 
 func scienceCollapseWS(s string) string {

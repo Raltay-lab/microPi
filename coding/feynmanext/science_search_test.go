@@ -236,7 +236,7 @@ func TestScienceOpenAlexModesAbstractsAndKeyRedaction(t *testing.T) {
 			_, _ = io.WriteString(w, `{
 				"meta": {"count": 2},
 				"results": [
-					{"id": "https://openalex.org/W201", "title": "Low Cite", "cited_by_count": 5},
+					{"id": "https://openalex.org/W201", "title": "Low Cite", "cited_by_count": 5, "is_retracted": true},
 					{"id": "https://openalex.org/W202", "title": "High Cite", "cited_by_count": 500, "abstract_inverted_index": {"Canonical": [0], "claimant": [1]}}
 				]
 			}`)
@@ -335,6 +335,14 @@ func TestScienceOpenAlexModesAbstractsAndKeyRedaction(t *testing.T) {
 	}
 	if !strings.Contains(mapString(doiRes, "doiResolutionNote"), "2 OpenAlex works claim") {
 		t.Fatalf("expected doiResolutionNote, got %v", doiRes["doiResolutionNote"])
+	}
+	claimants, ok := doiRes["doiClaimants"].([]map[string]any)
+	if !ok || len(claimants) != 2 {
+		t.Fatalf("expected 2 doiClaimants, got %v", doiRes["doiClaimants"])
+	}
+	gotRetracted := []bool{claimants[0]["isRetracted"] == true, claimants[1]["isRetracted"] == true}
+	if !slices.Equal(gotRetracted, []bool{false, true}) {
+		t.Fatalf("doiClaimants isRetracted = %v, want [false true] (claimants=%v)", gotRetracted, claimants)
 	}
 
 	// Exact openalex_references hydrates and tracks references_not_hydrated.
@@ -1393,4 +1401,321 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestScienceCrossrefDOILookupAndNotices(t *testing.T) {
+	clearScienceEnv(t)
+
+	// Guard parseScienceDOIQuery edge cases: literal '+' preservation and fallback hex decode on malformed '%'.
+	if got := parseScienceDOIQuery("https://doi.org/10.1234%2Fa+b"); got != "10.1234/a+b" {
+		t.Fatalf("parseScienceDOIQuery literal '+' = %q, want 10.1234/a+b", got)
+	}
+	if got := parseScienceDOIQuery("https://doi.org/10.1234%2Ffoo%ZZbar."); got != "10.1234/foo%ZZbar" {
+		t.Fatalf("parseScienceDOIQuery malformed percent fallback = %q, want 10.1234/foo%%ZZbar", got)
+	}
+
+	type seenReq struct {
+		escapedPath string
+		query       url.Values
+	}
+	var (
+		mu       sync.Mutex
+		requests []seenReq
+		handler  func(w http.ResponseWriter, r *http.Request, call int)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, seenReq{
+			escapedPath: r.URL.EscapedPath(),
+			query:       r.URL.Query(),
+		})
+		call := len(requests)
+		h := handler
+		mu.Unlock()
+		h(w, r, call)
+	}))
+	defer srv.Close()
+
+	c := newTestScienceClient(srv.URL)
+	reset := func(h func(w http.ResponseWriter, r *http.Request, call int)) {
+		mu.Lock()
+		requests = nil
+		handler = h
+		mu.Unlock()
+	}
+	writeJSON := func(w http.ResponseWriter, body string) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}
+
+	// 1. Direct /works/{escapedDOI} for bare DOI, doi: prefix, and doi.org URL without query/rows/select.
+	for _, q := range []string{"10.1038/nature14539", "doi: 10.1038/nature14539", "https://doi.org/10.1038/nature14539"} {
+		reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+			writeJSON(w, `{"message":{"DOI":"10.1038/nature14539","title":["Deep learning"]}}`)
+		})
+		res, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: q})
+		if err != nil {
+			t.Fatalf("crossref(%q): %v", q, err)
+		}
+		if len(requests) != 1 {
+			t.Fatalf("crossref(%q): expected 1 request, got %d", q, len(requests))
+		}
+		wantPath := "/crossref/works/" + url.PathEscape("10.1038/nature14539")
+		if requests[0].escapedPath != wantPath {
+			t.Fatalf("crossref(%q): escapedPath = %q, want %q", q, requests[0].escapedPath, wantPath)
+		}
+		for _, forbidden := range []string{"query", "rows", "select"} {
+			if requests[0].query.Has(forbidden) {
+				t.Fatalf("crossref(%q): unexpected query param %q in %v", q, forbidden, requests[0].query)
+			}
+		}
+		if res["returned"] != 1 || res["totalCount"] != 1 {
+			t.Fatalf("crossref(%q): returned=%v totalCount=%v, want 1/1", q, res["returned"], res["totalCount"])
+		}
+		row := res["results"].([]map[string]any)[0]
+		if row["title"] != "Deep learning" {
+			t.Fatalf("crossref(%q): title = %v", q, row["title"])
+		}
+		for _, omitted := range []string{"isRetracted", "updatedBy", "updateTo"} {
+			if _, exists := row[omitted]; exists {
+				t.Fatalf("crossref(%q): expected %q to be omitted, got %v", q, omitted, row[omitted])
+			}
+		}
+	}
+
+	// 2. Trailing period DOI and percent-encoded UTF-8 DOI with mixed-case notice deduplication.
+	reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(w, `{"message":{"DOI":"10.1234/paper","title":["Paper"]}}`)
+	})
+	if _, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: "10.1234/paper."}); err != nil {
+		t.Fatalf("crossref trailing period: %v", err)
+	}
+	if want := "/crossref/works/" + url.PathEscape("10.1234/paper"); requests[0].escapedPath != want {
+		t.Fatalf("trailing period escapedPath = %q, want %q", requests[0].escapedPath, want)
+	}
+
+	reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(w, `{
+			"message": {
+				"DOI": "10.1234/café",
+				"updated-by": [
+					{"type": "correction", "DOI": "10.1234/correction", "source": "retraction-watch", "updated": {"date-parts": [[2010, 2, 6]]}},
+					{"type": "Retraction", "DOI": "10.1234/NOTICE", "source": "retraction-watch"},
+					{"type": "retraction", "DOI": "10.1234/notice", "source": "publisher", "updated": {"date-parts": [[2010, 2, 6]]}},
+					{"type": "retraction", "DOI": "10.1234/notice", "source": "publisher", "updated": {"date-parts": [[2011, 3, 7]]}}
+				]
+			}
+		}`)
+	})
+	utf8Res, err := c.search(context.Background(), scienceSearchRequest{
+		Source: "crossref",
+		Query:  "https://doi.org/10.1234%2Fcaf%C3%A9.",
+	})
+	if err != nil {
+		t.Fatalf("crossref UTF-8 DOI: %v", err)
+	}
+	wantUTF8Path := "/crossref/works/" + url.PathEscape("10.1234/café")
+	if requests[0].escapedPath != wantUTF8Path || !strings.Contains(requests[0].escapedPath, "%C3%A9") {
+		t.Fatalf("UTF-8 escapedPath = %q, want %q", requests[0].escapedPath, wantUTF8Path)
+	}
+	utf8Row := utf8Res["results"].([]map[string]any)[0]
+	if utf8Row["isRetracted"] != true {
+		t.Fatalf("expected isRetracted=true, got %v", utf8Row["isRetracted"])
+	}
+	gotNotices, ok := utf8Row["updatedBy"].([]crossrefNotice)
+	if !ok {
+		t.Fatalf("expected []crossrefNotice, got %T", utf8Row["updatedBy"])
+	}
+	wantNotices := []crossrefNotice{
+		{Type: "correction", DOI: "10.1234/correction", Date: "2010-02-06", Sources: []string{"retraction-watch"}},
+		{Type: "Retraction", DOI: "10.1234/NOTICE", Date: "2010-02-06", Sources: []string{"retraction-watch", "publisher"}},
+	}
+	if !slices.EqualFunc(gotNotices, wantNotices, func(a, b crossrefNotice) bool {
+		return a.Type == b.Type && a.DOI == b.DOI && a.Date == b.Date && slices.Equal(a.Sources, b.Sources)
+	}) {
+		t.Fatalf("updatedBy = %+v, want %+v", gotNotices, wantNotices)
+	}
+
+	// 3. Empty suffix after stripping trailing punctuation falls back to text search with update-to,updated-by in select.
+	reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(w, `{"message":{"total-results":0,"items":[]}}`)
+	})
+	if _, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: "10.1038/."}); err != nil {
+		t.Fatalf("crossref empty suffix fallback: %v", err)
+	}
+	if requests[0].escapedPath != "/crossref/works" {
+		t.Fatalf("empty suffix path = %q, want /crossref/works", requests[0].escapedPath)
+	}
+	if requests[0].query.Get("query") != "10.1038/." {
+		t.Fatalf("empty suffix query param = %q, want 10.1038/.", requests[0].query.Get("query"))
+	}
+	if !strings.HasSuffix(requests[0].query.Get("select"), ",update-to,updated-by") {
+		t.Fatalf("select param missing update-to,updated-by: %q", requests[0].query.Get("select"))
+	}
+
+	// 4. Corrected papers and updateTo retraction notices are NOT marked isRetracted.
+	reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(w, `{"message":{"DOI":"10.1234/paper","updated-by":[{"type":"correction","DOI":"10.1234/corr","source":"publisher","updated":{"date-parts":[[2020,1,2]]}}]}}`)
+	})
+	corrRes, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: "10.1234/paper"})
+	if err != nil {
+		t.Fatalf("crossref corrected: %v", err)
+	}
+	corrRow := corrRes["results"].([]map[string]any)[0]
+	if _, hasRet := corrRow["isRetracted"]; hasRet {
+		t.Fatalf("corrected paper must omit isRetracted, got %v", corrRow["isRetracted"])
+	}
+	if len(corrRow["updatedBy"].([]crossrefNotice)) != 1 {
+		t.Fatalf("expected 1 correction notice, got %+v", corrRow["updatedBy"])
+	}
+
+	reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+		writeJSON(w, `{"message":{"total-results":1,"items":[{"DOI":"10.1234/notice","update-to":[{"type":"retraction","DOI":"10.1234/paper","source":"publisher","updated":{"date-parts":[[2020,1,2]]}}]}]}}`)
+	})
+	noticeRes, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: "retraction notices"})
+	if err != nil {
+		t.Fatalf("crossref update-to notice: %v", err)
+	}
+	noticeRow := noticeRes["results"].([]map[string]any)[0]
+	if _, hasRet := noticeRow["isRetracted"]; hasRet {
+		t.Fatalf("retraction notice (update-to) must omit isRetracted, got %v", noticeRow["isRetracted"])
+	}
+	updateTo := noticeRow["updateTo"].([]crossrefNotice)
+	if len(updateTo) != 1 || updateTo[0].DOI != "10.1234/paper" {
+		t.Fatalf("unexpected updateTo: %+v", updateTo)
+	}
+
+	// 5. HTTP 404 for a DOI lookup returns a note (not an error) mentioning arxiv or openalex.
+	reset(func(w http.ResponseWriter, _ *http.Request, _ int) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, "Resource not found.")
+	})
+	notFoundRes, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: "10.48550/arXiv.1706.03762"})
+	if err != nil {
+		t.Fatalf("crossref 404 DOI should not return error, got: %v", err)
+	}
+	if notFoundRes["returned"] != 0 || notFoundRes["totalCount"] != 0 {
+		t.Fatalf("expected returned=0 totalCount=0, got %v / %v", notFoundRes["returned"], notFoundRes["totalCount"])
+	}
+	if !strings.Contains(mapString(notFoundRes, "note"), "arxiv or openalex") {
+		t.Fatalf("expected 404 note mentioning arxiv or openalex, got %q", notFoundRes["note"])
+	}
+
+	// 6. HTTP 429 on a DOI lookup retries once and succeeds.
+	reset(func(w http.ResponseWriter, _ *http.Request, call int) {
+		if call == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		writeJSON(w, `{"message":{"DOI":"10.1234/paper","title":["Recovered"]}}`)
+	})
+	retryRes, err := c.search(context.Background(), scienceSearchRequest{Source: "crossref", Query: "10.1234/paper"})
+	if err != nil {
+		t.Fatalf("crossref 429 retry: %v", err)
+	}
+	if len(requests) != 2 || retryRes["returned"] != 1 {
+		t.Fatalf("expected 2 requests and returned=1, got %d requests / returned=%v", len(requests), retryRes["returned"])
+	}
+}
+
+func TestScienceOpenAlexCopiedDOIsAndNoFallbackOnDOIURLError(t *testing.T) {
+	clearScienceEnv(t)
+
+	var (
+		mu       sync.Mutex
+		filters  []string
+		s2Called atomic.Bool
+		failOA   atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/s2/"):
+			s2Called.Store(true)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"total":1,"data":[{"paperId":"s2-1","title":"Wrong Fallback"}]}`)
+		case strings.HasPrefix(r.URL.Path, "/openalex/"):
+			if failOA.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "unavailable")
+				return
+			}
+			mu.Lock()
+			filters = append(filters, r.URL.Query().Get("filter"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"meta":{"count":1},"results":[{"id":"https://openalex.org/W1","doi":"https://doi.org/10.1016/S0140-6736(97)11096-0","title":"Retracted Paper","is_retracted":true}]}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestScienceClient(srv.URL)
+	for _, query := range []string{
+		"https://doi.org/10.1016%2FS0140-6736%2897%2911096-0",
+		"10.1016/S0140-6736(97)11096-0.",
+	} {
+		res, err := c.search(context.Background(), scienceSearchRequest{Source: "openalex", Query: query})
+		if err != nil {
+			t.Fatalf("openalex(%q): %v", query, err)
+		}
+		mu.Lock()
+		lastFilter := filters[len(filters)-1]
+		mu.Unlock()
+		if lastFilter != "doi:10.1016/S0140-6736(97)11096-0" {
+			t.Fatalf("openalex(%q) filter = %q, want doi:10.1016/S0140-6736(97)11096-0", query, lastFilter)
+		}
+		rows := res["results"].([]map[string]any)
+		if len(rows) != 1 || rows[0]["isRetracted"] != true {
+			t.Fatalf("openalex(%q) expected isRetracted=true, got %v", query, rows)
+		}
+	}
+
+	// OpenAlex HTTP 503 on a doi.org URL must NOT fall back to Semantic Scholar text search.
+	failOA.Store(true)
+	_, err := c.search(context.Background(), scienceSearchRequest{
+		Source: "openalex",
+		Query:  "https://doi.org/10.1038/nature14539",
+	})
+	if err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") {
+		t.Fatalf("expected 503 Service Unavailable error, got %v", err)
+	}
+	if s2Called.Load() {
+		t.Fatal("OpenAlex DOI URL 503 must not fall back to Semantic Scholar")
+	}
+}
+
+func TestSciencePreprintsCopiedDOILookup(t *testing.T) {
+	clearScienceEnv(t)
+
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"messages":[{"status":"ok","total":"1","cursor":0}],"collection":[{"doi":"10.1101/2025.03.22.123456","title":"Copied DOI preprint","server":"biorxiv"}]}`)
+	}))
+	defer srv.Close()
+
+	c := newTestScienceClient(srv.URL)
+	for _, query := range []string{
+		"https://doi.org/10.1101%2F2025.03.22.123456",
+		"doi:10.1101/2025.03.22.123456.",
+	} {
+		res, err := c.search(context.Background(), scienceSearchRequest{Source: "biorxiv", Query: query})
+		if err != nil {
+			t.Fatalf("biorxiv(%q): %v", query, err)
+		}
+		if res["searchMode"] != "doi" {
+			t.Fatalf("biorxiv(%q) searchMode = %v, want doi", query, res["searchMode"])
+		}
+		rows := res["results"].([]map[string]any)
+		if len(rows) != 1 || rows[0]["doi"] != "10.1101/2025.03.22.123456" {
+			t.Fatalf("biorxiv(%q) unexpected rows: %v", query, rows)
+		}
+		wantPath := "/preprints/details/biorxiv/10.1101/2025.03.22.123456/na/json"
+		if got := paths[len(paths)-1]; got != wantPath {
+			t.Fatalf("biorxiv(%q) path = %q, want %q", query, got, wantPath)
+		}
+	}
 }

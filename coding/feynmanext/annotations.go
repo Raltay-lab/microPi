@@ -162,27 +162,18 @@ func isArxivLikeHost(host string) bool {
 
 func normalizeDOIAnnotationID(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
-	lower := strings.ToLower(s)
-	switch {
-	case strings.HasPrefix(lower, "https://doi.org/"):
-		s = s[len("https://doi.org/"):]
-	case strings.HasPrefix(lower, "http://doi.org/"):
-		s = s[len("http://doi.org/"):]
-	case strings.HasPrefix(lower, "https://dx.doi.org/"):
-		s = s[len("https://dx.doi.org/"):]
-	case strings.HasPrefix(lower, "http://dx.doi.org/"):
-		s = s[len("http://dx.doi.org/"):]
-	case strings.HasPrefix(lower, "doi:"):
-		s = strings.TrimSpace(s[len("doi:"):])
-	}
 	if idx := strings.IndexAny(s, "?#"); idx >= 0 {
 		s = s[:idx]
 	}
-	s = strings.TrimRight(strings.TrimSpace(s), "/")
-	if !doiBodyRe.MatchString(s) {
+	doi := parseScienceDOIQuery(s)
+	if doi == "" {
 		return "", false
 	}
-	return "doi:" + strings.ToLower(s), true
+	doi = strings.TrimRight(doi, "/")
+	if !doiBodyRe.MatchString(doi) {
+		return "", false
+	}
+	return "doi:" + strings.ToLower(doi), true
 }
 
 func readAnnotationStoreLocked() (annotationStore, error) {
