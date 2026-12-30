@@ -41,6 +41,8 @@ type RoleOverride struct {
 type Config struct {
 	MaxConcurrent int `json:"maxConcurrent,omitempty"`
 	MaxDepth      int `json:"maxDepth,omitempty"`
+	// µPi: when true, invoke_subagent queues and waits FIFO for a free concurrency/host slot instead of failing fast (default false).
+	WaitForSlot bool `json:"waitForSlot,omitempty"`
 	// µPi: controls whether forked subagents may reuse the parent's conversation prefix for provider prompt-cache hits (default true).
 	CacheReuse *bool                   `json:"cacheReuse,omitempty"`
 	Tiers      map[string]string       `json:"tiers,omitempty"`
@@ -93,6 +95,7 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 	if parsed.MaxDepth > 0 {
 		cfg.MaxDepth = parsed.MaxDepth
 	}
+	cfg.WaitForSlot = parsed.WaitForSlot
 	if parsed.CacheReuse != nil {
 		v := *parsed.CacheReuse
 		cfg.CacheReuse = &v
@@ -101,6 +104,8 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 		cfg.Tiers[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
 	}
 	for k, v := range parsed.Roles {
+		v.Model = strings.TrimSpace(v.Model)
+		v.ThinkingLevel = strings.TrimSpace(v.ThinkingLevel)
 		cfg.Roles[strings.ToLower(strings.TrimSpace(k))] = v
 	}
 	for _, h := range parsed.Hosts {
@@ -464,11 +469,15 @@ func ResolveModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested 
 }
 
 // ResolveThinkingLevel selects and clamps the thinking level for a subagent.
-func ResolveThinkingLevel(cfg Config, roleName, requested, roleDefault string, parentLevel ai.ModelThinkingLevel, model *ai.Model) ai.ModelThinkingLevel {
+// Precedence: explicit requested > subagents.roles.<role>.thinkingLevel > per-model
+// modelThinkingLevels override (optional variadic arg) > roleDefault > parentLevel.
+func ResolveThinkingLevel(cfg Config, roleName, requested, roleDefault string, parentLevel ai.ModelThinkingLevel, model *ai.Model, perModelThinking ...string) ai.ModelThinkingLevel {
 	chosen := strings.ToLower(strings.TrimSpace(requested))
 	if chosen == "" || chosen == "inherit" {
 		if ov, ok := cfg.Roles[strings.ToLower(roleName)]; ok && ov.ThinkingLevel != "" && !strings.EqualFold(ov.ThinkingLevel, "inherit") {
 			chosen = strings.ToLower(strings.TrimSpace(ov.ThinkingLevel))
+		} else if len(perModelThinking) > 0 && strings.TrimSpace(perModelThinking[0]) != "" && !strings.EqualFold(strings.TrimSpace(perModelThinking[0]), "inherit") {
+			chosen = strings.ToLower(strings.TrimSpace(perModelThinking[0]))
 		} else if roleDefault != "" && !strings.EqualFold(roleDefault, "inherit") {
 			chosen = strings.ToLower(strings.TrimSpace(roleDefault))
 		}

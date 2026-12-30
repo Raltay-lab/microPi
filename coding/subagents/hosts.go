@@ -42,9 +42,10 @@ type MigrateResult struct {
 	NewID     string `json:"newId"`
 	Host      string `json:"host,omitempty"`
 	Model     string `json:"model,omitempty"`
-	Compacted bool   `json:"compacted"`
-	Status    string `json:"status"`
-	Output    string `json:"output,omitempty"`
+	Compacted   bool   `json:"compacted"`
+	Status      string `json:"status"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	Output      string `json:"output,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
 
@@ -107,6 +108,8 @@ func (m *Manager) resolveHostLocked(cfg Config, requested string) (resolvedHost,
 	return m.resolveHostExcludingLocked(cfg, requested, "")
 }
 
+var errHostAtCapacity = errors.New("subagent host at capacity")
+
 func (m *Manager) resolveHostExcludingLocked(cfg Config, requested, excludeID string) (resolvedHost, error) {
 	req := strings.TrimSpace(requested)
 	if req == "" || strings.EqualFold(req, "inherit") {
@@ -138,7 +141,7 @@ func (m *Manager) resolveHostExcludingLocked(cfg Config, requested, excludeID st
 			}
 		}
 		if best == nil {
-			return resolvedHost{}, errors.New("no free subagent host available in subagents.hosts pool")
+			return resolvedHost{}, fmt.Errorf("%w: no free subagent host available in subagents.hosts pool", errHostAtCapacity)
 		}
 		return resolvedHost{name: best.Name, target: best.Target, maxConcurrent: best.MaxConcurrent}, nil
 	}
@@ -148,7 +151,7 @@ func (m *Manager) resolveHostExcludingLocked(cfg Config, requested, excludeID st
 		if strings.EqualFold(h.Name, req) || strings.EqualFold(h.Target, req) {
 			active := counts[strings.ToLower(h.Name)]
 			if !checkHostCapacity(active, h.MaxConcurrent) {
-				return resolvedHost{}, fmt.Errorf("host %q is at capacity (%d/%d running)", h.Name, active, h.MaxConcurrent)
+				return resolvedHost{}, fmt.Errorf("%w: host %q is at capacity (%d/%d running)", errHostAtCapacity, h.Name, active, h.MaxConcurrent)
 			}
 			return resolvedHost{name: h.Name, target: h.Target, maxConcurrent: h.MaxConcurrent}, nil
 		}
@@ -344,7 +347,7 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 	m.mu.Lock()
 	_, hostErr := m.resolveHostExcludingLocked(cfg, targetHost, oldID)
 	m.mu.Unlock()
-	if hostErr != nil {
+	if hostErr != nil && !(cfg.WaitForSlot && errors.Is(hostErr, errHostAtCapacity)) {
 		return MigrateResult{OldID: oldID}, hostErr
 	}
 
@@ -414,6 +417,7 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		ParentID:            prevParent,
 		Depth:               prevDepth,
 		SilentParent:        spec.Wait,
+		InterruptOnWake:     spec.Wait,
 		Verdict:             prevVerdictTool,
 		reuseWorktreePath:   reuseWTPath,
 		reuseWorktreeBranch: reuseWTBranch,
@@ -439,9 +443,10 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		NewID:     invRes.ID,
 		Host:      invRes.Host,
 		Model:     invRes.Model,
-		Compacted: compacted,
-		Status:    invRes.Status,
-		Output:    invRes.Output,
+		Compacted:   compacted,
+		Status:      invRes.Status,
+		Interrupted: invRes.Interrupted,
+		Output:      invRes.Output,
 		Error:     invRes.Error,
 	}, nil
 }

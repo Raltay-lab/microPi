@@ -272,6 +272,14 @@ type Session struct {
 	retryCancel          *sessionRetryWait
 	retrySchedule        func(func())
 
+	// fallbackMu guards fallbackTried (recording model keys "provider/id" already
+	// tried in the current failure chain) and fallbackGen (incremented on reset so
+	// an in-flight fallback aborts if the user manually switched models).
+	fallbackMu     sync.Mutex
+	fallbackTried  map[string]struct{}
+	fallbackGen    uint64
+	fallbackActive atomic.Bool
+
 	// assistantEnds carries, in message_end order, what the agent goroutine
 	// decided when each assistant message persisted, for forwardAgentEvents to
 	// publish at the matching message_end and agent_end.
@@ -828,7 +836,7 @@ func NewSession(svcs *AgentSessionServices, opts SessionOptions) (*Session, erro
 			Transport:                  transport,
 			PreparePrompt:              preparePrompt,
 			PrepareToolResult:          prepareToolResult,
-			DefaultStreamFn:            learnedThinkingStreamFn(cacheWarmingStreamFn(func() *Session { return sess }), func() *Session { return sess }),
+			DefaultStreamFn:            visionRoleStreamFn(learnedThinkingStreamFn(cacheWarmingStreamFn(func() *Session { return sess }), func() *Session { return sess }), func() *Session { return sess }),
 			PrepareNextTurnWithContext: prepareNextTurn,
 			PrepareRequest:             prepareRequest,
 			// Read per request so a mid-session change applies (sdk.ts convertToLlmWithBlockImages).
@@ -1625,6 +1633,7 @@ func (s *Session) SetModel(m *ai.Model, options ...ModelMutationOptions) error {
 	if err := s.checkModelAuth(s.backgroundContext(), m); err != nil {
 		return err
 	}
+	s.resetFallbackTried()
 	return s.setModel(m, extension.ModelSelectSourceUser, options...)
 }
 
@@ -1658,6 +1667,9 @@ func (s *Session) SetModelOnMain(ctx context.Context, m *ai.Model, options Model
 	mutate := func() error {
 		var err error
 		complete, err = s.beginModelChangeState(ctx, m, extension.ModelSelectSourceUser, nil, true, options)
+		if err == nil {
+			s.resetFallbackTried()
+		}
 		return err
 	}
 	if dispatch == nil {
@@ -2722,6 +2734,8 @@ func (s *Session) QueueSteer(text string, images []ai.ImageContent) {
 	s.queuedSteering = append(s.queuedSteering, text)
 	s.queueMu.Unlock()
 	s.emitQueueUpdate()
+	// µPi: drop any queued passive token-meter so user steers never wait behind a status meter.
+	s.agent.DropQueuedSteeringCustomType(TokenMeterMessageType)
 	s.agent.Steer(s.QueuedUserMessage(text, images))
 	s.wakeScopedWaiters()
 	s.backgroundForegroundTools()
@@ -3282,10 +3296,14 @@ func (s *Session) ImageBudgets() ImageBudgetOverrides {
 	return ImageBudgetOverrides{}
 }
 
-// inspectImageSidecall runs an isolated single-turn vision inspection on the active model so
-// repeated screenshot/render checks return concise text without inflating the main transcript.
+// inspectImageSidecall runs an isolated single-turn vision inspection on the configured
+// vision role model (if set) or the active model so repeated screenshot/render checks
+// return concise text without inflating the main transcript.
 func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.ImageContent, question string) (string, error) {
-	model := s.Model()
+	model := s.resolveRoleModel(ctx, "vision")
+	if model == nil {
+		model = s.Model()
+	}
 	if model == nil {
 		return "", errors.New("no active model configured")
 	}
@@ -3294,7 +3312,7 @@ func (s *Session) inspectImageSidecall(ctx context.Context, _ string, img ai.Ima
 		supportsImages = slices.Contains(model.Input, "image")
 	}
 	if !supportsImages {
-		return "", fmt.Errorf("active model %s does not support image input", model.ID)
+		return "", fmt.Errorf("vision model %s does not support image input", model.ID)
 	}
 	streamFn := s.agent.EffectiveStreamFunction()
 	if streamFn == nil {
@@ -3855,6 +3873,9 @@ func (s *Session) willRetryAfterAgentEnd(message *agent.AssistantMessage) bool {
 	retryCfg := s.SettingsManager().GetRetrySettings()
 	nextAttempt := int(s.retryAttempt.Load()) + 1
 	if !retryCfg.Enabled || nextAttempt > retryCfg.MaxRetries {
+		if s.hasAvailableModelFallback() && s.isRetryableSessionError(message) {
+			return true
+		}
 		return false
 	}
 	// pig additive (D654): an installed decider replaces Pi's retry rule (agent-session.ts:3871 _isRetryableError) for this failed message.
@@ -4301,7 +4322,11 @@ func (s *Session) navigateTree(ctx context.Context, targetID string, opts Naviga
 	}
 
 	if opts.Summarize && len(collected.Entries) > 0 && summary == nil {
-		request, authErr := s.prepareSummarizationRequest(branchCtx, s.Model())
+		summaryModel := s.resolveRoleModel(branchCtx, "compaction")
+		if summaryModel == nil {
+			summaryModel = s.Model()
+		}
+		request, authErr := s.prepareSummarizationRequest(branchCtx, summaryModel)
 		if authErr != nil {
 			return NavigateTreeResult{}, authErr
 		}

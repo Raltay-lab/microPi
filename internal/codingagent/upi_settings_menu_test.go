@@ -1,6 +1,7 @@
 package codingagent
 
 import (
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -165,5 +166,122 @@ func TestUpiSettingsMenuIncludesRegisteredExtensionThemes(t *testing.T) {
 	}
 	if len(themeItem.Choices) != 5 {
 		t.Errorf("expected 5 unique theme choices, got %d: %v", len(themeItem.Choices), themeItem.Choices)
+	}
+}
+
+var ansiStripRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+
+func TestUpiModelsMenuTabsAndPicker(t *testing.T) {
+	sm := NewSettingsManager(t.TempDir(), t.TempDir())
+	if err := sm.SetDefaultModelAndProvider("anthropic", "claude-opus-4-6"); err != nil {
+		t.Fatalf("SetDefaultModelAndProvider: %v", err)
+	}
+	if err := sm.SetModelRole("vision", "google/gemini-3.5-pro"); err != nil {
+		t.Fatalf("SetModelRole vision: %v", err)
+	}
+	if err := sm.SetModelRole("compaction", "local/qwen3.8-flash-next"); err != nil {
+		t.Fatalf("SetModelRole compaction: %v", err)
+	}
+	if err := sm.SetModelRole("btw", "anthropic/claude-haiku-4-5"); err != nil {
+		t.Fatalf("SetModelRole btw: %v", err)
+	}
+	if err := sm.SetModelThinkingLevel("anthropic", "claude-opus-4-6", "high"); err != nil {
+		t.Fatalf("SetModelThinkingLevel opus: %v", err)
+	}
+	if err := sm.SetModelThinkingLevel("local", "qwen3.8-flash-next", "off"); err != nil {
+		t.Fatalf("SetModelThinkingLevel qwen: %v", err)
+	}
+	if err := sm.SetModelFallbacks([]string{"anthropic/claude-sonnet-4-6", "openai/gpt-5.4"}); err != nil {
+		t.Fatalf("SetModelFallbacks: %v", err)
+	}
+	if err := sm.SetExtraPath("google/gemini-3.5-pro", "subagents", "roles", "architect", "model"); err != nil {
+		t.Fatalf("SetExtraPath architect: %v", err)
+	}
+	if err := sm.SetExtraPath("anthropic/claude-sonnet-4-6", "subagents", "roles", "implementer", "model"); err != nil {
+		t.Fatalf("SetExtraPath implementer: %v", err)
+	}
+	if err := sm.SetExtraPath("local/qwen3.8-flash-next", "subagents", "roles", "research", "model"); err != nil {
+		t.Fatalf("SetExtraPath research: %v", err)
+	}
+
+	closed := false
+	menu := NewUpiModelsMenu(nil, sm, func() int { return 24 }, func() { closed = true })
+
+	renderPlain := func() string {
+		var lines []string
+		for _, line := range menu.Render(104) {
+			lines = append(lines, ansiStripRe.ReplaceAllString(line, ""))
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	// Tab 1: Core Roles
+	tab1 := renderPlain()
+	if !strings.Contains(tab1, "vision") || !strings.Contains(tab1, "google/gemini-3.5-pro") ||
+		!strings.Contains(tab1, "compaction") || !strings.Contains(tab1, "local/qwen3.8-flash-next") ||
+		!strings.Contains(tab1, "btw") || !strings.Contains(tab1, "[think:high]") || !strings.Contains(tab1, "[think:off]") {
+		t.Fatalf("expected vision, compaction, btw & thinking badges in Tab 1:\n%s", tab1)
+	}
+	t.Logf("=== /model TAB 1: CORE ROLES ===\n%s", tab1)
+
+	// Press 't' on default (anthropic/claude-opus-4-6) to cycle thinking level high -> xhigh
+	menu.HandleInput("t")
+	if got := sm.GetModelThinkingLevel("anthropic", "claude-opus-4-6"); got != "xhigh" {
+		t.Fatalf("after pressing 't', thinking level = %q, want xhigh", got)
+	}
+
+	// Tab 2: Fallbacks
+	menu.HandleInput("2")
+	tab2 := renderPlain()
+	if !strings.Contains(tab2, "Chain: anthropic/claude-opus-4-6 -> anthropic/claude-sonnet-4-6 -> openai/gpt-5.4") {
+		t.Fatalf("expected fallback chain summary in Tab 2:\n%s", tab2)
+	}
+	t.Logf("=== /models TAB 2: FALLBACKS ===\n%s", tab2)
+
+	// Tab 3: Workflow Roles
+	menu.HandleInput("3")
+	tab3 := renderPlain()
+	if !strings.Contains(tab3, "architect") || !strings.Contains(tab3, "implementer") {
+		t.Fatalf("expected workflow roles in Tab 3:\n%s", tab3)
+	}
+	t.Logf("=== /models TAB 3: WORKFLOW ROLES ===\n%s", tab3)
+
+	// Enter opens Stage 0 (provider picker); Enter on preselected provider opens Stage 1 (model picker);
+	// Esc returns to Stage 0; second Esc exits picker; third Esc closes menu.
+	menu.HandleInput("\r")
+	if !menu.picking || menu.pickStage != 0 {
+		t.Fatalf("expected picking=true pickStage=0 after Enter, got picking=%v stage=%d", menu.picking, menu.pickStage)
+	}
+	menu.HandleInput("\r")
+	if !menu.picking || menu.pickStage != 1 {
+		t.Fatalf("expected pickStage=1 (model list) after selecting provider, got picking=%v stage=%d", menu.picking, menu.pickStage)
+	}
+	menu.HandleInput("\x1b")
+	if !menu.picking || menu.pickStage != 0 {
+		t.Fatalf("expected Esc in stage 1 to return to provider list, got picking=%v stage=%d", menu.picking, menu.pickStage)
+	}
+	menu.HandleInput("\x1b")
+	if menu.picking || closed {
+		t.Fatalf("expected Esc in stage 0 to exit picker without closing menu")
+	}
+	// Narrow width render must not panic or overflow border
+	narrowLines := menu.Render(36)
+	if len(narrowLines) == 0 {
+		t.Fatalf("expected non-empty narrow /model render")
+	}
+
+	// Stage 1 Enter with 0 filter matches must stay in picker
+	menu.HandleInput("\r") // Stage 0
+	menu.HandleInput("\r") // Stage 1
+	menu.HandleInput("zzzznonexistent")
+	menu.HandleInput("\r")
+	if !menu.picking || menu.pickStage != 1 {
+		t.Fatalf("Enter on empty Stage 1 filter should keep picker open, got picking=%v stage=%d", menu.picking, menu.pickStage)
+	}
+	menu.HandleInput("\x1b") // Back to Stage 0
+	menu.HandleInput("\x1b") // Exit picker
+	menu.HandleInput("\x1b") // Close menu
+	if !closed {
+		t.Fatalf("expected Esc to close /model menu")
 	}
 }

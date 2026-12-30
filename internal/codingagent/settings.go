@@ -377,6 +377,8 @@ type settingsWire struct {
 	Terminal               *terminalSettingsWire    `json:"terminal,omitempty"`
 	Images                 *imageSettingsWire       `json:"images,omitempty"`
 	EnabledModels          []string                 `json:"enabledModels,omitzero"`
+	ModelFallbacks         []string                 `json:"modelFallbacks,omitzero"`
+	ModelRoles             map[string]string        `json:"modelRoles,omitempty"`
 	DefaultTools           []string                 `json:"defaultTools,omitzero"`
 	ModelThinkingLevels    map[string]string        `json:"modelThinkingLevels,omitempty"`
 	DoubleEscapeAction     string                   `json:"doubleEscapeAction,omitempty"`
@@ -558,7 +560,9 @@ type Settings struct {
 	webSocketConnectTimeoutInvalid any
 	webSocketConnectTimeoutNull    bool
 	HTTPIdleTimeoutMs              *int     `json:"httpIdleTimeoutMs,omitempty"`
-	EnabledModels                  []string `json:"enabledModels,omitempty"`
+	EnabledModels                  []string          `json:"enabledModels,omitempty"`
+	ModelFallbacks                 []string          `json:"modelFallbacks,omitempty"`
+	ModelRoles                     map[string]string `json:"modelRoles,omitempty"`
 	// DefaultTools is the initial built-in tool selection; nil means the
 	// upstream default read, bash, edit and write.
 	DefaultTools []string `json:"defaultTools,omitempty"`
@@ -1044,6 +1048,8 @@ func cloneSettings(s Settings) Settings {
 		httpIdleTimeoutNull:            s.httpIdleTimeoutNull,
 		CacheWarming:                   s.CacheWarming,
 		EnabledModels:                  slices.Clone(s.EnabledModels),
+		ModelFallbacks:                 slices.Clone(s.ModelFallbacks),
+		ModelRoles:                     maps.Clone(s.ModelRoles),
 		DefaultTools:                   slices.Clone(s.DefaultTools),
 		ModelThinkingLevels:            maps.Clone(s.ModelThinkingLevels),
 		LastChangelogVersion:           s.LastChangelogVersion,
@@ -1153,6 +1159,8 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		Themes:                      s.Themes,
 		EnableSkillCommands:         s.EnableSkillCommands,
 		EnabledModels:               s.EnabledModels,
+		ModelFallbacks:              s.ModelFallbacks,
+		ModelRoles:                  s.ModelRoles,
 		DefaultTools:                s.DefaultTools,
 		ModelThinkingLevels:         s.ModelThinkingLevels,
 		ExtensionChangelogVersions:  s.ExtensionChangelogVersions,
@@ -1400,6 +1408,20 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		}
 	}
 	s.EnabledModels = w.EnabledModels
+	s.ModelFallbacks = w.ModelFallbacks
+	if len(w.ModelRoles) > 0 {
+		normalized := make(map[string]string, len(w.ModelRoles))
+		for k, v := range w.ModelRoles {
+			nk := strings.ToLower(strings.TrimSpace(k))
+			nv := strings.TrimSpace(v)
+			if nk != "" && nv != "" {
+				normalized[nk] = nv
+			}
+		}
+		if len(normalized) > 0 {
+			s.ModelRoles = normalized
+		}
+	}
 	s.DefaultTools = w.DefaultTools
 	s.ModelThinkingLevels = w.ModelThinkingLevels
 	s.ExtensionChangelogVersions = w.ExtensionChangelogVersions
@@ -2151,6 +2173,39 @@ func (sm *SettingsManager) DrainErrors() []SettingsError {
 	out := append([]SettingsError(nil), sm.errors...)
 	sm.errors = nil
 	return out
+}
+
+// LoadErrorSummary returns a concise non-destructive summary of any active
+// global or project settings.json parse/load error, or empty when both loaded cleanly.
+func (sm *SettingsManager) LoadErrorSummary() string {
+	if sm == nil {
+		return ""
+	}
+	sm.mu.RLock()
+	globalErr := sm.globalLoadErr
+	projectErr := sm.projectLoadErr
+	globalPath := sm.GlobalPath()
+	projectPath := ""
+	if sm.cwd != "" {
+		projectPath = filepath.Join(ProjectConfigDir(sm.cwd), "settings.json")
+	}
+	sm.mu.RUnlock()
+	var parts []string
+	if globalErr != nil {
+		if globalPath != "" {
+			parts = append(parts, fmt.Sprintf("settings.json (%s): %v", globalPath, globalErr))
+		} else {
+			parts = append(parts, fmt.Sprintf("global settings.json: %v", globalErr))
+		}
+	}
+	if projectErr != nil {
+		if projectPath != "" {
+			parts = append(parts, fmt.Sprintf("project settings.json (%s): %v", projectPath, projectErr))
+		} else {
+			parts = append(parts, fmt.Sprintf("project settings.json: %v", projectErr))
+		}
+	}
+	return strings.Join(parts, " | ")
 }
 
 // GetGlobalSettings returns the persisted global settings layer.
@@ -3240,6 +3295,32 @@ func (sm *SettingsManager) GetEnabledModels() []string {
 	return readMerged(sm, func(s *Settings) []string { return slices.Clone(s.EnabledModels) })
 }
 
+// GetModelFallbacks returns the ordered list of fallback models ("provider/model" or "model")
+// tried automatically when the active model exhausts retries on a retryable error.
+func (sm *SettingsManager) GetModelFallbacks() []string {
+	return readMerged(sm, func(s *Settings) []string { return slices.Clone(s.ModelFallbacks) })
+}
+
+// GetModelRole returns the configured model spec ("provider/model") for a named
+// system role such as "vision" or "compaction", or "" if unset (inherit active model).
+func (sm *SettingsManager) GetModelRole(role string) string {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return ""
+	}
+	return readMerged(sm, func(s *Settings) string {
+		if s.ModelRoles == nil {
+			return ""
+		}
+		return strings.TrimSpace(s.ModelRoles[key])
+	})
+}
+
+// GetModelRoles returns a copy of all configured system model roles.
+func (sm *SettingsManager) GetModelRoles() map[string]string {
+	return readMerged(sm, func(s *Settings) map[string]string { return maps.Clone(s.ModelRoles) })
+}
+
 // GetShowHardwareCursor returns whether the hardware cursor is shown.
 func (sm *SettingsManager) GetShowHardwareCursor() bool {
 	return readMerged(sm, (*Settings).GetShowHardwareCursor)
@@ -3645,6 +3726,45 @@ func (sm *SettingsManager) SetBlockImages(blocked bool) error {
 // SetEnabledModels sets the list of enabled models for Ctrl+P cycling.
 func (sm *SettingsManager) SetEnabledModels(patterns []string) error {
 	return sm.UpdateGlobal(func(s *Settings) { s.EnabledModels = patterns })
+}
+
+// SetModelFallbacks sets the ordered list of fallback models in global settings.
+func (sm *SettingsManager) SetModelFallbacks(models []string) error {
+	cleaned := make([]string, 0, len(models))
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m != "" {
+			cleaned = append(cleaned, m)
+		}
+	}
+	if len(cleaned) == 0 {
+		cleaned = nil
+	}
+	return sm.UpdateGlobal(func(s *Settings) { s.ModelFallbacks = cleaned })
+}
+
+// SetModelRole sets or clears a named system model role (e.g. "vision", "compaction") in global settings.
+func (sm *SettingsManager) SetModelRole(role, model string) error {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return nil
+	}
+	val := strings.TrimSpace(model)
+	return sm.UpdateGlobal(func(s *Settings) {
+		if val == "" || val == "(inherit)" || val == "(none)" {
+			if s.ModelRoles != nil {
+				delete(s.ModelRoles, key)
+				if len(s.ModelRoles) == 0 {
+					s.ModelRoles = nil
+				}
+			}
+			return
+		}
+		if s.ModelRoles == nil {
+			s.ModelRoles = make(map[string]string)
+		}
+		s.ModelRoles[key] = val
+	})
 }
 
 // GetExtensionsTypescriptRuntime returns the global extensionsTypescriptRuntime setting, or "" when it is unset. A project file cannot set it.
@@ -4425,6 +4545,23 @@ func mergeSettings(global, project Settings) Settings {
 	}
 	if project.EnabledModels != nil {
 		m.EnabledModels = append([]string{}, project.EnabledModels...)
+	}
+	if project.ModelFallbacks != nil {
+		m.ModelFallbacks = append([]string{}, project.ModelFallbacks...)
+	}
+	if project.ModelRoles != nil {
+		merged := make(map[string]string, len(m.ModelRoles)+len(project.ModelRoles))
+		for k, v := range m.ModelRoles {
+			if nk := strings.ToLower(strings.TrimSpace(k)); nk != "" {
+				merged[nk] = strings.TrimSpace(v)
+			}
+		}
+		for k, v := range project.ModelRoles {
+			if nk := strings.ToLower(strings.TrimSpace(k)); nk != "" {
+				merged[nk] = strings.TrimSpace(v)
+			}
+		}
+		m.ModelRoles = merged
 	}
 	if project.NpmCommand != nil {
 		m.NpmCommand = append([]string{}, project.NpmCommand...)

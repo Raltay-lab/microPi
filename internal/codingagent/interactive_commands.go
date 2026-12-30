@@ -580,6 +580,7 @@ func (m *InteractiveMode) buildSlashContext(ctx context.Context) *SlashContext {
 			return false
 		},
 		ShowSettingsSelector: m.runModalSettingsSelector,
+		ShowModelsMenu:       m.openUpiModelsOverlay,
 		PreviewTheme:         m.previewTheme,
 		ThemeSelection: func() string {
 			if selection := m.getThemeSelection(); selection != nil {
@@ -1055,6 +1056,9 @@ func (m *InteractiveMode) buildSlashContext(ctx context.Context) *SlashContext {
 			m.showLoadedResources(false, true)
 			// upstream: packages/coding-agent/src/modes/interactive/interactive-mode.ts:handleReloadCommand saves an implicit project trust, then reports a models.json error, before its status.
 			m.reloadSavedProjectTrust = m.maybeSaveImplicitProjectTrustAfterReload()
+			if m.opts.SettingsManager != nil {
+				m.showRuntimeDiagnostics(CollectSettingsDiagnostics(m.opts.SettingsManager))
+			}
 			m.showModelsJSONError()
 			return nil
 		},
@@ -1432,6 +1436,7 @@ func (m *InteractiveMode) openBtwModal(initialQuestion string) error {
 	if err != nil {
 		return err
 	}
+	m.applyBtwRoleModel(runner)
 
 	m.btwMu.Lock()
 	stopped := m.btwStopped

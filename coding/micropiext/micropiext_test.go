@@ -15,7 +15,7 @@ func TestDesktopResourceLoaderOptionsHonorsDisablePatterns(t *testing.T) {
 	agentDir := t.TempDir()
 
 	opts := DesktopResourceLoaderOptions(cwd, agentDir)
-	wantBuiltins := []string{"builtin:mcp", "builtin:subagents", "builtin:workflows", "builtin:memory", "builtin:fastxiv", "builtin:ollama-cloud", "builtin:websearch"}
+	wantBuiltins := []string{"builtin:mcp", "builtin:subagents", "builtin:workflows", "builtin:ollama-cloud", "builtin:websearch"}
 	// µPi: builtin:feynman is included unless stripped via -tags pig_strip_feynman.
 	if !pigstrip.Has(pigstrip.ListExtensions, "feynman") {
 		wantBuiltins = append(wantBuiltins, "builtin:feynman")
