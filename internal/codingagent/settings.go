@@ -377,9 +377,10 @@ type settingsWire struct {
 	Terminal               *terminalSettingsWire    `json:"terminal,omitempty"`
 	Images                 *imageSettingsWire       `json:"images,omitempty"`
 	EnabledModels          []string                 `json:"enabledModels,omitzero"`
-	ModelFallbacks         []string                 `json:"modelFallbacks,omitzero"`
-	ModelRoles             map[string]string        `json:"modelRoles,omitempty"`
-	DefaultTools           []string                 `json:"defaultTools,omitzero"`
+	ModelFallbacks          []string                 `json:"modelFallbacks,omitzero"`
+	ModelRoles              map[string]string        `json:"modelRoles,omitempty"`
+	ModelRoleThinkingLevels map[string]string        `json:"modelRoleThinkingLevels,omitempty"`
+	DefaultTools            []string                 `json:"defaultTools,omitzero"`
 	ModelThinkingLevels    map[string]string        `json:"modelThinkingLevels,omitempty"`
 	DoubleEscapeAction     string                   `json:"doubleEscapeAction,omitempty"`
 	TreeFilterMode         string                   `json:"treeFilterMode,omitempty"`
@@ -563,6 +564,7 @@ type Settings struct {
 	EnabledModels                  []string          `json:"enabledModels,omitempty"`
 	ModelFallbacks                 []string          `json:"modelFallbacks,omitempty"`
 	ModelRoles                     map[string]string `json:"modelRoles,omitempty"`
+	ModelRoleThinkingLevels        map[string]string `json:"modelRoleThinkingLevels,omitempty"`
 	// DefaultTools is the initial built-in tool selection; nil means the
 	// upstream default read, bash, edit and write.
 	DefaultTools []string `json:"defaultTools,omitempty"`
@@ -1050,6 +1052,7 @@ func cloneSettings(s Settings) Settings {
 		EnabledModels:                  slices.Clone(s.EnabledModels),
 		ModelFallbacks:                 slices.Clone(s.ModelFallbacks),
 		ModelRoles:                     maps.Clone(s.ModelRoles),
+		ModelRoleThinkingLevels:        maps.Clone(s.ModelRoleThinkingLevels),
 		DefaultTools:                   slices.Clone(s.DefaultTools),
 		ModelThinkingLevels:            maps.Clone(s.ModelThinkingLevels),
 		LastChangelogVersion:           s.LastChangelogVersion,
@@ -1161,6 +1164,7 @@ func (s Settings) MarshalJSON() ([]byte, error) {
 		EnabledModels:               s.EnabledModels,
 		ModelFallbacks:              s.ModelFallbacks,
 		ModelRoles:                  s.ModelRoles,
+		ModelRoleThinkingLevels:     s.ModelRoleThinkingLevels,
 		DefaultTools:                s.DefaultTools,
 		ModelThinkingLevels:         s.ModelThinkingLevels,
 		ExtensionChangelogVersions:  s.ExtensionChangelogVersions,
@@ -1420,6 +1424,19 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		}
 		if len(normalized) > 0 {
 			s.ModelRoles = normalized
+		}
+	}
+	if len(w.ModelRoleThinkingLevels) > 0 {
+		normalized := make(map[string]string, len(w.ModelRoleThinkingLevels))
+		for k, v := range w.ModelRoleThinkingLevels {
+			nk := strings.ToLower(strings.TrimSpace(k))
+			nv := strings.ToLower(strings.TrimSpace(v))
+			if nk != "" && nv != "" {
+				normalized[nk] = nv
+			}
+		}
+		if len(normalized) > 0 {
+			s.ModelRoleThinkingLevels = normalized
 		}
 	}
 	s.DefaultTools = w.DefaultTools
@@ -3321,6 +3338,21 @@ func (sm *SettingsManager) GetModelRoles() map[string]string {
 	return readMerged(sm, func(s *Settings) map[string]string { return maps.Clone(s.ModelRoles) })
 }
 
+// GetModelRoleThinkingLevel returns the per-role/slot thinking level override
+// (e.g. "vision", "compaction", "btw", "tier:fast", "fallback:0"), or "" if unset.
+func (sm *SettingsManager) GetModelRoleThinkingLevel(role string) ai.ThinkingLevel {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return ""
+	}
+	return ai.ThinkingLevel(readMerged(sm, func(s *Settings) string {
+		if s.ModelRoleThinkingLevels == nil {
+			return ""
+		}
+		return strings.TrimSpace(s.ModelRoleThinkingLevels[key])
+	}))
+}
+
 // GetShowHardwareCursor returns whether the hardware cursor is shown.
 func (sm *SettingsManager) GetShowHardwareCursor() bool {
 	return readMerged(sm, (*Settings).GetShowHardwareCursor)
@@ -3764,6 +3796,30 @@ func (sm *SettingsManager) SetModelRole(role, model string) error {
 			s.ModelRoles = make(map[string]string)
 		}
 		s.ModelRoles[key] = val
+	})
+}
+
+// SetModelRoleThinkingLevel sets or clears a per-role/slot thinking level override in global settings.
+func (sm *SettingsManager) SetModelRoleThinkingLevel(role string, level ai.ThinkingLevel) error {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return nil
+	}
+	val := strings.ToLower(strings.TrimSpace(string(level)))
+	return sm.UpdateGlobal(func(s *Settings) {
+		if val == "" {
+			if s.ModelRoleThinkingLevels != nil {
+				delete(s.ModelRoleThinkingLevels, key)
+				if len(s.ModelRoleThinkingLevels) == 0 {
+					s.ModelRoleThinkingLevels = nil
+				}
+			}
+			return
+		}
+		if s.ModelRoleThinkingLevels == nil {
+			s.ModelRoleThinkingLevels = make(map[string]string)
+		}
+		s.ModelRoleThinkingLevels[key] = val
 	})
 }
 
@@ -4562,6 +4618,20 @@ func mergeSettings(global, project Settings) Settings {
 			}
 		}
 		m.ModelRoles = merged
+	}
+	if project.ModelRoleThinkingLevels != nil {
+		merged := make(map[string]string, len(m.ModelRoleThinkingLevels)+len(project.ModelRoleThinkingLevels))
+		for k, v := range m.ModelRoleThinkingLevels {
+			if nk := strings.ToLower(strings.TrimSpace(k)); nk != "" {
+				merged[nk] = strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+		for k, v := range project.ModelRoleThinkingLevels {
+			if nk := strings.ToLower(strings.TrimSpace(k)); nk != "" {
+				merged[nk] = strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+		m.ModelRoleThinkingLevels = merged
 	}
 	if project.NpmCommand != nil {
 		m.NpmCommand = append([]string{}, project.NpmCommand...)

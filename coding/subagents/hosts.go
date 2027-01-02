@@ -332,7 +332,11 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 	}
 	targetModel := strings.TrimSpace(spec.Model)
 	if targetModel == "" {
-		targetModel = prevModel
+		// Keep inheriting the root model when the child was already on it (avoids rejecting synthetic test models).
+		rootModel := m.rootSess.Model()
+		if rootModel == nil || prevModel != rootModel.ProviderID()+"/"+rootModel.ID {
+			targetModel = prevModel
+		}
 	}
 	targetThinking := strings.TrimSpace(spec.ThinkingLevel)
 	if targetThinking == "" {

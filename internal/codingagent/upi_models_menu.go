@@ -74,6 +74,8 @@ type upiModelRoleItem struct {
 	Get          func() string
 	Set          func(string) error
 	Reset        func() error
+	GetThinking  func() ai.ThinkingLevel
+	SetThinking  func(ai.ThinkingLevel) error
 }
 
 var upiModelsTabs = []string{
@@ -573,34 +575,38 @@ func (u *UpiModelsMenu) HandleInput(data string) {
 	}
 }
 
-func (u *UpiModelsMenu) thinkingBadgeForSpec(spec string) string {
-	if u.sm == nil {
+func (u *UpiModelsMenu) thinkingBadgeForItem(it *upiModelRoleItem) string {
+	if it == nil || it.GetThinking == nil {
 		return ""
 	}
-	prov, id, ok := strings.Cut(strings.TrimSpace(spec), "/")
-	if !ok || prov == "" || id == "" {
+	val := strings.TrimSpace(it.Get())
+	if it.Tab == 1 && (val == "" || val == "(none)") {
 		return ""
 	}
-	lv := u.sm.GetModelThinkingLevel(prov, id)
+	lv := it.GetThinking()
 	if lv == "" {
-		return "[think:default]"
+		if it.ID == "role-default" {
+			return "[think:default]"
+		}
+		return "[think:inherit]"
 	}
 	return "[think:" + string(lv) + "]"
 }
 
 func (u *UpiModelsMenu) cycleThinkingForItem(it *upiModelRoleItem) {
-	if it == nil || u.sm == nil {
+	if it == nil || u.sm == nil || it.GetThinking == nil || it.SetThinking == nil {
 		return
 	}
-	spec := strings.TrimSpace(it.Get())
-	prov, id, ok := strings.Cut(spec, "/")
-	if !ok || prov == "" || id == "" {
-		u.statusMsg = fmt.Sprintf("Assign a model to %s first (Enter) before setting its thinking level", it.Role)
-		u.statusIsError = true
-		return
+	if it.Tab == 1 {
+		spec := strings.TrimSpace(it.Get())
+		if spec == "" || spec == "(none)" {
+			u.statusMsg = fmt.Sprintf("Assign a model to %s first (Enter) before setting its thinking level", it.Role)
+			u.statusIsError = true
+			return
+		}
 	}
 	levels := []ai.ThinkingLevel{"", "off", "minimal", "low", "medium", "high", "xhigh", "max"}
-	cur := u.sm.GetModelThinkingLevel(prov, id)
+	cur := it.GetThinking()
 	nextIdx := 0
 	for i, lv := range levels {
 		if lv == cur {
@@ -609,21 +615,20 @@ func (u *UpiModelsMenu) cycleThinkingForItem(it *upiModelRoleItem) {
 		}
 	}
 	next := levels[nextIdx]
-	if err := u.sm.SetModelThinkingLevel(prov, id, next); err != nil {
+	if err := it.SetThinking(next); err != nil {
 		u.statusMsg = "Thinking save failed: " + err.Error()
 		u.statusIsError = true
 		return
 	}
-	// If this is the active session model, apply live thinking level via the standard
-	// InteractiveMode path (which clamps to the model, updates transcript, and handles default reset).
-	if u.mode != nil {
-		u.mode.applyModelThinkingLevel(prov, id, string(next))
-	}
 	label := string(next)
 	if label == "" {
-		label = "default"
+		if it.ID == "role-default" {
+			label = "default"
+		} else {
+			label = "inherit"
+		}
 	}
-	u.statusMsg = fmt.Sprintf("Set thinking level for %s = %s", spec, label)
+	u.statusMsg = fmt.Sprintf("Set thinking level for %s = %s", it.Role, label)
 	u.statusIsError = false
 }
 
@@ -665,20 +670,21 @@ func (u *UpiModelsMenu) Render(width int) []string {
 		}
 	}
 
+	pal := upiChromePaletteFor(tui.ActiveTheme())
 	const (
-		rst    = "\x1b[0m"
-		bold   = "\x1b[1m"
-		dim    = "\x1b[2m"
-		accent = "\x1b[38;2;92;176;255m"
-		selBg  = "\x1b[48;2;32;48;72m"
-		selFg  = "\x1b[38;2;240;246;255m"
-		tabBg  = "\x1b[48;2;45;68;104m"
-		tabFg  = "\x1b[1;38;2;255;255;255m"
-		valFg  = "\x1b[38;2;130;224;170m"
-		modFg  = "\x1b[38;2;255;209;102m"
-		errFg  = "\x1b[38;2;255;107;107m"
-		border = "\x1b[38;2;75;95;125m"
+		rst  = "\x1b[0m"
+		bold = "\x1b[1m"
 	)
+	dim := pal.muted
+	accent := pal.accent
+	selBg := pal.selBg
+	selFg := pal.text
+	tabBg := pal.accentBg
+	tabFg := bold + pal.pillFg
+	valFg := pal.success
+	modFg := pal.warning
+	errFg := pal.err
+	border := pal.border
 
 	frameLine := func(content string) string {
 		vis := widthx.VisibleWidth(content)
@@ -917,7 +923,7 @@ func (u *UpiModelsMenu) Render(width int) []string {
 				modMark = "*"
 			}
 			left := prefix + it.Role + modMark
-			thinkBadge := u.thinkingBadgeForSpec(val)
+			thinkBadge := u.thinkingBadgeForItem(&it)
 			right := val
 			if thinkBadge != "" {
 				right = val + "  " + thinkBadge
@@ -1035,7 +1041,16 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 				return sm.SetModelRole(role, v)
 			},
 			Reset: func() error {
-				return sm.SetModelRole(role, "")
+				if err := sm.SetModelRole(role, ""); err != nil {
+					return err
+				}
+				return sm.SetModelRoleThinkingLevel(role, "")
+			},
+			GetThinking: func() ai.ThinkingLevel {
+				return sm.GetModelRoleThinkingLevel(role)
+			},
+			SetThinking: func(lv ai.ThinkingLevel) error {
+				return sm.SetModelRoleThinkingLevel(role, lv)
 			},
 		}
 	}
@@ -1055,11 +1070,66 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 				}
 				return sm.SetExtraPath(v, "subagents", "tiers", tier)
 			},
-			Reset: func() error { return sm.SetExtraPath(nil, "subagents", "tiers", tier) },
+			Reset: func() error {
+				if err := sm.SetExtraPath(nil, "subagents", "tiers", tier); err != nil {
+					return err
+				}
+				return sm.SetModelRoleThinkingLevel("tier:"+tier, "")
+			},
+			GetThinking: func() ai.ThinkingLevel {
+				return sm.GetModelRoleThinkingLevel("tier:" + tier)
+			},
+			SetThinking: func(lv ai.ThinkingLevel) error {
+				return sm.SetModelRoleThinkingLevel("tier:"+tier, lv)
+			},
 		}
 	}
 
 	fallbackSlotItem := func(slot int) upiModelRoleItem {
+		// updateFallbackSlot updates slot (or deletes it when val == "") while keeping
+		// modelRoleThinkingLevels["fallback:<idx>"] aligned with SetModelFallbacks compaction.
+		updateFallbackSlot := func(newVal string) error {
+			oldList := sm.GetModelFallbacks()
+			// Snapshot per-slot thinking levels aligned to oldList.
+			maxSlots := max(len(oldList), slot+1)
+			entries := make([]struct {
+				model    string
+				thinking ai.ThinkingLevel
+			}, maxSlots)
+			for i := range maxSlots {
+				if i < len(oldList) {
+					entries[i].model = strings.TrimSpace(oldList[i])
+				}
+				entries[i].thinking = sm.GetModelRoleThinkingLevel(fmt.Sprintf("fallback:%d", i))
+			}
+			if newVal == "" || newVal == "(none)" {
+				entries[slot].model = ""
+				entries[slot].thinking = ""
+			} else {
+				entries[slot].model = strings.TrimSpace(newVal)
+			}
+			var compactedModels []string
+			var compactedThinking []ai.ThinkingLevel
+			for _, e := range entries {
+				if e.model != "" {
+					compactedModels = append(compactedModels, e.model)
+					compactedThinking = append(compactedThinking, e.thinking)
+				}
+			}
+			if err := sm.SetModelFallbacks(compactedModels); err != nil {
+				return err
+			}
+			for i := range max(maxSlots, 4) {
+				var lv ai.ThinkingLevel
+				if i < len(compactedThinking) {
+					lv = compactedThinking[i]
+				}
+				if err := sm.SetModelRoleThinkingLevel(fmt.Sprintf("fallback:%d", i), lv); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		return upiModelRoleItem{
 			ID:           fmt.Sprintf("fallback-%d", slot+1),
 			Tab:          1,
@@ -1075,26 +1145,16 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 				return "(none)"
 			},
 			Set: func(v string) error {
-				list := sm.GetModelFallbacks()
-				if len(list) <= slot {
-					grown := make([]string, slot+1)
-					copy(grown, list)
-					list = grown
-				}
-				if v == "(none)" {
-					list[slot] = ""
-				} else {
-					list[slot] = strings.TrimSpace(v)
-				}
-				return sm.SetModelFallbacks(list)
+				return updateFallbackSlot(v)
 			},
 			Reset: func() error {
-				list := sm.GetModelFallbacks()
-				if slot < len(list) {
-					list[slot] = ""
-					return sm.SetModelFallbacks(list)
-				}
-				return nil
+				return updateFallbackSlot("")
+			},
+			GetThinking: func() ai.ThinkingLevel {
+				return sm.GetModelRoleThinkingLevel(fmt.Sprintf("fallback:%d", slot))
+			},
+			SetThinking: func(lv ai.ThinkingLevel) error {
+				return sm.SetModelRoleThinkingLevel(fmt.Sprintf("fallback:%d", slot), lv)
 			},
 		}
 	}
@@ -1114,7 +1174,21 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 				}
 				return sm.SetExtraPath(v, "subagents", "roles", role, "model")
 			},
-			Reset: func() error { return sm.SetExtraPath(nil, "subagents", "roles", role, "model") },
+			Reset: func() error {
+				if err := sm.SetExtraPath(nil, "subagents", "roles", role, "model"); err != nil {
+					return err
+				}
+				return sm.SetExtraPath(nil, "subagents", "roles", role, "thinkingLevel")
+			},
+			GetThinking: func() ai.ThinkingLevel {
+				return ai.ThinkingLevel(strings.TrimSpace(sm.GetExtraString("", "subagents", "roles", role, "thinkingLevel")))
+			},
+			SetThinking: func(lv ai.ThinkingLevel) error {
+				if lv == "" {
+					return sm.SetExtraPath(nil, "subagents", "roles", role, "thinkingLevel")
+				}
+				return sm.SetExtraPath(string(lv), "subagents", "roles", role, "thinkingLevel")
+			},
 		}
 	}
 
@@ -1150,6 +1224,25 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 			}
 			if prov, id, ok := strings.Cut(v, "/"); ok && prov != "" && id != "" {
 				return sm.SetDefaultModelAndProvider(prov, id)
+			}
+			return nil
+		},
+		GetThinking: func() ai.ThinkingLevel {
+			if lv := sm.GetDefaultThinkingLevel(); lv != "" {
+				return ai.ThinkingLevel(lv)
+			}
+			return ""
+		},
+		SetThinking: func(lv ai.ThinkingLevel) error {
+			if err := sm.SetDefaultThinkingLevel(lv); err != nil {
+				return err
+			}
+			if m != nil && m.opts.Model != nil {
+				target := string(lv)
+				if target == "" {
+					target = DefaultThinkingLevel
+				}
+				m.applyThinkingLevel(target, false, func(error) {})
 			}
 			return nil
 		},
@@ -1265,10 +1358,19 @@ func (m *InteractiveMode) applyBtwRoleModel(runner *BtwRunner) {
 	}
 	sm := m.opts.SettingsManager
 	btwSpec := strings.TrimSpace(sm.GetModelRole("btw"))
+	fromFastTier := false
 	if btwSpec == "" || strings.EqualFold(btwSpec, "(inherit)") || strings.EqualFold(btwSpec, "(none)") {
 		btwSpec = strings.TrimSpace(sm.GetExtraString("", "subagents", "tiers", "fast"))
+		fromFastTier = btwSpec != "" && !strings.EqualFold(btwSpec, "(inherit)") && !strings.EqualFold(btwSpec, "(none)")
+	}
+	btwThinking := sm.GetModelRoleThinkingLevel("btw")
+	if btwThinking == "" && fromFastTier {
+		btwThinking = sm.GetModelRoleThinkingLevel("tier:fast")
 	}
 	if btwSpec == "" || strings.EqualFold(btwSpec, "(inherit)") || strings.EqualFold(btwSpec, "(none)") {
+		if btwThinking != "" && m.opts.Model != nil {
+			runner.SetModel(m.opts.Model, btwThinking)
+		}
 		return
 	}
 	btwModel, err := m.opts.ModelBuilder(btwSpec)
@@ -1283,8 +1385,7 @@ func (m *InteractiveMode) applyBtwRoleModel(runner *BtwRunner) {
 		}
 		id = btwModel.ID
 	}
-	var btwThinking ai.ThinkingLevel
-	if prov != "" && id != "" {
+	if btwThinking == "" && prov != "" && id != "" {
 		btwThinking = sm.GetModelThinkingLevel(prov, id)
 	}
 	runner.SetModel(btwModel, btwThinking)

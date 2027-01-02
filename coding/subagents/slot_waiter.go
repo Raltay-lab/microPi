@@ -385,3 +385,107 @@ func (m *Manager) acquireInvokeSlot(ctx context.Context, cfg Config, spec Invoke
 		}
 	}
 }
+
+// acquireTurnSlot acquires a concurrency slot for a follow-up turn on an already-registered
+// idle subagent (woken via send_message / inbox) and atomically sets inst.running = true
+// under m.mu so woken idle subagents never bypass subagents.maxConcurrent or per-host caps.
+func (m *Manager) acquireTurnSlot(ctx context.Context, inst *subagentInstance) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var waiter *slotWaiter
+	defer func() {
+		if waiter != nil {
+			m.mu.Lock()
+			m.removeSlotWaiterLocked(waiter)
+			m.notifySlotWaitersLocked()
+			m.mu.Unlock()
+		}
+	}()
+
+	notifiedWaiting := false
+	for {
+		cfg := m.Config()
+
+		m.mu.Lock()
+		if m.disposed {
+			m.mu.Unlock()
+			return errors.New("subagent manager is disposed")
+		}
+		inst.mu.Lock()
+		inactive := inst.closed || inst.killed || inst.suppressParentNotify
+		alreadyRunning := inst.running
+		hostName := inst.hostName
+		parentID := inst.parentID
+		if !inactive && alreadyRunning {
+			inst.inFlightTools = 0
+			inst.steerInterrupted = false
+			inst.verdict = nil
+		}
+		inst.mu.Unlock()
+		if inactive {
+			m.mu.Unlock()
+			return errors.New("subagent is no longer active")
+		}
+		if alreadyRunning {
+			m.mu.Unlock()
+			return nil
+		}
+
+		runningCount := m.runningSlotCountLocked()
+		canRun := runningCount < cfg.MaxConcurrent && m.isFirstEligibleWaiterLocked(cfg, waiter, runningCount)
+		if canRun && strings.TrimSpace(hostName) != "" {
+			if _, hostErr := m.resolveHostLocked(cfg, hostName); hostErr != nil && errors.Is(hostErr, errHostAtCapacity) {
+				canRun = false
+			}
+		}
+
+		if canRun {
+			inst.mu.Lock()
+			if inst.closed || inst.killed || inst.suppressParentNotify {
+				inst.mu.Unlock()
+				m.mu.Unlock()
+				return errors.New("subagent is no longer active")
+			}
+			inst.running = true
+			inst.inFlightTools = 0
+			inst.steerInterrupted = false
+			inst.verdict = nil
+			inst.mu.Unlock()
+
+			if waiter != nil {
+				m.removeSlotWaiterLocked(waiter)
+				waiter = nil
+			}
+			m.notifySlotWaitersLocked()
+			m.mu.Unlock()
+			return nil
+		}
+
+		if waiter == nil {
+			waiter = &slotWaiter{
+				parentID: parentID,
+				hostSpec: hostName,
+				ch:       make(chan struct{}, 1),
+			}
+			m.slotWaiters = append(m.slotWaiters, waiter)
+		}
+		waitCh := waiter.ch
+		m.mu.Unlock()
+
+		if !notifiedWaiting && inst.handle != nil {
+			notifiedWaiting = true
+			inst.handle.Update(func(j *jobs.Job) {
+				j.StateDetail = "waiting for slot"
+			})
+		}
+
+		select {
+		case <-waitCh:
+			continue
+		case <-ctx.Done():
+			return fmt.Errorf("subagent turn wait cancelled: %w", ctx.Err())
+		}
+	}
+}

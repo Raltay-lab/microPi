@@ -84,8 +84,8 @@ func (s *Session) prepareRun(ctx context.Context, trigger extension.BeforeAgentS
 		s.applyPromptToolLoadout(s.admittedToolNames(run.SelectedTools))
 		return nil, err
 	}
-	// µPi: skip local docsearch auto-recall while SSH remote routing is active or docsearch is skipped (e.g. ephemeral worktrees).
-	if !s.remoteActive() && !s.skipDocsearch {
+	// µPi: skip local docsearch auto-recall while SSH remote routing is active, docsearch is skipped (e.g. ephemeral worktrees), or project context is withheld.
+	if !s.remoteActive() && !s.skipDocsearch && !s.noProjectContext {
 		run.Messages = icodingagent.DocsearchRecallMessages(ctx, s.CWD(), trigger, run.Messages)
 	}
 	p.run, p.systemPrompt, p.messages = run, run.SystemPrompt, run.Messages

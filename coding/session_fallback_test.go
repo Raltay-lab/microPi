@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/coding/extension/host/inproc"
 )
 
 func registerFallbackTestModels(t *testing.T, session *Session, provider ai.Provider, modelIDs ...string) {
@@ -346,4 +348,28 @@ func TestModelFallback_AllFailEmitsBalancedEndAndNoNilMapPanic(t *testing.T) {
 	// Calling resetFallbackTried must keep map non-nil safe on repeated resets.
 	harness.session.resetFallbackTried()
 	harness.session.resetFallbackTried()
+}
+
+func TestReplaceRunnerPreservesHostSessionForWorkflows(t *testing.T) {
+	harness := newRecoveryHarness(t, harnessOptions{})
+	var gotSess *Session
+	reloaded := inproc.NewRunner([]extension.Extension{{
+		Name: "wf-probe",
+		Commands: map[string]extension.RegisteredCommand{
+			"probe-wf": {
+				Name: "probe-wf",
+				Handler: func(ctx context.Context, _ string) error {
+					gotSess = SessionFromContext(ctx)
+					return nil
+				},
+			},
+		},
+	}}, harness.session.CWD())
+	harness.session.ReplaceRunner(reloaded)
+	if !reloaded.ExecuteCommand(context.Background(), "probe-wf", "") {
+		t.Fatal("expected probe-wf command to execute")
+	}
+	if gotSess != harness.session {
+		t.Fatalf("SessionFromContext after ReplaceRunner = %v, want %v", gotSess, harness.session)
+	}
 }

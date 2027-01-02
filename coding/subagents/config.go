@@ -6,6 +6,7 @@ package subagents
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -144,8 +145,11 @@ type RoleSpec struct {
 	EnableSubagents bool     `json:"enableSubagents"`
 	EnableMCP       bool     `json:"enableMcp"`
 	ReadOnlyBash    bool     `json:"readOnlyBash"`
-	AllowTestBash   bool     `json:"allowTestBash"`
-	Tools           []string `json:"tools,omitempty"`
+	AllowTestBash    bool     `json:"allowTestBash"`
+	Tools            []string `json:"tools,omitempty"`
+	ToolsSpecified   bool     `json:"toolsSpecified,omitempty"`
+	NoProjectContext bool     `json:"noProjectContext,omitempty"`
+	NoSkills         bool     `json:"noSkills,omitempty"`
 }
 
 // BuiltinRoleNames lists all built-in subagent role names in canonical display order.
@@ -339,12 +343,21 @@ func parseMarkdownRole(filename, content string) (RoleSpec, bool) {
 		if idx := strings.Index(rest, "\n---"); idx >= 0 {
 			fm := rest[:idx]
 			body = strings.TrimSpace(rest[idx+4:])
+			inToolsList := false
 			for line := range strings.SplitSeq(fm, "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || strings.HasPrefix(line, "#") {
+				trimmed := strings.TrimSpace(line)
+				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 					continue
 				}
-				k, v, found := strings.Cut(line, ":")
+				if inToolsList && strings.HasPrefix(trimmed, "-") {
+					item := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "-")), `"'`)
+					if item != "" {
+						spec.Tools = append(spec.Tools, item)
+					}
+					continue
+				}
+				inToolsList = false
+				k, v, found := strings.Cut(trimmed, ":")
 				if !found {
 					continue
 				}
@@ -378,13 +391,24 @@ func parseMarkdownRole(filename, content string) (RoleSpec, bool) {
 						spec.ReadOnlyBash = false
 					}
 				case "tools":
-					v = strings.Trim(v, "[]")
-					for part := range strings.SplitSeq(v, ",") {
+					spec.ToolsSpecified = true
+					spec.Tools = []string{}
+					rawVal := strings.TrimSpace(v)
+					if rawVal == "" {
+						inToolsList = true
+						break
+					}
+					rawVal = strings.Trim(rawVal, "[]")
+					for part := range strings.SplitSeq(rawVal, ",") {
 						t := strings.Trim(strings.TrimSpace(part), `"'`)
 						if t != "" {
 							spec.Tools = append(spec.Tools, t)
 						}
 					}
+				case "inheritprojectcontext", "inherit_project_context":
+					spec.NoProjectContext = !parseBoolString(v)
+				case "inheritskills", "inherit_skills":
+					spec.NoSkills = !parseBoolString(v)
 				}
 			}
 		}
@@ -409,7 +433,16 @@ func parseBoolString(v string) bool {
 }
 
 // ResolveModel selects a *ai.Model for a subagent given explicit request, role override, tier map, and parent fallback.
+// For an explicit provider/id pin that cannot be resolved, it returns nil instead of misrouting or falling back.
 func ResolveModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested string, roleDefault string, parentModel *ai.Model) *ai.Model {
+	m, _ := ResolveModelChecked(runtime, cfg, roleName, requested, roleDefault, parentModel)
+	return m
+}
+
+// ResolveModelChecked selects a *ai.Model for a subagent given explicit request, role override, tier map, and parent fallback.
+// When an explicit provider/id pin (containing "/") cannot be resolved in runtime, it returns an explicit error instead of
+// misrouting via cross-provider substring match or falling back to parentModel.
+func ResolveModelChecked(runtime *coding.ModelRuntime, cfg Config, roleName, requested string, roleDefault string, parentModel *ai.Model) (*ai.Model, error) {
 	candidate := strings.TrimSpace(requested)
 	if candidate == "" || strings.EqualFold(candidate, "inherit") {
 		if ov, ok := cfg.Roles[strings.ToLower(roleName)]; ok && ov.Model != "" && !strings.EqualFold(ov.Model, "inherit") {
@@ -419,28 +452,37 @@ func ResolveModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested 
 		}
 	}
 	if candidate == "" || strings.EqualFold(candidate, "inherit") {
-		return parentModel
+		return parentModel, nil
 	}
 	lowerTier := strings.ToLower(candidate)
 	if mapped, ok := cfg.Tiers[lowerTier]; ok {
 		if mapped == "" || strings.EqualFold(mapped, "inherit") {
-			return parentModel
+			return parentModel, nil
 		}
 		candidate = mapped
 	} else if lowerTier == "fast" || lowerTier == "balanced" || lowerTier == "strong" {
-		return parentModel
+		return parentModel, nil
 	}
+	isPinned := strings.Contains(candidate, "/")
 	if runtime == nil {
-		return parentModel
+		if isPinned {
+			return nil, fmt.Errorf("cannot resolve pinned model %q: model runtime is unavailable", candidate)
+		}
+		return parentModel, nil
 	}
 	if prov, id, ok := strings.Cut(candidate, "/"); ok {
 		prov = strings.TrimSpace(prov)
 		id = strings.TrimSpace(id)
-		if runtime.HasConfiguredAuth(prov) {
-			if m := runtime.GetModel(prov, id); m != nil {
-				return m
-			}
+		if prov == "" || id == "" {
+			return nil, fmt.Errorf("invalid pinned model %q: expected provider/modelId", candidate)
 		}
+		if !runtime.HasConfiguredAuth(prov) {
+			return nil, fmt.Errorf("cannot resolve pinned model %q: provider %q has no configured auth", candidate, prov)
+		}
+		if m := runtime.GetModel(prov, id); m != nil {
+			return m, nil
+		}
+		return nil, fmt.Errorf("cannot resolve pinned model %q: model %q not found for provider %q", candidate, id, prov)
 	}
 	// Match by exact ID or case-insensitive substring among authenticated runtime models.
 	models := runtime.RuntimeModels()
@@ -451,7 +493,7 @@ func ResolveModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested 
 		}
 		if strings.EqualFold(rm.ID, candidate) {
 			if m := runtime.GetModel(rm.Provider, rm.ID); m != nil {
-				return m
+				return m, nil
 			}
 		}
 	}
@@ -461,11 +503,11 @@ func ResolveModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested 
 		}
 		if strings.Contains(strings.ToLower(rm.ID), lower) || strings.Contains(strings.ToLower(rm.Provider+"/"+rm.ID), lower) {
 			if m := runtime.GetModel(rm.Provider, rm.ID); m != nil {
-				return m
+				return m, nil
 			}
 		}
 	}
-	return parentModel
+	return parentModel, nil
 }
 
 // ResolveThinkingLevel selects and clamps the thinking level for a subagent.

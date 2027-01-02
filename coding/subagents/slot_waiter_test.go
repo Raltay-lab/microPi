@@ -880,3 +880,134 @@ func TestWaitForSlotFIFONoQueueJumpingAndDefaultFailFast(t *testing.T) {
 		t.Fatal("timed out waiting for new caller after w1 left queue")
 	}
 }
+
+// TestWokenIdleSubagentsRespectMaxConcurrent is the regression test for Issue #105:
+// launches two subagents under maxConcurrent: 1, lets both finish Turn 1 and become idle,
+// then wakes both simultaneously via SendMessage and verifies peak concurrent Turn 2 == 1.
+func TestWokenIdleSubagentsRespectMaxConcurrent(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		activeWakeTurn int
+		peakWakeTurn   int
+		wakeDoneCount  int
+	)
+	firstWakeEntered := make(chan struct{})
+	releaseFirstWake := make(chan struct{})
+	allWakesDone := make(chan struct{})
+	var firstWakeOnce sync.Once
+
+	cwd := t.TempDir()
+	agentDir := t.TempDir()
+	writeSubagentAgentSettings(t, agentDir, `{"subagents": {"maxConcurrent": 1, "waitForSlot": true}}`)
+
+	sess, _ := newTestRootSessionWithProvider(t, cwd, agentDir, &gatedSlotProvider{
+		onStream: func(prompt string) {
+			if strings.Contains(prompt, "WAKE-TURN") {
+				mu.Lock()
+				activeWakeTurn++
+				if activeWakeTurn > peakWakeTurn {
+					peakWakeTurn = activeWakeTurn
+				}
+				mu.Unlock()
+
+				firstWakeOnce.Do(func() {
+					close(firstWakeEntered)
+					<-releaseFirstWake
+				})
+
+				mu.Lock()
+				activeWakeTurn--
+				wakeDoneCount++
+				if wakeDoneCount == 2 {
+					close(allWakesDone)
+				}
+				mu.Unlock()
+			}
+		},
+	})
+	mgr := ForSession(sess)
+	if mgr == nil {
+		t.Fatal("expected subagent manager")
+	}
+	defer ReleaseSession(sess)
+
+	// Launch subagent 1 and wait for it to finish Turn 1 and go idle (also verifies no self-deadlock at maxConcurrent=1).
+	res1, err := mgr.Invoke(context.Background(), InvokeSpec{
+		TypeName: "research",
+		Role:     "Woken Worker 1",
+		Prompt:   "INIT-1",
+		OneShot:  false,
+	})
+	if err != nil {
+		t.Fatalf("Invoke 1 failed: %v", err)
+	}
+	waitForIdle := func(id string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			inst := mgr.lookup(id)
+			if inst != nil {
+				inst.mu.Lock()
+				running := inst.running
+				inst.mu.Unlock()
+				if !running {
+					return
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("subagent %s did not become idle in time", id)
+	}
+	waitForIdle(res1.ID)
+
+	// Launch subagent 2 and wait for it to finish Turn 1 and go idle.
+	res2, err := mgr.Invoke(context.Background(), InvokeSpec{
+		TypeName: "research",
+		Role:     "Woken Worker 2",
+		Prompt:   "INIT-2",
+		OneShot:  false,
+	})
+	if err != nil {
+		t.Fatalf("Invoke 2 failed: %v", err)
+	}
+	waitForIdle(res2.ID)
+
+	// Wake BOTH idle subagents simultaneously.
+	if _, err := mgr.SendMessage("root", res1.ID, "WAKE-TURN-1"); err != nil {
+		t.Fatalf("SendMessage 1 failed: %v", err)
+	}
+	if _, err := mgr.SendMessage("root", res2.ID, "WAKE-TURN-2"); err != nil {
+		t.Fatalf("SendMessage 2 failed: %v", err)
+	}
+
+	// Wait for the first woken subagent to enter its turn, then give the second plenty of time
+	// to violate maxConcurrent=1 if the bug were present.
+	select {
+	case <-firstWakeEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for first woken turn to start")
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	mu.Lock()
+	peakWhileHeld := peakWakeTurn
+	mu.Unlock()
+	if peakWhileHeld != 1 {
+		close(releaseFirstWake)
+		t.Fatalf("maxConcurrent=1 bypassed while first woken turn was active: peakWakeTurn = %d, want 1", peakWhileHeld)
+	}
+
+	close(releaseFirstWake)
+	select {
+	case <-allWakesDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for both woken turns to complete")
+	}
+
+	mu.Lock()
+	finalPeak := peakWakeTurn
+	mu.Unlock()
+	if finalPeak != 1 {
+		t.Fatalf("final peakWakeTurn = %d, want 1", finalPeak)
+	}
+}

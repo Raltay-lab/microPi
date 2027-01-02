@@ -114,3 +114,72 @@ func TestUpiPluginStore_CloneDiscoverToggleAndPreserveOtherPaths(t *testing.T) {
 	}
 	t.Logf("=== /settings TAB 9: EXTENSIONS ===\n%s", rendered)
 }
+
+// µPi: guards immediate missing-Go warning when enabling a go.mod extension in Tab 9.
+func TestUpiPluginStore_MissingGoToolchainWarning(t *testing.T) {
+	agentDir := t.TempDir()
+	sm := NewSettingsManager(t.TempDir(), agentDir)
+	repoDir := PluginRepoDir(sm)
+
+	for _, rel := range []string{"extensions/go-ext", "extensions/plain-ext", "skills/go-skill"} {
+		if err := os.MkdirAll(filepath.Join(repoDir, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "package.json"), []byte(`{"name":"micropi-plugins"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, goModRel := range []string{"extensions/go-ext/go.mod", "skills/go-skill/go.mod"} {
+		if err := os.WriteFile(filepath.Join(repoDir, goModRel), []byte("module example.com/test\n\ngo 1.26\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	origHook := resolveGoToolchain
+	t.Cleanup(func() { resolveGoToolchain = origHook })
+
+	goExt := UpiPluginEntry{ID: "go-ext", Name: "Extension: go-ext", Kind: UpiPluginKindExtension, RelPath: "extensions/go-ext"}
+	plainExt := UpiPluginEntry{ID: "plain-ext", Name: "Extension: plain-ext", Kind: UpiPluginKindExtension, RelPath: "extensions/plain-ext"}
+	goSkill := UpiPluginEntry{ID: "go-skill", Name: "Skills: go-skill", Kind: UpiPluginKindSkillPack, RelPath: "skills/go-skill"}
+
+	// Missing Go toolchain warns non-fatally for go.mod extensions only.
+	resolveGoToolchain = func() error { return exec.ErrNotFound }
+
+	msg, err := SetPluginEntryEnabled(context.Background(), sm, goExt, true)
+	if err != nil {
+		t.Fatalf("SetPluginEntryEnabled(go-ext, true): %v", err)
+	}
+	wantWarn := "Enabled Extension: go-ext — Go toolchain missing/outdated; run 'upi setup go' before /reload"
+	if msg != wantWarn {
+		t.Fatalf("msg = %q, want %q", msg, wantWarn)
+	}
+	if got := PluginEntryStatus(sm, goExt); got != "enabled" {
+		t.Fatalf("go-ext status = %q, want enabled (warning must be non-fatal)", got)
+	}
+
+	msg, err = SetPluginEntryEnabled(context.Background(), sm, plainExt, true)
+	if err != nil {
+		t.Fatalf("SetPluginEntryEnabled(plain-ext, true): %v", err)
+	}
+	if msg != "Enabled Extension: plain-ext — run /reload to apply live" {
+		t.Fatalf("plain-ext msg = %q, want no Go warning", msg)
+	}
+
+	msg, err = SetPluginEntryEnabled(context.Background(), sm, goSkill, true)
+	if err != nil {
+		t.Fatalf("SetPluginEntryEnabled(go-skill, true): %v", err)
+	}
+	if msg != "Enabled Skills: go-skill — run /reload to apply live" {
+		t.Fatalf("go-skill msg = %q, want no Go warning", msg)
+	}
+
+	// Present Go toolchain emits the normal enabled message even for go.mod extensions.
+	resolveGoToolchain = func() error { return nil }
+	msg, err = SetPluginEntryEnabled(context.Background(), sm, goExt, true)
+	if err != nil {
+		t.Fatalf("SetPluginEntryEnabled(go-ext, true) with Go: %v", err)
+	}
+	if msg != "Enabled Extension: go-ext — run /reload to apply live" {
+		t.Fatalf("go-ext with Go msg = %q, want no warning", msg)
+	}
+}

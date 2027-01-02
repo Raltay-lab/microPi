@@ -40,9 +40,13 @@ func (s *Session) defaultCompaction(ctx context.Context, prep compaction.Compact
 	// Skip cached-prefix reuse if a dedicated compaction role model is configured
 	// (avoid eager auth lookup here; resolve lazily inside the returned closure).
 	hasCompactionRole := s.services != nil && s.SettingsManager() != nil && s.SettingsManager().GetModelRole("compaction") != ""
+	var compactionRoleThinking ai.ThinkingLevel
+	if s.services != nil && s.SettingsManager() != nil {
+		compactionRoleThinking = s.SettingsManager().GetModelRoleThinkingLevel("compaction")
+	}
 	var next *nextRequest
 	var nextErr error
-	if !hasCompactionRole && reason != "overflow" && compaction.CachedPrefixEnabled() {
+	if !hasCompactionRole && compactionRoleThinking == "" && reason != "overflow" && compaction.CachedPrefixEnabled() {
 		next, nextErr = s.nextRequest(ctx, prep)
 	}
 	return func(ctx context.Context) (compaction.CompactionResult, error) {
@@ -55,6 +59,9 @@ func (s *Session) defaultCompaction(ctx context.Context, prep compaction.Compact
 		request, err := s.prepareSummarizationRequest(ctx, model)
 		if err != nil {
 			return compaction.CompactionResult{}, err
+		}
+		if compactionRoleThinking != "" && request.model != nil {
+			request.thinkingLevel = ai.ClampThinkingLevel(request.model, ai.ModelThinkingLevel(compactionRoleThinking))
 		}
 		// µPi: Pi's own summary sits beside the user's messages (session-manager.ts userMessagesBefore): it need not restate them
 		// (agent-session.ts _runDefaultCompaction, keptUserMessagesInstruction).

@@ -125,6 +125,26 @@ func (u *UpiSettingsMenu) clampSelection(visible int) {
 	if u.selected >= visible {
 		u.selected = visible - 1
 	}
+	if u.scrollOffset < 0 {
+		u.scrollOffset = 0
+	}
+	if u.scrollOffset > u.selected {
+		u.scrollOffset = u.selected
+	}
+}
+
+func (u *UpiSettingsMenu) rebuildKeepingSelection(selectedID string) {
+	u.items = buildUpiSettingsItems(u.mode, u.sm)
+	indices := u.filteredItems()
+	if selectedID != "" {
+		for pos, idx := range indices {
+			if u.items[idx].ID == selectedID {
+				u.selected = pos
+				break
+			}
+		}
+	}
+	u.clampSelection(len(indices))
 }
 
 func (u *UpiSettingsMenu) currentItem(indices []int) *upiSettingItem {
@@ -332,12 +352,28 @@ func (u *UpiSettingsMenu) HandleInput(data string) {
 		u.activateCurrentItem(indices)
 	case data == "r":
 		if it := u.currentItem(indices); it != nil && it.Reset != nil {
+			selectedID := it.ID
+			wasKind := it.Kind
+			beforeVal := ""
+			if it.Get != nil {
+				beforeVal = it.Get()
+			}
 			if err := it.Reset(); err != nil {
 				u.statusMsg = "Reset failed: " + err.Error()
 				u.statusIsError = true
 			} else {
-				u.statusMsg = fmt.Sprintf("Reset %s -> %s", it.JSONKey, it.DefaultValue)
-				u.statusIsError = false
+				if wasKind == upiSettingAction {
+					if beforeVal == "not installed" {
+						u.statusMsg = fmt.Sprintf("%s is not installed", it.Label)
+					} else {
+						u.statusMsg = fmt.Sprintf("Disabled %s — run /reload to apply live", it.Label)
+					}
+					u.statusIsError = false
+					u.rebuildKeepingSelection(selectedID)
+				} else {
+					u.statusMsg = fmt.Sprintf("Reset %s -> %s", it.JSONKey, it.DefaultValue)
+					u.statusIsError = false
+				}
 			}
 		}
 	}
@@ -423,7 +459,7 @@ func (u *UpiSettingsMenu) activateCurrentItem(indices []int) {
 			u.statusIsError = false
 		}
 		if rebuild {
-			u.items = buildUpiSettingsItems(u.mode, u.sm)
+			u.rebuildKeepingSelection(it.ID)
 		}
 	}
 }
@@ -455,15 +491,16 @@ func (u *UpiSettingsMenu) Render(width int) []string {
 		rows = 10
 	}
 
-	accent := "\x1b[38;2;212;169;83m" // brushed µPi gold
-	accentBold := "\x1b[1;38;2;212;169;83m"
-	pillActive := "\x1b[1;38;2;18;18;20;48;2;212;169;83m"
-	dim := "\x1b[38;2;130;132;140m"
-	text := "\x1b[38;2;228;228;232m"
-	valueFg := "\x1b[38;2;126;214;168m"
-	errFg := "\x1b[38;2;235;111;146m"
-	border := "\x1b[38;2;72;74;82m"
-	selBg := "\x1b[48;2;36;36;40m"
+	pal := upiChromePaletteFor(tui.ActiveTheme())
+	accent := pal.accent
+	accentBold := pal.accentBold
+	pillActive := pal.pillActive
+	dim := pal.muted
+	text := pal.text
+	valueFg := pal.success
+	errFg := pal.err
+	border := pal.border
+	selBg := pal.selBg
 	rst := "\x1b[0m"
 
 	innerW := width - 2
@@ -735,6 +772,30 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 				return sm.SetExtraPath(n, path...)
 			},
 			Reset: func() error { return sm.SetExtraPath(nil, path...) },
+		}
+	}
+
+	keybindItem := func(id, label, action, defKey, desc string) upiSettingItem {
+		km := func() *KeybindingsManager {
+			if m != nil && m.keybindings != nil {
+				return m.keybindings
+			}
+			if sm != nil && sm.AgentDir() != "" {
+				return NewKeybindingsManager(sm.AgentDir())
+			}
+			return DefaultKeybindingsManager()
+		}
+		return upiSettingItem{
+			ID:           id,
+			Category:     5,
+			Label:        label,
+			JSONKey:      "keybindings." + action,
+			Description:  desc + " Type a key (e.g. alt+a, ctrl+j, f2, shift+tab), comma-separated keys, 'none' to disable, or 'r' to reset.",
+			DefaultValue: defKey,
+			Kind:         upiSettingText,
+			Get:          func() string { return km().GetActionKeysString(action) },
+			Set:          func(v string) error { return km().SetActionKeys(action, v) },
+			Reset:        func() error { return km().SetActionKeys(action, "default") },
 		}
 	}
 
@@ -1446,6 +1507,17 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Set:          func(v string) error { return sm.SetTreeFilterMode(v) },
 			Reset:        func() error { return sm.SetTreeFilterMode("default") },
 		},
+		keybindItem("kb-activity-toggle", "Keybind: Activity drawer", "app.activity.toggle", "alt+a", "Toggle the Live Activity drawer."),
+		keybindItem("kb-jobs-hub", "Keybind: Fullscreen Hub", "app.jobs.hub", "alt+j", "Open the Fullscreen Hydra Hub / background jobs view."),
+		keybindItem("kb-model-select", "Keybind: Model selector", "app.model.select", "ctrl+l", "Open the /model selector overlay."),
+		keybindItem("kb-thinking-cycle", "Keybind: Cycle thinking level", "app.thinking.cycle", "shift+tab", "Cycle the active thinking level."),
+		keybindItem("kb-model-cycle", "Keybind: Cycle next model", "app.model.cycleForward", "ctrl+p", "Cycle forward through scoped/enabled models."),
+		keybindItem("kb-tools-expand", "Keybind: Toggle tool output", "app.tools.expand", "ctrl+o", "Expand or collapse tool call outputs."),
+		keybindItem("kb-thinking-toggle", "Keybind: Toggle thinking blocks", "app.thinking.toggle", "ctrl+t", "Show or collapse reasoning/thinking blocks."),
+		keybindItem("kb-deck-chat", "Keybind: Deck tab 1 (Chat)", "app.deck.chat", "alt+1", "Switch focus to the Chat view."),
+		keybindItem("kb-deck-jobs", "Keybind: Deck tab 2 (Hub)", "app.deck.jobs", "alt+2", "Open the Fullscreen Hub tab."),
+		keybindItem("kb-deck-models", "Keybind: Deck tab 3 (Models)", "app.deck.models", "alt+3", "Open the /model panel."),
+		keybindItem("kb-deck-settings", "Keybind: Deck tab 4 (Settings)", "app.deck.settings", "alt+4", "Open the /settings menu."),
 		{
 			ID:           "autocomplete-max-visible",
 			Category:     5,
@@ -1749,13 +1821,13 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Kind:         upiSettingAction,
 			Get:          func() string { return PluginEntryStatus(sm, e) },
 			Action: func() (string, bool, error) {
-				wasInstalled := IsPluginRepoInstalled(sm)
 				enable := PluginEntryStatus(sm, e) != "enabled"
 				msg, err := SetPluginEntryEnabled(context.Background(), sm, e, enable)
 				if err != nil {
 					return "", false, err
 				}
-				return msg, !wasInstalled, nil
+				// µPi: always rebuild so declarative plugin settings appear/disappear live.
+				return msg, true, nil
 			},
 			Reset: func() error {
 				_, err := SetPluginEntryEnabled(context.Background(), sm, e, false)
@@ -1763,6 +1835,9 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			},
 		})
 	}
+
+	// µPi: append generic declarative plugin settings declared via settings.schema.json.
+	items = append(items, BuildPluginSettingsItems(sm)...)
 
 	return items
 }
