@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/MichaelKinsy/PiG/coding/extension"
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 )
 
@@ -32,8 +31,8 @@ const (
 )
 
 var (
-	// fastxivFetchLocks coalesces concurrent fastxivext.FetchPaper calls targeting the same
-	// (dataDir, arxivID) pair so duplicate network downloads are avoided while sharing the disk cache.
+	// fastxivFetchLocks coalesces concurrent fetchArxivPaper calls targeting the same
+	// (writeDir, arxivID) pair so duplicate network downloads are avoided while sharing the disk cache.
 	fastxivFetchLocks keyedMutex
 
 	paperReadParamsSchema = json.RawMessage(`{
@@ -139,18 +138,20 @@ func canonicalizeArxivID(raw string) string {
 	return bare
 }
 
-func fetchFastxivPaperSerialized(
+func fetchArxivPaperSerialized(
 	ctx context.Context,
 	httpClient *http.Client,
-	baseURL, dataDir, arxivID, format string,
-) (fastxivext.FetchedPaper, error) {
+	baseURL, writeDir string,
+	readDirs []string,
+	arxivID, format string,
+) (arxivFetchedPaper, error) {
 	normID := canonicalizeArxivID(arxivID)
-	// Lock per (dataDir, arxivID) rather than per format because FetchPaper(..., "html", ...)
-	// internally falls back to FetchPaper(..., "pdf", ...) on HTTP 404 and writes <id>.pdf.tmp.
-	key := filepath.Clean(strings.TrimSpace(dataDir)) + "\x00" + normID
+	// Lock per (writeDir, arxivID) rather than per format because fetchArxivPaper(..., "html", ...)
+	// internally falls back to fetchArxivPaper(..., "pdf", ...) on HTTP 404 and writes <id>.pdf.tmp.
+	key := filepath.Clean(strings.TrimSpace(writeDir)) + "\x00" + normID
 	unlock := fastxivFetchLocks.lock(key)
 	defer unlock()
-	return fastxivext.FetchPaper(ctx, httpClient, baseURL, dataDir, normID, format, "")
+	return fetchArxivPaper(ctx, httpClient, baseURL, writeDir, readDirs, normID, format)
 }
 
 type docReaderConfig struct {
@@ -158,16 +159,16 @@ type docReaderConfig struct {
 	validateURL    func(*url.URL) bool
 	arxivHTMLBase  string
 	ar5ivHTMLBase  string
-	arxivBaseURL   string // passed to fastxivext.FetchPaper (empty -> https://arxiv.org)
-	fastxivDataDir string // override for fastxivext.LoadSettings().DataDir in tests
+	arxivBaseURL   string // passed to fetchArxivPaper (empty -> https://arxiv.org)
+	fastxivDataDir string // override for resolveArxivPaperDirs in tests
 	timeout        time.Duration
 }
 
-func (c *docReaderConfig) resolveFastxivDataDir() string {
+func (c *docReaderConfig) resolveArxivCacheDirs() (writeDir string, readDirs []string) {
 	if c != nil && strings.TrimSpace(c.fastxivDataDir) != "" {
-		return c.fastxivDataDir
+		return resolveArxivPaperDirs(c.fastxivDataDir)
 	}
-	return fastxivext.LoadSettings().DataDir
+	return resolveArxivPaperDirs("")
 }
 
 func docHTTPClientFor(cfg *docReaderConfig, timeout time.Duration) *http.Client {
@@ -277,13 +278,13 @@ func readArxivPaper(
 	maxChars int,
 ) (extension.AgentToolResult, error) {
 	var attempts []string
-	var preFetchedPDF *fastxivext.FetchedPaper
+	var preFetchedPDF *arxivFetchedPaper
 	var annotation *annotationEntry
 	if entry, found := lookupAnnotation(rawSource); found {
 		annotation = &entry
 	}
 
-	// Step A: arXiv HTML (disk-cached via fastxivext.FetchPaper) -> ar5iv HTML (skipped when prefer_latex is true).
+	// Step A: arXiv HTML (disk-cached via fetchArxivPaper) -> ar5iv HTML (skipped when prefer_latex is true).
 	if !args.PreferLatex {
 		htmlRes, fbPDF, botReason, err := fetchArxivHTMLViaFastxiv(ctx, cfg, arxivID)
 		if botReason != "" {
@@ -355,7 +356,7 @@ func readArxivPaper(
 		attempts = append(attempts, fmt.Sprintf("ar5iv_html: %v", ar5ivErr))
 	}
 
-	// Step B: arXiv LaTeX e-print source via fastxivext.FetchPaper(..., "source", "").
+	// Step B: arXiv LaTeX e-print source via fetchArxivPaper(..., "source").
 	latexRes, latexErr := fetchArxivLatexSource(ctx, cfg, arxivID)
 	if latexErr == nil {
 		res := buildPaperReadResult(paperReadResult{
@@ -376,7 +377,7 @@ func readArxivPaper(
 	if ctx.Err() != nil {
 		return extension.AgentToolResult{}, ctx.Err()
 	}
-	if errors.Is(latexErr, fastxivext.ErrCaptchaOrRateLimit) {
+	if errors.Is(latexErr, errArxivCaptchaOrRateLimit) {
 		attempts = append(attempts, fmt.Sprintf("arxiv_latex: %v", latexErr))
 		return jsonToolResult(paperReadResult{
 			Status:     "blocked_antibot",
@@ -390,9 +391,9 @@ func readArxivPaper(
 	}
 	attempts = append(attempts, fmt.Sprintf("arxiv_latex: %v", latexErr))
 
-	// Step C: arXiv PDF cached via fastxivext.FetchPaper(..., "pdf", "") (reusing any 404 fallback PDF) + host pdftotext.
+	// Step C: arXiv PDF cached via fetchArxivPaper(..., "pdf") (reusing any 404 fallback PDF) + host pdftotext.
 	if _, binErr := popplerCfg.findBin("pdftotext"); binErr == nil {
-		var fetchedPDF fastxivext.FetchedPaper
+		var fetchedPDF arxivFetchedPaper
 		var pdfFetchErr error
 		if preFetchedPDF != nil {
 			fetchedPDF = *preFetchedPDF
@@ -403,8 +404,8 @@ func readArxivPaper(
 			}
 			httpClient := docHTTPClientFor(cfg, timeout)
 			baseURL := resolveArxivBaseURL(cfg)
-			dataDir := cfg.resolveFastxivDataDir()
-			fetchedPDF, pdfFetchErr = fetchFastxivPaperSerialized(ctx, httpClient, baseURL, dataDir, arxivID, "pdf")
+			writeDir, readDirs := cfg.resolveArxivCacheDirs()
+			fetchedPDF, pdfFetchErr = fetchArxivPaperSerialized(ctx, httpClient, baseURL, writeDir, readDirs, arxivID, "pdf")
 		}
 		if pdfFetchErr == nil {
 			text, pdfErr := extractPDFTextWithPoppler(ctx, popplerCfg, fetchedPDF.Path, args.Pages)
@@ -427,7 +428,7 @@ func readArxivPaper(
 			if ctx.Err() != nil {
 				return extension.AgentToolResult{}, ctx.Err()
 			}
-			if errors.Is(pdfFetchErr, fastxivext.ErrCaptchaOrRateLimit) {
+			if errors.Is(pdfFetchErr, errArxivCaptchaOrRateLimit) {
 				attempts = append(attempts, fmt.Sprintf("arxiv_pdf_fetch: %v", pdfFetchErr))
 				return jsonToolResult(paperReadResult{
 					Status:     "blocked_antibot",

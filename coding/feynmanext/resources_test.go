@@ -94,6 +94,17 @@ func TestMaterializedThemeAndSkillsValidateWithRealLoaders(t *testing.T) {
 	if theme.Name != "feynman" {
 		t.Fatalf("loaded theme name = %q, want %q", theme.Name, "feynman")
 	}
+	colors := theme.GetResolvedThemeColors()
+	if got := colors["warning"]; got != "#dbbc7f" {
+		t.Fatalf("feynman theme warning = %q, want #dbbc7f", got)
+	}
+	if got := colors["customMessageLabel"]; got != "#7fbbb3" {
+		t.Fatalf("feynman theme customMessageLabel = %q, want #7fbbb3", got)
+	}
+	if colors["warning"] == colors["muted"] || colors["customMessageLabel"] == colors["muted"] {
+		t.Fatalf("feynman theme accents must differ from muted (%q): warning=%q customMessageLabel=%q",
+			colors["muted"], colors["warning"], colors["customMessageLabel"])
+	}
 
 	// Validate all 5 materialized SKILL.md files with microPi's real skill loader and diagnostics.
 	var loadedNames []string

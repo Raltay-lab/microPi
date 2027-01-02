@@ -1400,6 +1400,8 @@ func (m *Manager) LastVerdict(id string) (*Verdict, bool) {
 		return nil, false
 	}
 	cp := *inst.lastVerdict
+	cp.BlockingFindings = slices.Clone(inst.lastVerdict.BlockingFindings)
+	cp.AdvisoryFindings = slices.Clone(inst.lastVerdict.AdvisoryFindings)
 	return &cp, true
 }
 

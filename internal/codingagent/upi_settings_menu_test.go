@@ -1,11 +1,14 @@
 package codingagent
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/MichaelKinsy/PiG/internal/pigstrip"
 	"github.com/MichaelKinsy/PiG/tui"
 )
 
@@ -415,4 +418,150 @@ func TestUpiModelsMenuThinkingIsIndependentPerRole(t *testing.T) {
 	if got := sm.GetModelRoleThinkingLevel("fallback:1"); got != "" {
 		t.Fatalf("stale fallback:1 thinking = %q, want empty", got)
 	}
+}
+
+// µPi: guards that /model Tab 3 gates feynman-* roles on MICROPI_FEYNMAN and feynman.json enabled state,
+// and that model and per-role thinking overrides round-trip via subagents.roles.feynman-*.
+func TestUpiModelsMenuFeynmanWorkflowRoles(t *testing.T) {
+	feynmanRoles := []string{
+		"feynman-researcher",
+		"feynman-writer",
+		"feynman-verifier",
+		"feynman-reviewer",
+	}
+
+	assertRolesPresence := func(t *testing.T, menu *UpiModelsMenu, wantPresent bool) {
+		t.Helper()
+		for _, role := range feynmanRoles {
+			it := menu.findByID("wf-role-" + role)
+			if wantPresent && it == nil {
+				t.Errorf("expected Tab 3 item wf-role-%s when Feynman is enabled", role)
+			}
+			if !wantPresent && it != nil {
+				t.Errorf("expected Tab 3 item wf-role-%s to be omitted when Feynman is disabled", role)
+			}
+			if wantPresent && it != nil {
+				if it.Tab != 2 {
+					t.Errorf("role %s Tab = %d, want 2", role, it.Tab)
+				}
+				wantKey := "subagents.roles." + role + ".model"
+				if it.JSONKey != wantKey {
+					t.Errorf("role %s JSONKey = %q, want %q", role, it.JSONKey, wantKey)
+				}
+			}
+		}
+	}
+
+	t.Run("omitted when disabled or absent", func(t *testing.T) {
+		t.Setenv("MICROPI_FEYNMAN", "")
+		agentDir := t.TempDir()
+		sm := NewSettingsManager(t.TempDir(), agentDir)
+		menu := NewUpiModelsMenu(nil, sm, func() int { return 30 }, nil)
+		assertRolesPresence(t, menu, false)
+
+		if err := os.WriteFile(filepath.Join(agentDir, "feynman.json"), []byte(`{"enabled": false}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		menuDisabled := NewUpiModelsMenu(nil, sm, func() int { return 30 }, nil)
+		assertRolesPresence(t, menuDisabled, false)
+	})
+
+	t.Run("exposed via feynman.json with round-trip model and thinking", func(t *testing.T) {
+		t.Setenv("MICROPI_FEYNMAN", "")
+		agentDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(agentDir, "feynman.json"), []byte(`{"enabled": true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sm := NewSettingsManager(t.TempDir(), agentDir)
+		menu := NewUpiModelsMenu(nil, sm, func() int { return 30 }, nil)
+		assertRolesPresence(t, menu, true)
+
+		menu.HandleInput("3")
+		var plain []string
+		for _, line := range menu.Render(104) {
+			plain = append(plain, ansiStripRe.ReplaceAllString(line, ""))
+		}
+		tab3 := strings.Join(plain, "\n")
+		for _, role := range feynmanRoles {
+			if !strings.Contains(tab3, role) {
+				t.Errorf("expected rendered Tab 3 to include %q:\n%s", role, tab3)
+			}
+		}
+
+		for _, role := range feynmanRoles {
+			it := menu.findByID("wf-role-" + role)
+			wantModel := "anthropic/" + role + "-model"
+			if err := it.Set(wantModel); err != nil {
+				t.Fatalf("Set(%s): %v", role, err)
+			}
+			if err := it.SetThinking("high"); err != nil {
+				t.Fatalf("SetThinking(%s): %v", role, err)
+			}
+			if got := sm.GetExtraString("", "subagents", "roles", role, "model"); got != wantModel {
+				t.Errorf("stored model for %s = %q, want %q", role, got, wantModel)
+			}
+			if got := sm.GetExtraString("", "subagents", "roles", role, "thinkingLevel"); got != "high" {
+				t.Errorf("stored thinkingLevel for %s = %q, want high", role, got)
+			}
+			if got := it.Get(); got != wantModel {
+				t.Errorf("menu Get(%s) = %q, want %q", role, got, wantModel)
+			}
+			if got := it.GetThinking(); got != "high" {
+				t.Errorf("menu GetThinking(%s) = %q, want high", role, got)
+			}
+			if err := it.Reset(); err != nil {
+				t.Fatalf("Reset(%s): %v", role, err)
+			}
+			if got := sm.GetExtraString("", "subagents", "roles", role, "model"); got != "" {
+				t.Errorf("after Reset, model for %s = %q, want empty", role, got)
+			}
+			if got := sm.GetExtraString("", "subagents", "roles", role, "thinkingLevel"); got != "" {
+				t.Errorf("after Reset, thinkingLevel for %s = %q, want empty", role, got)
+			}
+		}
+	})
+
+	t.Run("exposed via MICROPI_FEYNMAN=1 with round-trip", func(t *testing.T) {
+		t.Setenv("MICROPI_FEYNMAN", "1")
+		sm := NewSettingsManager(t.TempDir(), t.TempDir())
+		menu := NewUpiModelsMenu(nil, sm, func() int { return 30 }, nil)
+		assertRolesPresence(t, menu, true)
+
+		it := menu.findByID("wf-role-feynman-verifier")
+		if err := it.Set("google/gemini-3.5-pro"); err != nil {
+			t.Fatal(err)
+		}
+		if err := it.SetThinking("medium"); err != nil {
+			t.Fatal(err)
+		}
+		if got := sm.GetExtraString("", "subagents", "roles", "feynman-verifier", "model"); got != "google/gemini-3.5-pro" {
+			t.Errorf("stored model = %q, want google/gemini-3.5-pro", got)
+		}
+		if got := sm.GetExtraString("", "subagents", "roles", "feynman-verifier", "thinkingLevel"); got != "medium" {
+			t.Errorf("stored thinkingLevel = %q, want medium", got)
+		}
+	})
+
+	t.Run("MICROPI_FEYNMAN=0 overrides feynman.json enabled true", func(t *testing.T) {
+		t.Setenv("MICROPI_FEYNMAN", "0")
+		agentDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(agentDir, "feynman.json"), []byte(`{"enabled": true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sm := NewSettingsManager(t.TempDir(), agentDir)
+		menu := NewUpiModelsMenu(nil, sm, func() int { return 30 }, nil)
+		assertRolesPresence(t, menu, false)
+	})
+
+	t.Run("hidden when feynman extension is stripped", func(t *testing.T) {
+		t.Cleanup(pigstrip.Strip(pigstrip.ListExtensions, "feynman"))
+		t.Setenv("MICROPI_FEYNMAN", "1")
+		agentDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(agentDir, "feynman.json"), []byte(`{"enabled": true}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sm := NewSettingsManager(t.TempDir(), agentDir)
+		menu := NewUpiModelsMenu(nil, sm, func() int { return 30 }, nil)
+		assertRolesPresence(t, menu, false)
+	})
 }

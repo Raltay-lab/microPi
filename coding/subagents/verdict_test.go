@@ -392,7 +392,12 @@ func TestManagerLastVerdict(t *testing.T) {
 	m := &Manager{instances: map[string]*subagentInstance{
 		"running": {running: true, lastVerdict: &Verdict{Decision: VerdictPass, Summary: "stale"}},
 		"none":    {running: false, lastVerdict: nil},
-		"done":    {running: false, lastVerdict: &Verdict{Decision: VerdictFail, Summary: "missing citation"}},
+		"done": {running: false, lastVerdict: &Verdict{
+			Decision:         VerdictFail,
+			Summary:          "missing citation",
+			BlockingFindings: []VerdictFinding{{ClauseRef: "R1", Evidence: "cite missing"}},
+			AdvisoryFindings: []string{"minor polish"},
+		}},
 	}}
 	if v, ok := m.LastVerdict("unknown"); ok || v != nil {
 		t.Fatalf("unknown LastVerdict = (%+v, %v), want (nil, false)", v, ok)
@@ -404,14 +409,21 @@ func TestManagerLastVerdict(t *testing.T) {
 		t.Fatalf("verdict-less LastVerdict = (%+v, %v), want (nil, false)", v, ok)
 	}
 	v, ok := m.LastVerdict("done")
-	if !ok || v == nil || v.Decision != VerdictFail || v.Summary != "missing citation" {
-		t.Fatalf("done LastVerdict = (%+v, %v), want fail/missing citation", v, ok)
+	if !ok || v == nil || v.Decision != VerdictFail || v.Summary != "missing citation" ||
+		len(v.BlockingFindings) != 1 || v.BlockingFindings[0].ClauseRef != "R1" ||
+		len(v.AdvisoryFindings) != 1 || v.AdvisoryFindings[0] != "minor polish" {
+		t.Fatalf("done LastVerdict = (%+v, %v), want fail/missing citation with findings", v, ok)
 	}
-	// Mutating the returned copy must not alter internal state.
+	// Mutating the returned copy (including slice elements) must not alter internal state.
 	v.Decision = VerdictPass
 	v.Summary = "mutated"
+	v.BlockingFindings[0].ClauseRef = "MUTATED"
+	v.BlockingFindings[0].Evidence = "mutated"
+	v.AdvisoryFindings[0] = "mutated advisory"
 	v2, ok2 := m.LastVerdict("done")
-	if !ok2 || v2 == nil || v2.Decision != VerdictFail || v2.Summary != "missing citation" {
+	if !ok2 || v2 == nil || v2.Decision != VerdictFail || v2.Summary != "missing citation" ||
+		len(v2.BlockingFindings) != 1 || v2.BlockingFindings[0].ClauseRef != "R1" || v2.BlockingFindings[0].Evidence != "cite missing" ||
+		len(v2.AdvisoryFindings) != 1 || v2.AdvisoryFindings[0] != "minor polish" {
 		t.Fatalf("defensive copy violated: %+v, %v", v2, ok2)
 	}
 

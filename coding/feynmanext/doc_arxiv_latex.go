@@ -14,8 +14,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 )
 
 const (
@@ -53,7 +51,7 @@ type latexExtractResult struct {
 	Warnings   []string
 }
 
-// fetchArxivLatexSource reuses fastxivext.FetchPaper(..., "source", "") via a keyed mutex
+// fetchArxivLatexSource uses fetchArxivPaperSerialized(..., "source") via a keyed mutex
 // to download/cache the arXiv e-print source bundle and extract it into structured Markdown.
 func fetchArxivLatexSource(ctx context.Context, cfg *docReaderConfig, arxivID string) (latexExtractResult, error) {
 	timeout := docHTMLTimeout
@@ -61,17 +59,15 @@ func fetchArxivLatexSource(ctx context.Context, cfg *docReaderConfig, arxivID st
 		timeout = cfg.timeout
 	}
 	httpClient := docHTTPClientFor(cfg, timeout)
-	var baseURL, dataDir string
+	var baseURL string
 	if cfg != nil {
 		baseURL = cfg.arxivBaseURL
-		dataDir = cfg.resolveFastxivDataDir()
-	} else {
-		dataDir = fastxivext.LoadSettings().DataDir
 	}
+	writeDir, readDirs := cfg.resolveArxivCacheDirs()
 
-	fetched, err := fetchFastxivPaperSerialized(ctx, httpClient, baseURL, dataDir, arxivID, "source")
+	fetched, err := fetchArxivPaperSerialized(ctx, httpClient, baseURL, writeDir, readDirs, arxivID, "source")
 	if err != nil {
-		return latexExtractResult{}, fmt.Errorf("fetch arXiv source via fastxivext: %w", err)
+		return latexExtractResult{}, fmt.Errorf("fetch arXiv source: %w", err)
 	}
 
 	data, err := readFileBounded(fetched.Path, latexMaxArchiveBytes+1)

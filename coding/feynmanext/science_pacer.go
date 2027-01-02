@@ -17,8 +17,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 )
 
 const (
@@ -287,9 +285,11 @@ func defaultScienceClient() *scienceClient {
 		pubmedRetryWait:     defaultPubMedRetryWait,
 		epmcRetryBase:       defaultEPMCRetryBase,
 		epmcRetryMax:        defaultEPMCRetryMax,
-		fastxivEnabledFn:    fastxivext.IsEnabled,
+		fastxivEnabledFn: func() bool {
+			return loadFastxivDiskSettings().Enabled
+		},
 		fastxivDataDirFn: func() string {
-			return fastxivext.LoadSettings().DataDir
+			return loadFastxivDiskSettings().DataDir
 		},
 	}
 	c.openAlexSemanticPacer = newRequestPacer(nowFn, sleepFn)

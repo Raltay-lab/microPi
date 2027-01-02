@@ -17,8 +17,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 )
 
 func newTestScienceClient(baseURL string) *scienceClient {
@@ -479,7 +477,7 @@ func TestScienceArxivFastxivCacheHitLiveMissesAndVersionPreservation(t *testing.
 
 	// Populate a temporary fastxiv corpus directory with one cached bare paper (2405.11111).
 	fastxivDir := t.TempDir()
-	cachedPaper := fastxivext.Paper{
+	cachedPaper := fastxivCorpusPaper{
 		ID:         "2405.11111",
 		Title:      "Cached Local Paper",
 		Authors:    []string{"Alice Cache", "Bob Local"},
@@ -488,11 +486,11 @@ func TestScienceArxivFastxivCacheHitLiveMissesAndVersionPreservation(t *testing.
 		DOI:        "10.1000/cached",
 		Abstract:   "Abstract served directly from fastxiv local corpus.",
 	}
-	cachedPath := filepath.Join(fastxivDir, "corpus", fastxivext.RelPath(cachedPaper.ID))
+	cachedPath := filepath.Join(fastxivDir, "corpus", fastxivCorpusRelPath(cachedPaper.ID))
 	if err := os.MkdirAll(filepath.Dir(cachedPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(cachedPath, []byte(cachedPaper.ToMarkdown()), 0o600); err != nil {
+	if err := os.WriteFile(cachedPath, []byte(formatFastxivCorpusMarkdown(cachedPaper)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

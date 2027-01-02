@@ -11,7 +11,6 @@ import (
 
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 )
 
@@ -164,16 +163,24 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 	activeSet := collectActiveToolSet(api, sess)
 	mcpServers := detectMCPServers(api, sess, allTools)
 
-	// FastXiV status.
-	fx := fastxivext.LoadSettings()
-	fxStatus := "disabled (hint: run /fastxiv enable and /fastxiv harvest)"
-	if fx.Enabled {
-		lastH := fastxivext.LastHarvest(filepath.Join(fx.DataDir, "state.json"))
+	// FastXiV status (3 states: enabled, disabled, not installed).
+	fx := loadFastxivDiskSettings()
+	hasArxivTool := slices.ContainsFunc(allTools, func(t extension.ToolInfo) bool {
+		return strings.HasPrefix(t.Name, "arxiv_")
+	})
+	var fxStatus string
+	switch {
+	case fx.Enabled:
+		lastH := fastxivLastHarvest(filepath.Join(fx.DataDir, "state.json"))
 		if lastH == "" {
 			fxStatus = "enabled, not yet harvested (hint: run /fastxiv harvest)"
 		} else {
 			fxStatus = "enabled, last harvest " + lastH
 		}
+	case hasArxivTool || fastxivSettingsFileExists():
+		fxStatus = "disabled (hint: run /fastxiv enable and /fastxiv harvest)"
+	default:
+		fxStatus = "not installed (hint: enable FastXiV in /settings -> Extensions tab, then /reload and /fastxiv enable)"
 	}
 
 	// µPi: websearch status (zero-config since microPi 0.5.19; opt-out via MICROPI_WEB_SEARCH=0 or settings.json).
@@ -249,6 +256,21 @@ func (e *feynmanExt) formatStatusCardWithAPI(api extension.API, sess *coding.Ses
 	return strings.Join(lines, "\n")
 }
 
+func formatVisionRoleStatus(sess *coding.Session) string {
+	if sess == nil || sess.SettingsManager() == nil {
+		return "vision role=inherits session model"
+	}
+	sm := sess.SettingsManager()
+	role := sm.GetModelRole("vision")
+	if role == "" {
+		return "vision role=inherits session model"
+	}
+	if think := sm.GetModelRoleThinkingLevel("vision"); think != "" {
+		return fmt.Sprintf("vision role=%s [think:%s]", role, think)
+	}
+	return "vision role=" + role
+}
+
 func formatImageBudgetStatus(sess *coding.Session, enabled bool) string {
 	b := coding.ImageBudgetOverrides{}
 	if sess != nil {
@@ -257,16 +279,17 @@ func formatImageBudgetStatus(sess *coding.Session, enabled bool) string {
 		b = feynmanImageBudgets
 	}
 
+	visionStatus := formatVisionRoleStatus(sess)
 	if b != (coding.ImageBudgetOverrides{}) {
-		summary := fmt.Sprintf("working-set=%d, prune=%d/%d (Feynman; vision sidecall=2048 tok)",
-			b.MaxWorkingSetImages, b.ImagePruneTrigger, b.ImagePruneKeepRecent)
+		summary := fmt.Sprintf("working-set=%d, prune=%d/%d (Feynman; vision sidecall=2048 tok, %s)",
+			b.MaxWorkingSetImages, b.ImagePruneTrigger, b.ImagePruneKeepRecent, visionStatus)
 		if sess != nil && !enabled {
 			return summary + "; /reload restores 8, 6/2"
 		}
 		return summary
 	}
 
-	summary := "working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok)"
+	summary := fmt.Sprintf("working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok, %s)", visionStatus)
 	if sess != nil && enabled {
 		return fmt.Sprintf("%s; /reload applies %d, %d/%d",
 			summary,

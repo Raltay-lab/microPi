@@ -2,11 +2,15 @@ package codingagent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/internal/pigstrip"
 	"github.com/MichaelKinsy/PiG/tui"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
@@ -1248,7 +1252,7 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 		},
 	}
 
-	return []upiModelRoleItem{
+	items := []upiModelRoleItem{
 		// Tab 0: Core Roles
 		defaultItem,
 		systemRoleItem("vision", "Dedicated vision model for image-bearing turns and inspect_image sidecalls (even if default is text-only)."),
@@ -1274,6 +1278,50 @@ func buildUpiModelRoleItems(m *InteractiveMode, sm *SettingsManager, menu *UpiMo
 		workflowRoleItem("orchestrator", "Coordinator role (/swarm, /teamwork, /goal)."),
 		workflowRoleItem("sentinel", "Lightweight watchdog/monitoring role (/swarm, /goal)."),
 	}
+	// µPi: expose Feynman subagent roles in Tab 3 only when builtin:feynman is enabled.
+	if isFeynmanEnabledForMenu(sm) {
+		items = append(items,
+			workflowRoleItem("feynman-researcher", "Primary evidence gathering across scholarly papers, web sources, repos, and datasets."),
+			workflowRoleItem("feynman-writer", "Strictly offline draft and brief synthesis from collected research notes."),
+			workflowRoleItem("feynman-verifier", "Citation anchoring, URL/paper ID verification, and provenance checking."),
+			workflowRoleItem("feynman-reviewer", "Skeptical research critique and adversarial evidence-integrity review."),
+		)
+	}
+	return items
+}
+
+// µPi: mirrors coding/feynmanext LoadSettings/IsEnabled without importing coding/feynmanext (avoids import cycle).
+// Also returns false when feynman is stripped (e.g., -tags pig_strip_feynman or runtime stripping).
+func isFeynmanEnabledForMenu(sm *SettingsManager) bool {
+	if pigstrip.Has(pigstrip.ListExtensions, "feynman") {
+		return false
+	}
+	if env := strings.ToLower(strings.TrimSpace(os.Getenv("MICROPI_FEYNMAN"))); env != "" {
+		switch env {
+		case "1", "true", "on", "yes", "enabled":
+			return true
+		case "0", "false", "off", "no", "disabled":
+			return false
+		}
+	}
+	agentDir := ""
+	if sm != nil {
+		agentDir = strings.TrimSpace(sm.AgentDir())
+	}
+	if agentDir == "" {
+		agentDir = DefaultAgentDir()
+	}
+	raw, err := os.ReadFile(filepath.Join(agentDir, "feynman.json"))
+	if err != nil {
+		return false
+	}
+	var disk struct {
+		Enabled bool `json:"enabled"`
+	}
+	if json.Unmarshal(raw, &disk) != nil {
+		return false
+	}
+	return disk.Enabled
 }
 
 // openUpiModelsOverlay opens the OMP-style /models overlay in InteractiveMode.

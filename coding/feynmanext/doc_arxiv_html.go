@@ -17,7 +17,6 @@ import (
 
 	"golang.org/x/net/html"
 
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 )
 
@@ -60,7 +59,7 @@ func fetchArxivHTMLViaFastxiv(
 	ctx context.Context,
 	cfg *docReaderConfig,
 	arxivID string,
-) (res htmlPaperResult, fallbackPDF *fastxivext.FetchedPaper, antiBotReason string, err error) {
+) (res htmlPaperResult, fallbackPDF *arxivFetchedPaper, antiBotReason string, err error) {
 	baseURL := resolveArxivBaseURL(cfg)
 	checkURL := "https://arxiv.org/html/" + arxivID
 	if baseURL != "" {
@@ -86,21 +85,21 @@ func fetchArxivHTMLViaFastxiv(
 	defer cancel()
 
 	client := docHTTPClientFor(cfg, timeout)
-	dataDir := cfg.resolveFastxivDataDir()
+	writeDir, readDirs := cfg.resolveArxivCacheDirs()
 
-	fetched, fetchErr := fetchFastxivPaperSerialized(reqCtx, client, baseURL, dataDir, arxivID, "html")
+	fetched, fetchErr := fetchArxivPaperSerialized(reqCtx, client, baseURL, writeDir, readDirs, arxivID, "html")
 	if fetchErr != nil {
-		if errors.Is(fetchErr, fastxivext.ErrCaptchaOrRateLimit) {
-			return htmlPaperResult{URL: checkURL, Source: "arxiv_html"}, nil, "fastxiv_captcha_or_rate_limit", fetchErr
+		if errors.Is(fetchErr, errArxivCaptchaOrRateLimit) {
+			return htmlPaperResult{URL: checkURL, Source: "arxiv_html"}, nil, "arxiv_captcha_or_rate_limit", fetchErr
 		}
 		return htmlPaperResult{}, nil, "", fetchErr
 	}
 	if fetched.Format == "pdf" {
 		fb := fetched
-		return htmlPaperResult{}, &fb, "", errors.New("HTML unavailable (fastxiv fallback pdf)")
+		return htmlPaperResult{}, &fb, "", errors.New("HTML unavailable (fallback pdf)")
 	}
 	if fetched.Format != "html" {
-		return htmlPaperResult{}, nil, "", fmt.Errorf("unexpected fastxiv format %q", fetched.Format)
+		return htmlPaperResult{}, nil, "", fmt.Errorf("unexpected cached arXiv format %q", fetched.Format)
 	}
 
 	body, readErr := readFileBounded(fetched.Path, docHTMLMaxBytes+1)

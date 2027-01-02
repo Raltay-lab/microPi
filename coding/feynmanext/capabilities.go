@@ -324,8 +324,8 @@ func buildBeforeAgentStartMessage(now time.Time, cap capabilitySnapshot, blockin
 	b.WriteString("Workflow hint: when the user makes a natural-language research request, you may suggest a matching workflow command (`/deepresearch`, `/lit`, `/audit`, `/compare`, `/draft`, `/recipe`, `/replicate`, `/review`, `/summarize`, or `/log`).\n")
 
 	if blockingMode != "" {
-		if blockingMode == "plan" {
-			b.WriteString("Mode guard: `/plan` read-only mode is active; do not start mutating research workflows, write/MCP subagents, or `/skill:docker` and `/skill:preview` until `/plan` exits.\n")
+		if blockingMode == "plan" || blockingMode == "formal-design" {
+			fmt.Fprintf(&b, "Mode guard: `/%s` read-only mode is active; do not start mutating research workflows, write/MCP subagents, or `/skill:docker` and `/skill:preview` until `/%s` exits.\n", blockingMode, blockingMode)
 		} else {
 			fmt.Fprintf(&b, "Mode guard: `/%s` mode is active; do not start exclusive Feynman workflows until `/%s` exits.\n", blockingMode, blockingMode)
 		}
@@ -350,7 +350,7 @@ func formatArxivCapability(cap capabilitySnapshot) string {
 		parts = append(parts, "science_search (source=arxiv)")
 	}
 	if len(parts) == 0 {
-		return "none active (enable /fastxiv or connect alphaxiv MCP via `/feynman alphaxiv-mcp`)"
+		return "none active (enable FastXiV in /settings -> Extensions tab, then /reload and /fastxiv enable, or connect alphaxiv MCP via `/feynman alphaxiv-mcp`)"
 	}
 	return strings.Join(parts, "; ")
 }

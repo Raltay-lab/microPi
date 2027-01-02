@@ -130,6 +130,8 @@ func feynmanRoleSpecs() []subagents.RoleSpec {
 			EnableWrite:     true,
 			EnableSubagents: false,
 			EnableMCP:       false,
+			ToolsSpecified:  true,
+			NoSkills:        true,
 			Tools:           slices.Clone(feynmanWriterOfflineTools),
 			SystemPrompt:    feynmanWriterPrompt,
 		},

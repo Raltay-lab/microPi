@@ -151,6 +151,8 @@ func cloneVerdict(v *subagents.Verdict) *subagents.Verdict {
 		return nil
 	}
 	cp := *v
+	cp.BlockingFindings = slices.Clone(v.BlockingFindings)
+	cp.AdvisoryFindings = slices.Clone(v.AdvisoryFindings)
 	return &cp
 }
 
@@ -1046,17 +1048,87 @@ func extractVerdictValue(raw any) *subagents.Verdict {
 	case *subagents.Verdict:
 		return cloneVerdict(v)
 	case subagents.Verdict:
-		cp := v
-		return &cp
+		return cloneVerdict(&v)
 	case map[string]any:
 		decision := strings.ToLower(strings.TrimSpace(stringField(v, "decision")))
 		if decision != subagents.VerdictPass && decision != subagents.VerdictFail {
 			return nil
 		}
 		return &subagents.Verdict{
-			Decision: decision,
-			Summary:  strings.TrimSpace(stringField(v, "summary")),
+			Decision:         decision,
+			Summary:          strings.TrimSpace(stringField(v, "summary")),
+			BlockingFindings: extractVerdictFindings(v["blocking_findings"]),
+			AdvisoryFindings: extractVerdictStrings(v["advisory_findings"]),
 		}
+	default:
+		return nil
+	}
+}
+
+func extractVerdictFindings(raw any) []subagents.VerdictFinding {
+	if raw == nil {
+		return nil
+	}
+	switch items := raw.(type) {
+	case []subagents.VerdictFinding:
+		var out []subagents.VerdictFinding
+		for _, f := range items {
+			ref := strings.TrimSpace(f.ClauseRef)
+			ev := strings.TrimSpace(f.Evidence)
+			if ref != "" && ev != "" {
+				out = append(out, subagents.VerdictFinding{ClauseRef: ref, Evidence: ev})
+			}
+		}
+		return out
+	case []any:
+		var out []subagents.VerdictFinding
+		for _, elem := range items {
+			switch f := elem.(type) {
+			case subagents.VerdictFinding:
+				ref := strings.TrimSpace(f.ClauseRef)
+				ev := strings.TrimSpace(f.Evidence)
+				if ref != "" && ev != "" {
+					out = append(out, subagents.VerdictFinding{ClauseRef: ref, Evidence: ev})
+				}
+			case map[string]any:
+				ref := strings.TrimSpace(stringField(f, "clause_ref"))
+				ev := strings.TrimSpace(stringField(f, "evidence"))
+				if ref != "" && ev != "" {
+					out = append(out, subagents.VerdictFinding{ClauseRef: ref, Evidence: ev})
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func extractVerdictStrings(raw any) []string {
+	if raw == nil {
+		return nil
+	}
+	switch items := raw.(type) {
+	case []string:
+		var out []string
+		for _, s := range items {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, elem := range items {
+			s, ok := elem.(string)
+			if !ok {
+				continue
+			}
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
 	default:
 		return nil
 	}

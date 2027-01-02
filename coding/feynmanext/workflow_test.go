@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
@@ -2119,4 +2120,140 @@ func TestExpandWorkflowPromptAutonomousExecution(t *testing.T) {
 	if !strings.Contains(repPrompt, "Autonomous execution: Pause once for the user's execution-environment choice") {
 		t.Fatalf("/replicate prompt missing environment-pause autonomous execution clause:\n%s", repPrompt)
 	}
+}
+
+// µPi: guards structured Verdict deep-copying, JSON extraction of blocking_findings and
+// advisory_findings, and settle-gate feedback formatting (blocking surfaced, advisory omitted).
+func TestVerdictStructuredFindingsCloneExtractAndFeedback(t *testing.T) {
+	t.Run("cloneVerdict deep-copies slices", func(t *testing.T) {
+		orig := &subagents.Verdict{
+			Decision:         subagents.VerdictFail,
+			Summary:          "contract violated",
+			BlockingFindings: []subagents.VerdictFinding{{ClauseRef: "R1", Evidence: "bad metric"}},
+			AdvisoryFindings: []string{"optional note"},
+		}
+		cp := cloneVerdict(orig)
+		cp.BlockingFindings[0].ClauseRef = "MUTATED"
+		cp.AdvisoryFindings[0] = "MUTATED"
+		if orig.BlockingFindings[0].ClauseRef != "R1" || orig.AdvisoryFindings[0] != "optional note" {
+			t.Fatalf("cloneVerdict did not isolate slices: %+v", orig)
+		}
+	})
+
+	t.Run("extractVerdictValue parses value and map payloads", func(t *testing.T) {
+		val := subagents.Verdict{
+			Decision:         subagents.VerdictFail,
+			Summary:          "value fail",
+			BlockingFindings: []subagents.VerdictFinding{{ClauseRef: "C1", Evidence: "ev1"}},
+			AdvisoryFindings: []string{"adv1"},
+		}
+		gotVal := extractVerdictValue(val)
+		gotVal.BlockingFindings[0].ClauseRef = "MUTATED"
+		gotVal.AdvisoryFindings[0] = "MUTATED"
+		if val.BlockingFindings[0].ClauseRef != "C1" || val.AdvisoryFindings[0] != "adv1" {
+			t.Fatalf("extractVerdictValue(value) did not clone slices: %+v", val)
+		}
+
+		rawMap := map[string]any{
+			"decision": "fail",
+			"summary":  "map fail",
+			"blocking_findings": []any{
+				map[string]any{"clause_ref": " R2 ", "evidence": " missing citation "},
+				map[string]any{"clause_ref": "", "evidence": "ignored"},
+			},
+			"advisory_findings": []any{" consider polishing ", "", 42},
+		}
+		gotMap := extractVerdictValue(rawMap)
+		if gotMap == nil || gotMap.Decision != subagents.VerdictFail || gotMap.Summary != "map fail" {
+			t.Fatalf("unexpected map verdict: %+v", gotMap)
+		}
+		if len(gotMap.BlockingFindings) != 1 || gotMap.BlockingFindings[0].ClauseRef != "R2" || gotMap.BlockingFindings[0].Evidence != "missing citation" {
+			t.Fatalf("unexpected blocking_findings: %+v", gotMap.BlockingFindings)
+		}
+		if !slices.Equal(gotMap.AdvisoryFindings, []string{"consider polishing"}) {
+			t.Fatalf("unexpected advisory_findings: %+v", gotMap.AdvisoryFindings)
+		}
+	})
+
+	t.Run("collectMissingWorkflowRequirements surfaces BlockingFindings and omits AdvisoryFindings", func(t *testing.T) {
+		dir := t.TempDir()
+		deliv := filepath.Join(dir, "brief.md")
+		prov := filepath.Join(dir, "brief.provenance.md")
+		if err := os.WriteFile(deliv, []byte("# Brief\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(prov, []byte("# Prov\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		failRun := &WorkflowRun{
+			Kind:            workflowDeepResearch,
+			DeliverablePath: deliv,
+			ProvenancePath:  prov,
+			UsedMultiAgent:  true,
+			VerifierVerdict: &subagents.Verdict{
+				Decision:         subagents.VerdictFail,
+				Summary:          "Citation audit failed.",
+				BlockingFindings: []subagents.VerdictFinding{{ClauseRef: "CIT-1", Evidence: "dead URL in §2"}},
+				AdvisoryFindings: []string{"advisory-must-not-appear"},
+			},
+			ReviewerPassed: true,
+		}
+		missing := collectMissingWorkflowRequirements(failRun, deliv, true)
+		if len(missing) != 1 {
+			t.Fatalf("expected 1 missing requirement, got %v", missing)
+		}
+		if !strings.Contains(missing[0], "Citation audit failed.") || !strings.Contains(missing[0], "[CIT-1] dead URL in §2") {
+			t.Fatalf("missing requirement did not surface summary and blocking findings: %q", missing[0])
+		}
+		if strings.Contains(missing[0], "advisory-must-not-appear") {
+			t.Fatalf("advisory findings must not be surfaced as blockers: %q", missing[0])
+		}
+
+		// Oversized blocking_findings are bounded cleanly without splitting multi-byte UTF-8 runes.
+		var many []subagents.VerdictFinding
+		for i := range 10 {
+			many = append(many, subagents.VerdictFinding{ClauseRef: "C", Evidence: strings.Repeat("x", 120) + string(rune('0'+i))})
+		}
+		bounded := formatFailedVerdictFeedback(&subagents.Verdict{
+			Decision:         subagents.VerdictFail,
+			Summary:          "many failures",
+			BlockingFindings: many,
+		})
+		if !strings.Contains(bounded, "... (") || len(bounded) > 1400 {
+			t.Fatalf("expected bounded blocking findings feedback, got len=%d: %q", len(bounded), bounded)
+		}
+		singleUTF8 := formatFailedVerdictFeedback(&subagents.Verdict{
+			Decision: subagents.VerdictFail,
+			Summary:  "utf8 failure",
+			BlockingFindings: []subagents.VerdictFinding{{
+				ClauseRef: "R1", // "[R1] " is 5 bytes so byte 600 lands inside a 3-byte "—" rune.
+				Evidence:  strings.Repeat("—", 350),
+			}},
+		})
+		if !strings.HasSuffix(singleUTF8, "...") {
+			t.Fatalf("expected truncated suffix on oversized UTF-8 finding, got %q", singleUTF8)
+		}
+		if !utf8.ValidString(singleUTF8) {
+			t.Fatalf("truncated UTF-8 finding produced invalid UTF-8: %q", singleUTF8)
+		}
+
+		// Pass verdict with AdvisoryFindings must never block completion.
+		passRun := &WorkflowRun{
+			Kind:            workflowDeepResearch,
+			DeliverablePath: deliv,
+			ProvenancePath:  prov,
+			UsedMultiAgent:  true,
+			VerifierPassed:  true,
+			VerifierVerdict: &subagents.Verdict{
+				Decision:         subagents.VerdictPass,
+				Summary:          "All verified.",
+				AdvisoryFindings: []string{"nice-to-have"},
+			},
+			ReviewerPassed: true,
+		}
+		if got := collectMissingWorkflowRequirements(passRun, deliv, true); len(got) != 0 {
+			t.Fatalf("expected no blockers on pass with advisory findings, got %v", got)
+		}
+	})
 }

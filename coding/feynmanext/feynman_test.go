@@ -14,7 +14,6 @@ import (
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/extensiontest"
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/workflows"
 )
 
@@ -71,8 +70,6 @@ func setupIsolatedFeynmanDirs(t *testing.T) (agentDir string, cwd string) {
 	t.Cleanup(func() { SetAgentDir(nil) })
 	SetStateDir(nil)
 	t.Cleanup(func() { SetStateDir(nil) })
-	fastxivext.SetAgentDir(func() (string, error) { return agentDir, nil })
-	t.Cleanup(func() { fastxivext.SetAgentDir(nil) })
 	t.Setenv(EnvEnabled, "")
 	t.Setenv(EnvOutputDir, "")
 	t.Setenv("MICROPI_FASTXIV", "")
@@ -412,8 +409,7 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Feynman: disabled (outputDir: .)",
-		"/fastxiv enable",
-		"/fastxiv harvest",
+		"fastxiv: not installed (hint: enable FastXiV in /settings -> Extensions tab, then /reload and /fastxiv enable)",
 		"websearch: available (DuckDuckGo (zero-config)) | web_fetch: active",
 		"MCP servers: alphaxiv, fastcrw",
 		"S2=present",
@@ -430,6 +426,37 @@ func TestStatusCardNeverLeaksAPIKeyValues(t *testing.T) {
 		if !strings.Contains(card, want) {
 			t.Fatalf("status card missing %q:\n%s", want, card)
 		}
+	}
+
+	// Verify 3-state FastXiV status: disabled when arxiv_* tool registered, disabled when fastxiv.json exists,
+	// enabled without harvest, and enabled with last_harvest.
+	fake.AllTools = []extension.ToolInfo{{Name: "arxiv_search"}}
+	if c := ext.formatStatusCard(nil, ""); !strings.Contains(c, "fastxiv: disabled (hint: run /fastxiv enable and /fastxiv harvest)") {
+		t.Fatalf("expected disabled fastxiv status when arxiv_* registered, got:\n%s", c)
+	}
+	fake.AllTools = nil
+	fxDataDir := t.TempDir()
+	fxConfigPath := filepath.Join(agentDir, "fastxiv.json")
+	if err := os.WriteFile(fxConfigPath, []byte(`{"enabled":false,"dataDir":"`+filepath.ToSlash(fxDataDir)+`"}`), 0o600); err != nil {
+		t.Fatalf("write fastxiv.json: %v", err)
+	}
+	if c := ext.formatStatusCard(nil, ""); !strings.Contains(c, "fastxiv: disabled (hint: run /fastxiv enable and /fastxiv harvest)") {
+		t.Fatalf("expected disabled fastxiv status when fastxiv.json exists, got:\n%s", c)
+	}
+	if err := os.WriteFile(fxConfigPath, []byte(`{"enabled":true,"dataDir":"`+filepath.ToSlash(fxDataDir)+`"}`), 0o600); err != nil {
+		t.Fatalf("write fastxiv.json (enabled): %v", err)
+	}
+	if c := ext.formatStatusCard(nil, ""); !strings.Contains(c, "fastxiv: enabled, not yet harvested (hint: run /fastxiv harvest)") {
+		t.Fatalf("expected enabled unharvested fastxiv status, got:\n%s", c)
+	}
+	if err := os.WriteFile(filepath.Join(fxDataDir, "state.json"), []byte(`{"last_harvest":"2026-12-30"}`), 0o600); err != nil {
+		t.Fatalf("write fastxiv state.json: %v", err)
+	}
+	if c := ext.formatStatusCard(nil, ""); !strings.Contains(c, "fastxiv: enabled, last harvest 2026-12-30") {
+		t.Fatalf("expected enabled harvested fastxiv status, got:\n%s", c)
+	}
+	if err := os.Remove(fxConfigPath); err != nil {
+		t.Fatalf("remove fastxiv.json: %v", err)
 	}
 
 	// Verify active web_search reporting, MICROPI_WEB_SEARCH=0, and settings.json disabled states.
@@ -591,6 +618,30 @@ func TestModeGuardSnapshotsAndInputInterception(t *testing.T) {
 			wantBlocked: false,
 		},
 		{
+			name: "formal-design read-only active",
+			snap: coding.WorkflowSnapshot{
+				ActiveMode: "formal-design",
+				Plan:       &coding.PlanSnapshot{Active: true, Executing: false},
+			},
+			wantMode:    "formal-design",
+			wantBlocked: true,
+		},
+		{
+			name: "formal-design executing allowed",
+			snap: coding.WorkflowSnapshot{
+				ActiveMode: "formal-design",
+				Plan:       &coding.PlanSnapshot{Active: true, Executing: true},
+			},
+			wantMode:    "",
+			wantBlocked: false,
+		},
+		{
+			name:        "verify blocked",
+			snap:        coding.WorkflowSnapshot{ActiveMode: "verify"},
+			wantMode:    "verify",
+			wantBlocked: true,
+		},
+		{
 			name:        "autoresearch blocked",
 			snap:        coding.WorkflowSnapshot{ActiveMode: "autoresearch"},
 			wantMode:    "autoresearch",
@@ -634,8 +685,20 @@ func TestModeGuardSnapshotsAndInputInterception(t *testing.T) {
 	if msg := blockingModeMessage("plan", "/lit"); !strings.Contains(msg, "/plan off") {
 		t.Fatalf("expected /plan off hint in %q", msg)
 	}
+	if msg := blockingModeMessage("formal-design", "/lit"); !strings.Contains(msg, "/formal-design read-only mode") || !strings.Contains(msg, "/formal-design off") {
+		t.Fatalf("expected /formal-design read-only hint in %q", msg)
+	}
+	if msg := blockingModeMessage("verify", "/deepresearch"); !strings.Contains(msg, "while /verify mode is active") {
+		t.Fatalf("expected /verify exclusive hint in %q", msg)
+	}
 	if msg := blockingModeMessage("hydra", "/deepresearch"); !strings.Contains(msg, "/hydra") {
 		t.Fatalf("expected /hydra hint in %q", msg)
+	}
+	if capMsg := buildBeforeAgentStartMessage(time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), capabilitySnapshot{}, "formal-design"); !strings.Contains(capMsg, "Mode guard: `/formal-design` read-only mode is active") {
+		t.Fatalf("expected /formal-design read-only mode guard hint in capabilities:\n%s", capMsg)
+	}
+	if capMsg := buildBeforeAgentStartMessage(time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), capabilitySnapshot{}, "verify"); !strings.Contains(capMsg, "Mode guard: `/verify` mode is active") {
+		t.Fatalf("expected /verify exclusive mode guard hint in capabilities:\n%s", capMsg)
 	}
 
 	// Integration test with live /plan mode in a real coding.Session.
@@ -1054,7 +1117,135 @@ func TestPlanReadOnlyToolGuardParity(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify /formal-design read-only (live slash command), /formal-design executing, and /verify active.
+	t.Run("formal-design_read_only_live", func(t *testing.T) {
+		fdAgent, fdCwd := setupIsolatedFeynmanDirs(t)
+		t.Setenv(EnvEnabled, "on")
+		fdUI := newTestUI()
+		fdSess := newTestSession(t, fdAgent, fdCwd, fdUI, workflows.InlineExtension(), InlineExtension())
+		if err := fdSess.Prompt(context.Background(), "/formal-design"); err != nil {
+			t.Fatalf("/formal-design: %v", err)
+		}
+		if mode, blocked := blockingWorkflowMode(fdSess); !blocked || mode != "formal-design" {
+			t.Fatalf("expected live /formal-design read-only mode, got mode=%q blocked=%v snap=%+v", mode, blocked, fdSess.WorkflowSnapshot())
+		}
+		fdRunner := fdSess.ExtensionRunner()
+		for _, tc := range blockedCases {
+			res, err := fdRunner.EmitToolCall(context.Background(), extension.CustomToolCallEvent{
+				ToolCallID: "tc-fd-block-" + tc.name,
+				ToolName:   tc.tool,
+				Input:      tc.input,
+			})
+			if err != nil || res == nil || !res.Block {
+				t.Fatalf("expected %s blocked in /formal-design read-only, got res=%+v err=%v", tc.name, res, err)
+			}
+			if !strings.Contains(res.Reason, "/formal-design read-only mode") {
+				t.Fatalf("expected /formal-design reason for %s, got %q", tc.name, res.Reason)
+			}
+		}
+		for _, tc := range allowedCases {
+			res, err := fdRunner.EmitToolCall(context.Background(), extension.CustomToolCallEvent{
+				ToolCallID: "tc-fd-allow-" + tc.name,
+				ToolName:   tc.tool,
+				Input:      tc.input,
+			})
+			if err != nil || (res != nil && res.Block) {
+				t.Fatalf("expected %s allowed in /formal-design read-only, got res=%+v err=%v", tc.name, res, err)
+			}
+		}
+		fdCtx := extension.WithContext(context.Background(), extension.NewContext(fdCwd, fdUI, func() error { return nil }, extension.ContextActions{
+			HostSession: func() any { return fdSess },
+		}))
+		for _, skill := range []string{"/skill:docker", "/skill:preview"} {
+			res, err := handleInputGuard(fdCtx, extension.InputEvent{Text: skill})
+			if err != nil {
+				t.Fatalf("handleInputGuard(%q) err: %v", skill, err)
+			}
+			if _, ok := res.(extension.InputEventResultHandled); !ok {
+				t.Fatalf("expected %s blocked in /formal-design read-only, got %T", skill, res)
+			}
+		}
+		if res, err := handleInputGuard(fdCtx, extension.InputEvent{Text: "/skill:eli5 2405.12345"}); err != nil {
+			t.Fatalf("handleInputGuard(eli5) err: %v", err)
+		} else if _, ok := res.(extension.InputEventResultContinue); !ok {
+			t.Fatalf("expected /skill:eli5 allowed in /formal-design read-only, got %T", res)
+		}
+	})
+
+	t.Run("formal-design_executing_and_verify", func(t *testing.T) {
+		mAgent, mCwd := setupIsolatedFeynmanDirs(t)
+		t.Setenv(EnvEnabled, "on")
+		mUI := newTestUI()
+		mSess := newTestSession(t, mAgent, mCwd, mUI, InlineExtension())
+		ctrl := &stubWorkflowController{}
+		mSess.SetWorkflowController(ctrl)
+		mCtx := extension.WithContext(context.Background(), extension.NewContext(mCwd, mUI, func() error { return nil }, extension.ContextActions{
+			HostSession: func() any { return mSess },
+		}))
+		mRunner := mSess.ExtensionRunner()
+
+		// /formal-design executing lifts read-only tool and skill blocks.
+		ctrl.snap = coding.WorkflowSnapshot{
+			ActiveMode: "formal-design",
+			Plan:       &coding.PlanSnapshot{Active: true, Executing: true},
+		}
+		for _, tc := range blockedCases {
+			res, err := mRunner.EmitToolCall(context.Background(), extension.CustomToolCallEvent{
+				ToolCallID: "tc-fd-exec-" + tc.name,
+				ToolName:   tc.tool,
+				Input:      tc.input,
+			})
+			if err != nil || (res != nil && res.Block) {
+				t.Fatalf("expected %s allowed during /formal-design executing, got res=%+v err=%v", tc.name, res, err)
+			}
+		}
+		for _, skill := range []string{"/skill:docker", "/skill:preview"} {
+			res, err := handleInputGuard(mCtx, extension.InputEvent{Text: skill})
+			if err != nil {
+				t.Fatalf("handleInputGuard(%q) err: %v", skill, err)
+			}
+			if _, ok := res.(extension.InputEventResultContinue); !ok {
+				t.Fatalf("expected %s allowed during /formal-design executing, got %T", skill, res)
+			}
+		}
+
+		// /verify blocks mutating skills while allowing read-only skills and does not trigger read-only tool guard.
+		ctrl.snap = coding.WorkflowSnapshot{ActiveMode: "verify"}
+		for _, skill := range []string{"/skill:docker", "/skill:preview"} {
+			res, err := handleInputGuard(mCtx, extension.InputEvent{Text: skill})
+			if err != nil {
+				t.Fatalf("handleInputGuard(%q) err: %v", skill, err)
+			}
+			if _, ok := res.(extension.InputEventResultHandled); !ok {
+				t.Fatalf("expected %s blocked during /verify, got %T", skill, res)
+			}
+		}
+		if res, err := handleInputGuard(mCtx, extension.InputEvent{Text: "/skill:eli5 2405.12345"}); err != nil {
+			t.Fatalf("handleInputGuard(eli5) err: %v", err)
+		} else if _, ok := res.(extension.InputEventResultContinue); !ok {
+			t.Fatalf("expected /skill:eli5 allowed during /verify, got %T", res)
+		}
+		if res, err := handlePlanReadOnlyToolCall(mCtx, extension.CustomToolCallEvent{
+			ToolCallID: "tc-verify-annotate",
+			ToolName:   paperAnnotateToolName,
+			Input:      map[string]any{"paper": "2401.00001", "note": "x"},
+		}); err != nil || res.Block {
+			t.Fatalf("expected handlePlanReadOnlyToolCall not to block in /verify, got res=%+v err=%v", res, err)
+		}
+	})
 }
+
+type stubWorkflowController struct {
+	snap coding.WorkflowSnapshot
+}
+
+func (s *stubWorkflowController) Snapshot() coding.WorkflowSnapshot              { return s.snap }
+func (s *stubWorkflowController) Subscribe(func(coding.WorkflowSnapshot)) func() { return func() {} }
+func (s *stubWorkflowController) Action(context.Context, string, map[string]any) (coding.WorkflowSnapshot, error) {
+	return s.snap, nil
+}
+func (s *stubWorkflowController) Dispose() {}
 
 // µPi: guards untrusted external data warnings across all 5 external-content Feynman tools
 // and read(path, question) vision sidecall guidance across tool guidelines, skills, and prompts.
@@ -1125,7 +1316,7 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 		t.Fatalf("disabled session ImageBudgets() = %+v, want zero defaults", got)
 	}
 	ext := &feynmanExt{}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok)") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok, vision role=inherits session model)") {
 		t.Fatalf("disabled status card missing default image budgets:\n%s", card)
 	}
 
@@ -1142,8 +1333,29 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	if got := disabledSess.ImageBudgets(); got != feynmanImageBudgets {
 		t.Fatalf("enabled session ImageBudgets() = %+v, want %+v", got, feynmanImageBudgets)
 	}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=24, prune=16/6 (Feynman; vision sidecall=2048 tok)") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=24, prune=16/6 (Feynman; vision sidecall=2048 tok, vision role=inherits session model)") {
 		t.Fatalf("enabled status card missing Feynman image budgets:\n%s", card)
+	}
+
+	// 2b. Configured vision role model (and optional thinking level override) displays in status card.
+	sm := disabledSess.SettingsManager()
+	if err := sm.SetModelRole("vision", "google/gemini-3.5-pro"); err != nil {
+		t.Fatalf("SetModelRole(vision): %v", err)
+	}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=24, prune=16/6 (Feynman; vision sidecall=2048 tok, vision role=google/gemini-3.5-pro)") {
+		t.Fatalf("status card missing configured vision role:\n%s", card)
+	}
+	if err := sm.SetModelRoleThinkingLevel("vision", "low"); err != nil {
+		t.Fatalf("SetModelRoleThinkingLevel(vision): %v", err)
+	}
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "vision role=google/gemini-3.5-pro [think:low]") {
+		t.Fatalf("status card missing vision role thinking level:\n%s", card)
+	}
+	if err := sm.SetModelRole("vision", ""); err != nil {
+		t.Fatalf("clear SetModelRole(vision): %v", err)
+	}
+	if err := sm.SetModelRoleThinkingLevel("vision", ""); err != nil {
+		t.Fatalf("clear SetModelRoleThinkingLevel(vision): %v", err)
 	}
 
 	// 3. Disabling via settings before reload notes pending /reload; after reload clears overrides back to upstream defaults.
@@ -1159,7 +1371,7 @@ func TestFeynmanImageBudgetsToggleAndReload(t *testing.T) {
 	if got := disabledSess.ImageBudgets(); got != (coding.ImageBudgetOverrides{}) {
 		t.Fatalf("re-disabled session ImageBudgets() = %+v, want zero defaults", got)
 	}
-	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok)") {
+	if card := ext.formatStatusCard(disabledSess, ""); !strings.Contains(card, "Image budgets: working-set=8, prune=6/2 (defaults; vision sidecall=2048 tok, vision role=inherits session model)") {
 		t.Fatalf("re-disabled status card missing default image budgets:\n%s", card)
 	}
 }

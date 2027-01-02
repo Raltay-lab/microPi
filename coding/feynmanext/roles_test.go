@@ -17,7 +17,6 @@ import (
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/chatrecallext"
 	"github.com/MichaelKinsy/PiG/coding/extension"
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 	"github.com/MichaelKinsy/PiG/coding/workflows"
@@ -100,10 +99,18 @@ func TestFeynmanRoleRegistrationNoShadowingAndUserOverrides(t *testing.T) {
 		}
 	}
 
-	// Verify writer enforces explicit offline local tool allowlist.
+	// Verify writer enforces explicit offline local tool allowlist and skill isolation.
 	writerSpec, _ := mgr.ResolveRole(RoleFeynmanWriter)
 	if !slices.Equal(writerSpec.Tools, feynmanWriterOfflineTools) {
 		t.Fatalf("feynman-writer Tools = %v, want %v", writerSpec.Tools, feynmanWriterOfflineTools)
+	}
+	if !writerSpec.ToolsSpecified || !writerSpec.NoSkills {
+		t.Fatalf("feynman-writer must set ToolsSpecified=true and NoSkills=true, got %+v", writerSpec)
+	}
+	// Verify reviewer keeps project context so fork: true remains valid.
+	reviewerSpec, _ := mgr.ResolveRole(RoleFeynmanReviewer)
+	if reviewerSpec.NoProjectContext {
+		t.Fatalf("feynman-reviewer must keep NoProjectContext=false for fork compatibility, got %+v", reviewerSpec)
 	}
 
 	// Built-in research and verifier roles must remain unshadowed and intact.
@@ -163,9 +170,28 @@ func TestExtraChildToolProviderActiveFilteringAndOfflineWriter(t *testing.T) {
 		},
 	}
 
+	// Stub active FastXiV arXiv tools (FastXiV moved out of tree to microPi-Plugins).
+	fastxivStub := extension.NamedInlineExtension{
+		Name: "fastxiv-stub",
+		Factory: func(pi extension.API) error {
+			for _, name := range []string{"arxiv_search", "arxiv_paper", "arxiv_related", "arxiv_fetch"} {
+				pi.RegisterTool(extension.ToolDefinition{
+					Name:        name,
+					Label:       name,
+					Description: "Stub " + name,
+					Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+					Execute: func(_ context.Context, _ string, _ json.RawMessage, _ extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
+						return extension.AgentToolResult{}, nil
+					},
+				})
+			}
+			return nil
+		},
+	}
+
 	sess := newTestSession(t, agentDir, cwd, newTestUI(),
 		subagents.InlineExtension(),
-		fastxivext.InlineExtension(),
+		fastxivStub,
 		chatrecallext.InlineExtension(),
 		webSearchStub,
 		InlineExtension(),

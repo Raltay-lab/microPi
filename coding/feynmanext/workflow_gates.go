@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
@@ -393,13 +394,71 @@ func inspectDeliverable(run *WorkflowRun) (matchedPath string, content string, o
 	return run.DeliverablePath, "", false
 }
 
-func truncateVerdictSummary(summary string) string {
-	const maxLen = 600
-	s := strings.TrimSpace(summary)
-	if len(s) <= maxLen {
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
 		return s
 	}
-	return strings.TrimSpace(s[:maxLen]) + "..."
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut]) + "..."
+}
+
+func truncateVerdictSummary(summary string) string {
+	const maxLen = 600
+	return truncateUTF8Bytes(summary, maxLen)
+}
+
+func formatFailedVerdictFeedback(v *subagents.Verdict) string {
+	if v == nil {
+		return ""
+	}
+	summary := truncateVerdictSummary(v.Summary)
+	if len(v.BlockingFindings) == 0 {
+		return summary
+	}
+	// AdvisoryFindings are intentionally omitted so non-blocking notes never look like blockers.
+	const (
+		maxBlockingItems = 6
+		maxBlockingLen   = 600
+	)
+	var findings []string
+	totalLen := 0
+	for i, f := range v.BlockingFindings {
+		if i >= maxBlockingItems {
+			findings = append(findings, fmt.Sprintf("... (%d more)", len(v.BlockingFindings)-i))
+			break
+		}
+		ref := strings.TrimSpace(f.ClauseRef)
+		ev := strings.TrimSpace(f.Evidence)
+		if ref == "" && ev == "" {
+			continue
+		}
+		entry := ev
+		if ref != "" {
+			entry = fmt.Sprintf("[%s] %s", ref, ev)
+		}
+		if totalLen+len(entry) > maxBlockingLen {
+			if len(findings) == 0 {
+				findings = append(findings, truncateUTF8Bytes(entry, maxBlockingLen))
+			} else {
+				findings = append(findings, fmt.Sprintf("... (%d more)", len(v.BlockingFindings)-i))
+			}
+			break
+		}
+		findings = append(findings, entry)
+		totalLen += len(entry)
+	}
+	if len(findings) == 0 {
+		return summary
+	}
+	joined := strings.Join(findings, "; ")
+	if summary == "" {
+		return "Blocking findings: " + joined
+	}
+	return summary + " | Blocking findings: " + joined
 }
 
 func collectMissingWorkflowRequirements(run *WorkflowRun, matchedDeliverable string, hasDeliverable bool) []string {
@@ -423,7 +482,7 @@ func collectMissingWorkflowRequirements(run *WorkflowRun, matchedDeliverable str
 			if !run.VerifierPassed {
 				switch {
 				case run.VerifierVerdict != nil && run.VerifierVerdict.Failed():
-					missing = append(missing, fmt.Sprintf("required %s judge recorded verdict=fail (fix findings and re-run with verdict: true): %s", RoleFeynmanVerifier, truncateVerdictSummary(run.VerifierVerdict.Summary)))
+					missing = append(missing, fmt.Sprintf("required %s judge recorded verdict=fail (fix findings and re-run with verdict: true): %s", RoleFeynmanVerifier, formatFailedVerdictFeedback(run.VerifierVerdict)))
 				case run.VerifierRan:
 					missing = append(missing, fmt.Sprintf("required %s stage ended without a passing structured verdict: re-invoke %s via invoke_subagent (wait: true, verdict: true)", RoleFeynmanVerifier, RoleFeynmanVerifier))
 				default:
@@ -433,7 +492,7 @@ func collectMissingWorkflowRequirements(run *WorkflowRun, matchedDeliverable str
 			if !run.ReviewerPassed {
 				switch {
 				case run.ReviewerVerdict != nil && run.ReviewerVerdict.Failed():
-					missing = append(missing, fmt.Sprintf("required %s judge recorded verdict=fail (fix blocking findings and re-run with verdict: true; also re-run %s if edits add new citations or claims): %s", RoleFeynmanReviewer, RoleFeynmanVerifier, truncateVerdictSummary(run.ReviewerVerdict.Summary)))
+					missing = append(missing, fmt.Sprintf("required %s judge recorded verdict=fail (fix blocking findings and re-run with verdict: true; also re-run %s if edits add new citations or claims): %s", RoleFeynmanReviewer, RoleFeynmanVerifier, formatFailedVerdictFeedback(run.ReviewerVerdict)))
 				case run.ReviewerRan:
 					missing = append(missing, fmt.Sprintf("required %s stage ended without a passing structured verdict: re-invoke %s via invoke_subagent (wait: true, verdict: true)", RoleFeynmanReviewer, RoleFeynmanReviewer))
 				default:

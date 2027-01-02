@@ -25,7 +25,6 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 )
 
 func decodePaperReadResult(t *testing.T, res extension.AgentToolResult) paperReadResult {
@@ -543,10 +542,10 @@ Uses \[ \nabla_\theta L(\theta) = 0 \] for optimization.
 	}))
 	defer srv.Close()
 
-	// Exercise fastxivext.LoadSettings().DataDir via FASTXIV_DATA (leaving cfg.fastxivDataDir empty).
+	// Exercise loadFastxivDiskSettings().DataDir via FASTXIV_DATA (leaving cfg.fastxivDataDir empty).
 	fastxivDataDir := t.TempDir()
 	t.Setenv("FASTXIV_DATA", fastxivDataDir)
-	if gotDir := fastxivext.LoadSettings().DataDir; gotDir != fastxivDataDir {
+	if gotDir := loadFastxivDiskSettings().DataDir; gotDir != fastxivDataDir {
 		t.Fatalf("expected FASTXIV_DATA=%q, got %q", fastxivDataDir, gotDir)
 	}
 
@@ -558,7 +557,7 @@ Uses \[ \nabla_\theta L(\theta) = 0 \] for optimization.
 		arxivBaseURL:  srv.URL,
 	}
 
-	// First call: prefer_latex=true skips HTML endpoints completely and caches via fastxivext.FetchPaper.
+	// First call: prefer_latex=true skips HTML endpoints completely and caches via fetchArxivPaper.
 	args1, _ := json.Marshal(paperReadArgs{
 		Source:      "2406.00001",
 		PreferLatex: true,
@@ -918,7 +917,7 @@ func TestDocPopplerBinariesAndMissingPopplerFallback(t *testing.T) {
 			t.Fatalf("unexpected remote PDF result: %+v", remGot)
 		}
 
-		// PDF-only arXiv paper fallback via fastxivext.FetchPaper(..., "pdf", "") + caching.
+		// PDF-only arXiv paper fallback via fetchArxivPaper(..., "pdf") + caching.
 		var arxivPDFHits atomic.Int32
 		arxivSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -1677,7 +1676,7 @@ func TestDocReaderUppercaseOldStyleArxivID(t *testing.T) {
 	}
 
 	// Parallel reads with canonical and mixed-case 2-letter subject-class IDs must both succeed
-	// via fastxivext.FetchPaper (which requires uppercase .CL) and serialize to 1 upstream fetch.
+	// via fetchArxivPaper (which requires uppercase .CL) and serialize to 1 upstream fetch.
 	subjSources := []string{
 		"cs.CL/0102003v1",
 		"CS.cl/0102003V1",
@@ -1932,6 +1931,7 @@ func TestFetchFastxivPaperSerializedLocksPerPaperAcrossFormats(t *testing.T) {
 	defer srv.Close()
 
 	fxDir := t.TempDir()
+	writeDir, readDirs := resolveArxivPaperDirs(fxDir)
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
 	for i := range 8 {
@@ -1942,7 +1942,7 @@ func TestFetchFastxivPaperSerializedLocksPerPaperAcrossFormats(t *testing.T) {
 			if idx%2 == 0 {
 				format = "html"
 			}
-			fetched, err := fetchFastxivPaperSerialized(context.Background(), srv.Client(), srv.URL, fxDir, "2407.04001", format)
+			fetched, err := fetchArxivPaperSerialized(context.Background(), srv.Client(), srv.URL, writeDir, readDirs, "2407.04001", format)
 			if err != nil {
 				errs <- fmt.Errorf("format=%s: %w", format, err)
 				return

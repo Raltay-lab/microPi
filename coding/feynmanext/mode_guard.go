@@ -18,15 +18,15 @@ func blockingWorkflowMode(sess *coding.Session) (string, bool) {
 	return blockingWorkflowModeFromSnapshot(sess.WorkflowSnapshot())
 }
 
-// blockingWorkflowModeFromSnapshot evaluates a WorkflowSnapshot for mode exclusivity and `/plan` read-only state.
+// blockingWorkflowModeFromSnapshot evaluates a WorkflowSnapshot for mode exclusivity and read-only plan/formal-design state.
 func blockingWorkflowModeFromSnapshot(snap coding.WorkflowSnapshot) (string, bool) {
 	switch snap.ActiveMode {
-	case "plan":
+	case "plan", "formal-design":
 		if snap.Plan != nil && snap.Plan.Active && !snap.Plan.Executing {
-			return "plan", true
+			return snap.ActiveMode, true
 		}
 		return "", false
-	case "autoresearch", "teamwork", "swarm", "hydra":
+	case "verify", "autoresearch", "teamwork", "swarm", "hydra":
 		return snap.ActiveMode, true
 	default:
 		return "", false
@@ -40,9 +40,9 @@ func blockingModeMessage(mode, action string) string {
 		target = "this Feynman action"
 	}
 	switch mode {
-	case "plan":
-		return fmt.Sprintf("Cannot run %s while /plan read-only mode is active. Exit /plan mode first (for example, run /plan off or approve plan execution).", target)
-	case "autoresearch", "teamwork", "swarm", "hydra":
+	case "plan", "formal-design":
+		return fmt.Sprintf("Cannot run %s while /%s read-only mode is active. Exit /%s mode first (for example, run /%s off or approve plan execution).", target, mode, mode, mode)
+	case "verify", "autoresearch", "teamwork", "swarm", "hydra":
 		return fmt.Sprintf("Cannot run %s while /%s mode is active. Exit /%s first before starting a Feynman workflow.", target, mode, mode)
 	default:
 		return fmt.Sprintf("Cannot run %s while /%s mode is active. Exit /%s first.", target, mode, mode)
@@ -66,8 +66,8 @@ func isBlockedSkillInput(text string) (string, bool) {
 	}
 }
 
-// handleInputGuard intercepts `/skill:docker` and `/skill:preview` while `/plan` read-only mode
-// or an exclusive workflow mode is active.
+// handleInputGuard intercepts `/skill:docker` and `/skill:preview` while `/plan` or `/formal-design`
+// read-only mode or an exclusive workflow mode is active.
 func handleInputGuard(ctx context.Context, evt extension.InputEvent) (extension.InputEventResult, error) {
 	skill, isBlockedSkill := isBlockedSkillInput(evt.Text)
 	if !isBlockedSkill {
@@ -81,8 +81,8 @@ func handleInputGuard(ctx context.Context, evt extension.InputEvent) (extension.
 	return extension.InputEventResultHandled{}, nil
 }
 
-// handlePlanReadOnlyToolCall blocks Feynman disk-writing tool invocations while /plan read-only
-// mode is active, matching /btw read-only guard parity: paper_annotate is always blocked, and
+// handlePlanReadOnlyToolCall blocks Feynman disk-writing tool invocations while /plan or /formal-design
+// read-only mode is active, matching /btw read-only guard parity: paper_annotate is always blocked, and
 // pdf_to_images(out_dir) is blocked when a destination path is supplied (failing closed on
 // non-string values). Read-only calls and internal-cache pdf_to_images stay allowed.
 func handlePlanReadOnlyToolCall(ctx context.Context, rawEvt extension.ToolCallEvent) (extension.ToolCallEventResult, error) {
@@ -91,20 +91,20 @@ func handlePlanReadOnlyToolCall(ctx context.Context, rawEvt extension.ToolCallEv
 		return extension.ToolCallEventResult{}, nil
 	}
 	mode, blocked := blockingWorkflowMode(coding.SessionFromContext(ctx))
-	if !blocked || mode != "plan" {
+	if !blocked || (mode != "plan" && mode != "formal-design") {
 		return extension.ToolCallEventResult{}, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(evt.ToolName)) {
 	case paperAnnotateToolName:
 		return extension.ToolCallEventResult{
 			Block:  true,
-			Reason: fmt.Sprintf("Tool %q is blocked while /plan read-only mode is active.", evt.ToolName),
+			Reason: fmt.Sprintf("Tool %q is blocked while /%s read-only mode is active.", evt.ToolName, mode),
 		}, nil
 	case pdfToImagesToolName:
 		if hasNonEmptyOrInvalidInputKey(evt.Input, "out_dir") {
 			return extension.ToolCallEventResult{
 				Block:  true,
-				Reason: "pdf_to_images with out_dir is blocked while /plan read-only mode is active. Omit out_dir to render into Feynman's internal cache.",
+				Reason: fmt.Sprintf("pdf_to_images with out_dir is blocked while /%s read-only mode is active. Omit out_dir to render into Feynman's internal cache.", mode),
 			}, nil
 		}
 	}

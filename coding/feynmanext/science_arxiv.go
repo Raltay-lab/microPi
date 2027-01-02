@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/MichaelKinsy/PiG/coding/fastxivext"
 )
 
 const (
@@ -64,26 +62,26 @@ func (c *scienceClient) fastxivEnabled() bool {
 	if c.fastxivEnabledFn != nil {
 		return c.fastxivEnabledFn()
 	}
-	return fastxivext.IsEnabled()
+	return loadFastxivDiskSettings().Enabled
 }
 
 func (c *scienceClient) fastxivDataDir() string {
 	if c.fastxivDataDirFn != nil {
 		return c.fastxivDataDirFn()
 	}
-	return fastxivext.LoadSettings().DataDir
+	return loadFastxivDiskSettings().DataDir
 }
 
 func lookupFastxivLocalRecord(corpusDir, bareID string) (map[string]any, bool) {
 	if corpusDir == "" || bareID == "" {
 		return nil, false
 	}
-	path := filepath.Join(corpusDir, fastxivext.RelPath(bareID))
+	path := filepath.Join(corpusDir, fastxivCorpusRelPath(bareID))
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, false
 	}
-	p := fastxivext.ParseMarkdown(bareID, string(raw))
+	p := parseFastxivCorpusMarkdown(bareID, string(raw))
 	if p.Title == "" && p.Abstract == "" {
 		return nil, false
 	}
